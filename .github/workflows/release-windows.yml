@@ -1,0 +1,73 @@
+name: Release Windows
+
+on:
+  push:
+    tags:
+      # 只匹配不以 v 开头的版本标签（如 1.3、1.4.0）；格式由下面的校验步骤严格检查
+      - '[0-9]*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    env:
+      TARGET: x86_64-pc-windows-msvc
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate tag format
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          if ($env:TAG_NAME -notmatch '^[0-9]+(\.[0-9]+)*$') {
+            Write-Error "标签必须是不带 v 的版本号（例如 1.3、1.4.0），实际为：$env:TAG_NAME"
+            exit 1
+          }
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Build release exe
+        shell: pwsh
+        run: cargo build --release --locked --target $env:TARGET
+
+      - name: Prepare release asset
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $src = "target/$env:TARGET/release/bbvoxi.exe"
+          if (-not (Test-Path $src)) {
+            Write-Error "未找到编译产物：$src"
+            exit 1
+          }
+          $dst = "dist/BBVoxi-$env:TAG_NAME.exe"
+          Copy-Item -Force $src $dst
+          Get-Item $dst | Select-Object Name, Length
+
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $asset = "dist/BBVoxi-$env:TAG_NAME.exe"
+          gh release view $env:TAG_NAME *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG_NAME $asset --clobber
+          } else {
+            gh release create $env:TAG_NAME $asset --title "BBVoxi $env:TAG_NAME" --generate-notes
+          }
