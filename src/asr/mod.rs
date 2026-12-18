@@ -51,7 +51,7 @@ type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 /// WebSocket 关闭帧该怎么定性（三家共用一份，别各写各的）。
 ///
 /// 只有 `Close(Normal)`（或者压根没给码）才算"服务端正常收尾"；其余关闭码都是
-/// **异常**：过载、鉴权掉线、腾讯 60 秒引擎上限踢人……全都会以非常规码关连接。
+/// **异常**：过载、鉴权掉线、服务端超时……全都会以非常规码关连接。
 /// 以前千问和腾讯把任何关闭帧都当成"识别正常结束"，关闭码和原因一起丢掉，
 /// 于是主人看到的是「没有识别到内容，请靠近麦克风再说一次」—— 把服务端的问题
 /// 说成了主人自己的问题，排障方向被彻底带偏。豆包那边早就按这个规矩处理了。
@@ -65,7 +65,10 @@ pub(crate) fn parse_close(who: &str, frame: Option<CloseFrame>) -> Parsed {
             } else {
                 f.reason.as_str()
             };
-            Parsed::Error(format!("{who}提前关闭连接（{}）：{reason}", close_hint(f.code)))
+            Parsed::Error(format!(
+                "{who}提前关闭连接（{}）：{reason}",
+                close_hint(f.code)
+            ))
         }
         _ => Parsed::Finished,
     }
@@ -117,6 +120,14 @@ pub enum Parsed {
         text: String,
         finished: bool,
         id: Option<i64>,
+    },
+    /// 同一帧里既有新的定稿快照、又带出了下一句的中间结果（豆包二遍模式常见）。
+    /// 先按编号替换定稿，再把中间结果续在后面，避免丢帧导致实时上屏卡一跳。
+    TextThenPartial {
+        final_text: String,
+        final_id: Option<i64>,
+        partial_text: String,
+        finished: bool,
     },
     Finished,
     Error(String),
@@ -232,6 +243,19 @@ impl Transcript {
                 // 内容没变（重复上报被挡住）就不回报，界面才不会跟着抖一下
                 changed.then(|| (kind, self.display_text()))
             }
+            Parsed::TextThenPartial {
+                final_text,
+                final_id,
+                partial_text,
+                finished,
+            } => {
+                let final_changed = self.apply_text(Kind::Final, &final_text, final_id);
+                let partial_changed = self.apply_text(Kind::Partial, &partial_text, None);
+                if finished {
+                    self.done = true;
+                }
+                (final_changed || partial_changed).then(|| (Kind::Final, self.display_text()))
+            }
             Parsed::Finished => {
                 self.done = true;
                 None
@@ -259,7 +283,8 @@ impl Transcript {
                 if let (Some(id), Some(last)) = (id, self.last_final_id) {
                     if id <= last {
                         crate::log::log(format!(
-                            "丢弃迟到的中间结果（句子 #{id} 已定稿，最新 #{last}）：{text}"
+                            "丢弃迟到的中间结果（句子 #{id} 已定稿，最新 #{last}，{} 字）",
+                            text.chars().count()
                         ));
                         return false;
                     }
@@ -286,7 +311,8 @@ impl Transcript {
                         // 再来一条只会在屏幕上重复一遍（正是"多打一份字"）。
                         // 宁可丢掉"对旧句的修正"，也不让同一句出现两次。
                         crate::log::log(format!(
-                            "丢弃重复上报的旧定稿（句子 #{id}，最新 #{last}）：{text}"
+                            "丢弃重复上报的旧定稿（句子 #{id}，最新 #{last}，{} 字）",
+                            text.chars().count()
                         ));
                         return false;
                     }
@@ -299,10 +325,11 @@ impl Transcript {
                     // 一条定稿只记一条日志（替换/首次各一种），免得排障时被刷屏
                     if replaced {
                         crate::log::log(format!(
-                            "同号定稿再次上报（句子 #{id}），已替换为最新内容：{text}"
+                            "同号定稿再次上报（句子 #{id}），已替换（{} 字）",
+                            text.chars().count()
                         ));
                     } else {
-                        crate::log::log(format!("定稿（句子 #{id}）：{text}"));
+                        crate::log::log(format!("定稿（句子 #{id}，{} 字）", text.chars().count()));
                     }
                 }
                 self.partial_text.clear();
@@ -521,8 +548,8 @@ fn build_backend(cfg: &Config) -> Backend {
 }
 
 /// 个人词典解析：一行一个词，去首尾空格、去空行。
-/// 千问（vocabulary + context）和豆包（request.context 热词）共用这一份解析，
-/// 保证两家看到的词表永远一致。
+/// 千问（vocabulary + context）、豆包（request.corpus.context 热词）和
+/// 腾讯（hotword_list 临时热词表）共用这一份解析，保证三家看到的词表一致。
 pub fn hotword_list(s: &str) -> Vec<String> {
     s.lines()
         .map(str::trim)
@@ -550,23 +577,30 @@ pub fn request_spec(cfg: &Config) -> Result<(String, Vec<(String, String)>)> {
                 cfg.doubao.endpoint()
             }
             .to_string(),
-            vec![
-                (
-                    "X-Api-Key".to_string(),
-                    cfg.doubao.api_key.trim().to_string(),
-                ),
-                (
-                    "X-Api-Resource-Id".to_string(),
-                    cfg.doubao.resource_id.trim().to_string(),
-                ),
-                (
-                    "X-Api-Connect-Id".to_string(),
-                    uuid::Uuid::new_v4().to_string(),
-                ),
-            ],
+            {
+                let id = uuid::Uuid::new_v4().to_string();
+                vec![
+                    (
+                        "X-Api-Key".to_string(),
+                        cfg.doubao.api_key.trim().to_string(),
+                    ),
+                    (
+                        "X-Api-Resource-Id".to_string(),
+                        cfg.doubao.resource_id.trim().to_string(),
+                    ),
+                    // 2.0 文档请求头表：X-Api-Request-Id 必选；Connect-Id 为旧示例字段，一并保留兼容。
+                    ("X-Api-Request-Id".to_string(), id.clone()),
+                    ("X-Api-Connect-Id".to_string(), id),
+                ]
+            },
         )),
         Provider::Tencent => Ok((
-            tencent::signed_url(&cfg.tencent, cfg.options.smooth, &cfg.options.language)?,
+            tencent::signed_url(
+                &cfg.tencent,
+                cfg.options.smooth,
+                &cfg.options.language,
+                &cfg.options.hotwords,
+            )?,
             Vec::new(),
         )),
     }

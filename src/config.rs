@@ -4,10 +4,20 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-// —— 写死的官方接口地址（2026-09-10 核实自各家官方文档）——
+// —— 写死的官方接口地址（2026-12 复核自各家官方文档）——
+/// 千问兼容地址：官方现推荐业务空间专属域名
+/// `wss://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference`，
+/// 但文档说明旧域名仍完全可用，这里保留默认以免要求用户必须填 Workspace ID。
 pub const QWEN_URL: &str = "wss://dashscope.aliyuncs.com/api-ws/v1/inference";
-/// 千问当前默认模型（3.1：官方最新流式识别模型，新增方言保留、近场 VAD 等能力）。
+/// 千问当前默认模型（3.1：官方最新流式识别模型，边说边出字）。
 pub const QWEN_MODEL: &str = "qwen-audio-3.1-asr-flash-streaming";
+/// 千问整句识别模型：默认定稿更稳，支持去语气词 / 润色与中间结果开关。
+pub const QWEN_MODEL_MESSAGE: &str = "qwen-audio-3.1-asr-flash-message";
+/// 千问模型下拉里的预置项（模型名，界面短说明）。
+pub const QWEN_MODEL_PRESETS: [(&str, &str); 2] = [
+    (QWEN_MODEL, "流式：边说边出字"),
+    (QWEN_MODEL_MESSAGE, "整句：更稳，支持去语气词"),
+];
 /// 旧默认模型（3.0）。只用于配置迁移：老配置里存的还是它时自动升级到 3.1；
 /// 主人自己改过的其他模型名（如 fun-asr-realtime）原样保留。
 const QWEN_MODEL_LEGACY: &str = "qwen-audio-3.0-asr-flash-streaming";
@@ -16,11 +26,13 @@ pub const DOUBAO_URL_NOSTREAM: &str =
     "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream";
 pub const DOUBAO_RESOURCE: &str = "volc.seedasr.sauc.duration";
 pub const TENCENT_URL: &str = "wss://asr.cloud.tencent.com/asr/v2";
-pub const TENCENT_ENGINES: [&str; 2] = ["Hy-ASR-3.0-preview", "16k_zh_en"];
+/// 腾讯云 2026-12-14 起把 `Hy-ASR-3.0-preview` 改名为 `Hy-ASR`。
+pub const TENCENT_ENGINES: [&str; 2] = ["Hy-ASR", "16k_zh_en"];
+const TENCENT_ENGINE_LEGACY: &str = "Hy-ASR-3.0-preview";
 
-/// 识别语言选项（内部代码 → 界面显示名），`Options.language` 存代码。
-/// 三家落实方式不同：豆包映射官方 language 参数（并切整句端点）、
-/// 腾讯映射语言引擎、千问模型自身自动检测（无需参数）。
+/// 识别的语言选项（内部代码 → 界面显示名），`Options.language` 存代码。
+/// 三家落实方式不同：豆包映射到 `audio.language`（并切整句端点）、
+/// 腾讯映射语言引擎、千问通过 `language_hints` 提示模型（粤语靠自动检测）。
 pub const LANGUAGES: [(&str, &str); 10] = [
     ("auto", "自动"),
     ("zh", "中文"),
@@ -150,11 +162,12 @@ pub struct Options {
     /// 识别结果总留一份到剪贴板（成功输入也留）
     pub keep_on_clipboard: bool,
     /// 个人词典（热词），一行一个词：人名、品牌名、术语等会被优先识别。
-    /// 千问走即时热词 + 上下文增强；豆包走请求级热词；腾讯云暂不支持。
+    /// 千问走即时热词 + 上下文增强；豆包走 `request.corpus.context`；
+    /// 腾讯走临时热词表 `hotword_list`。
     pub hotwords: String,
     /// 识别语言（"auto" = 跟随各家默认的中英自动检测）。
-    /// 非自动时：豆包传官方 language 参数（自动切整句端点）、腾讯切对应引擎、
-    /// 千问模型自身多语种自动检测（无需参数）。
+    /// 非自动时：豆包传 `audio.language`（自动切整句端点）、腾讯切对应引擎、
+    /// 千问传 `language_hints`（粤语由模型自动检测）。
     pub language: String,
     /// 录音用哪台麦克风：存设备的唯一编号（形如
     /// `wasapi:{0.0.1.00000000}.{...}`，见 `audio::MicDevice`）。
@@ -256,7 +269,7 @@ fn migrate_legacy_default_hotkey(cfg: &mut Config) -> bool {
 }
 
 /// 当前配置版本。引入"必须改老配置"的行为变更时就 +1，并在 [`migrate`] 里补一步。
-const CURRENT_VERSION: u32 = 3;
+const CURRENT_VERSION: u32 = 4;
 
 /// 把读到的配置升级到当前版本，返回是否改动了配置（改了就要写回）。
 ///
@@ -269,8 +282,10 @@ const CURRENT_VERSION: u32 = 3;
 /// 再丢掉我们完全看不见；Chrome/Electron 这类目标连插入符都不给，实测过），
 /// 所以唯一可靠的兜底就是"永远留一份"。改为默认开。
 ///
-/// 2 → 3：千问默认模型 3.0 → 3.1（3.1 支持近场 VAD、去语气词等新参数）。
+/// 2 → 3：千问默认模型 3.0 → 3.1（3.1 支持近场 VAD 等新参数）。
 /// 只升"从没动过"的旧默认值，主人自己填的模型名原样保留（同快捷键迁移的套路）。
+///
+/// 3 → 4：腾讯 `Hy-ASR-3.0-preview` 官方改名为 `Hy-ASR`。
 fn migrate(cfg: &mut Config) -> bool {
     if cfg.version >= CURRENT_VERSION {
         return false;
@@ -309,6 +324,11 @@ fn migrate(cfg: &mut Config) -> bool {
     if cfg.qwen.model == QWEN_MODEL_LEGACY {
         cfg.qwen.model = QWEN_MODEL.into();
         crate::log::log("配置升级：千问默认模型已从 3.0 升级到 3.1");
+    }
+    // 3 → 4：腾讯引擎改名。只改旧的默认名，用户自己填的其他引擎原样保留。
+    if cfg.version < 4 && cfg.tencent.engine_model_type.trim() == TENCENT_ENGINE_LEGACY {
+        cfg.tencent.engine_model_type = TENCENT_ENGINES[0].into();
+        crate::log::log("配置升级：腾讯引擎 Hy-ASR-3.0-preview 已改名为 Hy-ASR");
     }
     cfg.version = CURRENT_VERSION;
     // 版本号本身就是要落盘的改动，所以这里一律返回 true（幂等靠上面那句早退保证）
@@ -452,15 +472,47 @@ mod tests {
         assert_eq!(cfg.qwen.base_url, QWEN_URL);
         assert_eq!(cfg.qwen.model, QWEN_MODEL);
         assert_eq!(cfg.doubao.resource_id, DOUBAO_RESOURCE);
-        assert_eq!(cfg.tencent.engine_model_type, "Hy-ASR-3.0-preview");
+        assert_eq!(cfg.tencent.engine_model_type, "Hy-ASR");
+    }
+
+    /// 腾讯旧默认引擎名（2026-12-14 官方改名）必须随配置升级自动改成 Hy-ASR；
+    /// 用户自己填的其他引擎名不许动。
+    #[test]
+    fn migrates_legacy_tencent_engine_name() {
+        let mut cfg = Config {
+            version: 3,
+            ..Config::default()
+        };
+        cfg.tencent.engine_model_type = "Hy-ASR-3.0-preview".into();
+        assert!(migrate(&mut cfg), "3 → 4 必须报告配置已改动");
+        assert_eq!(cfg.tencent.engine_model_type, "Hy-ASR");
+        assert_eq!(cfg.version, CURRENT_VERSION);
+        assert!(!migrate(&mut cfg), "已是当前版本时不应再生效");
+
+        let mut custom = Config {
+            version: 3,
+            ..Config::default()
+        };
+        custom.tencent.engine_model_type = "16k_zh_en".into();
+        assert!(migrate(&mut custom), "版本号本身要写回（3 → 4）");
+        assert_eq!(
+            custom.tencent.engine_model_type, "16k_zh_en",
+            "用户自选的引擎不能被改名迁移覆盖"
+        );
     }
 
     /// 主题字段对老配置文件必须是纯增量：文件里没有这一项就落回「跟随系统」，
     /// 主人升级后界面行为一个字都不变（不需要版本迁移）。
     #[test]
     fn theme_defaults_to_system_and_serializes_lowercase() {
-        assert_eq!(serde_json::to_string(&ThemeMode::System).unwrap(), "\"system\"");
-        assert_eq!(serde_json::to_string(&ThemeMode::Light).unwrap(), "\"light\"");
+        assert_eq!(
+            serde_json::to_string(&ThemeMode::System).unwrap(),
+            "\"system\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ThemeMode::Light).unwrap(),
+            "\"light\""
+        );
         assert_eq!(serde_json::to_string(&ThemeMode::Dark).unwrap(), "\"dark\"");
         // 老配置文件：没有任何 theme 字段
         let old: Config = serde_json::from_str(
@@ -711,10 +763,7 @@ mod tests {
         assert!(!first_run, "读失败不算首次运行（界面不该显示成全新安装）");
         assert_eq!(cfg, Config::default(), "读不出来时先用默认值启动");
         let backup = path.with_extension("json.bad");
-        assert!(
-            backup.exists(),
-            "必须留下备份，否则主人的密钥再也找不回来"
-        );
+        assert!(backup.exists(), "必须留下备份，否则主人的密钥再也找不回来");
         assert_eq!(
             std::fs::read_to_string(&backup).unwrap(),
             broken,
