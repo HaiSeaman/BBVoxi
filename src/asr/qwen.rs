@@ -1,10 +1,120 @@
 //! 千问（阿里云百炼）实时语音识别：run-task → 二进制音频流 → result-generated → finish-task。
 //! 地址已核实：wss://dashscope.aliyuncs.com/api-ws/v1/inference（鉴权走 Authorization: Bearer）。
+//!
+//! 支持两种官方模型，参数能力不同（以官方文档为准，不能一股脑全传）：
+//! - `qwen-audio-3.1-asr-flash-streaming`：持续返回中间+最终结果；**不支持**
+//!   `semantic_punctuation_enabled` / `disfluency_removal_enabled` /
+//!   `intermediate_result_enabled`；
+//! - `qwen-audio-3.1-asr-flash-message`：默认只返回定稿，需显式开
+//!   `intermediate_result_enabled` 才有中间结果；支持 `disfluency_removal_enabled`，
+//!   采样率只支持 16000Hz。
+//!
+//! 两者都支持 `vad_model`（3.1）、`heartbeat`、`vocabulary`、`input.context`、`language_hints`。
 
 use super::{hotword_list, pcm_bytes, Kind, Parsed};
 use crate::config::{Options, QwenConfig};
 use serde_json::json;
 use tokio_tungstenite::tungstenite::Message;
+
+/// 千问上下文增强单轮文本上限（官方：每轮 user+assistant 总计不超过 400 字符，超出从末尾截断）。
+const CONTEXT_MAX_CHARS: usize = 400;
+/// 即时热词 `vocabulary` 合并后最多 2000 个。
+const VOCAB_MAX_WORDS: usize = 2000;
+
+/// 是否为千问整句模型（Qwen-Audio-ASR-Message，支持去语气词与中间结果开关）。
+pub fn is_message_model(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.contains("asr-flash-message") || m.ends_with("-message")
+}
+
+/// 是否为千问流式模型（Qwen-Audio-ASR-Streaming / Fun-ASR-Realtime）。
+pub fn is_streaming_model(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.contains("asr-flash-streaming") || m.starts_with("fun-asr")
+}
+
+fn is_fun_asr(model: &str) -> bool {
+    model.trim().to_ascii_lowercase().starts_with("fun-asr")
+}
+
+fn is_paraformer(model: &str) -> bool {
+    model.trim().to_ascii_lowercase().contains("paraformer")
+}
+
+/// 千问-Audio-ASR 家族（流式 / 整句）支持即时热词与上下文。
+fn is_qwen_audio(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.contains("qwen-audio") || m.contains("asr-flash-streaming") || m.contains("asr-flash-message")
+}
+
+/// 「自动添加标点」开关是否对该模型有意义。
+///
+/// 千问实时模型没有关闭标点的参数（文档里 `semantic_punctuation_enabled`
+/// 只属于 Paraformer）；只有用户自己填 Paraformer 模型时才传这个开关。
+pub fn supports_auto_punctuation(model: &str) -> bool {
+    is_paraformer(model)
+}
+
+/// 「口语顺滑 / 去语气词」是否对该模型有效。
+///
+/// 官方明确 `disfluency_removal_enabled` 只在
+/// `qwen-audio-3.1-asr-flash-message` 上生效，流式模型不支持。
+pub fn supports_smooth(model: &str) -> bool {
+    is_message_model(model)
+}
+
+/// `vad_model` 仅适用于 3.1 模型（message 与 streaming 3.1）。
+fn supports_vad_model(model: &str) -> bool {
+    is_message_model(model) || (is_streaming_model(model) && model.contains("3.1"))
+}
+
+fn supports_language_hints(model: &str) -> bool {
+    is_qwen_audio(model) || is_fun_asr(model)
+}
+
+fn supports_heartbeat(model: &str) -> bool {
+    is_qwen_audio(model) || is_fun_asr(model)
+}
+
+fn supports_vocabulary(model: &str) -> bool {
+    is_qwen_audio(model)
+}
+
+/// 界面语言代码 → 千问 `language_hints` 代码；`yue` 不在官方列表里，交给自动检测。
+pub fn language_hint(lang: &str) -> Option<&'static str> {
+    match lang {
+        "zh" => Some("zh"),
+        "en" => Some("en"),
+        "ja" => Some("ja"),
+        "ko" => Some("ko"),
+        "fr" => Some("fr"),
+        "de" => Some("de"),
+        "ru" => Some("ru"),
+        "es" => Some("es"),
+        _ => None,
+    }
+}
+
+/// 把热词拼进一条上下文文本；超过 400 字符的部分丢掉并返回丢弃数量。
+fn context_text(hotwords: &[String]) -> (String, usize) {
+    let mut text = String::new();
+    let mut used = 0usize;
+    let mut omitted = 0usize;
+    for word in hotwords {
+        let chars = word.chars().count();
+        let sep = usize::from(!text.is_empty());
+        if used + sep + chars > CONTEXT_MAX_CHARS {
+            omitted += 1;
+            continue;
+        }
+        if sep == 1 {
+            text.push(' ');
+        }
+        text.push_str(word);
+        used += sep + chars;
+    }
+    (text, omitted)
+}
 
 pub struct Qwen {
     task_id: String,
@@ -24,47 +134,73 @@ impl Qwen {
     }
 
     pub fn start_messages(&self) -> Vec<Message> {
-        let mut body = json!({
+        let model = self.model.trim();
+        let mut parameters = json!({
+            "format": "pcm",
+            "sample_rate": 16_000,
+        });
+        if supports_vad_model(model) {
+            // 近场听写 VAD。官方默认 far_field_meeting_16k 是「远场会议」场景，
+            // 对麦克风说话的输入法场景用近场更准。
+            parameters["vad_model"] = json!("near_meeting_16k");
+        }
+        if supports_heartbeat(model) {
+            // 静音时保持连接，否则长时间不说话会被服务端断开。
+            parameters["heartbeat"] = json!(true);
+        }
+        if supports_smooth(model) {
+            parameters["disfluency_removal_enabled"] = json!(self.options.smooth);
+        }
+        if is_message_model(model) {
+            // 整句模型默认只给最终结果，显式打开才有「边说边出字」。
+            parameters["intermediate_result_enabled"] = json!(true);
+        }
+        if supports_auto_punctuation(model) {
+            parameters["semantic_punctuation_enabled"] = json!(self.options.auto_punctuation);
+        }
+        if supports_language_hints(model) {
+            if let Some(hint) = language_hint(&self.options.language) {
+                parameters["language_hints"] = json!([hint]);
+            }
+        }
+
+        let mut input = json!({});
+        let hotwords = hotword_list(&self.options.hotwords);
+        if !hotwords.is_empty() && supports_vocabulary(model) {
+            // 即时热词：权重 4（官方范围 1~5，高优先但不过分抢占正常识别）。
+            let vocab: serde_json::Map<String, serde_json::Value> = hotwords
+                .iter()
+                .take(VOCAB_MAX_WORDS)
+                .map(|w| (w.clone(), json!(4)))
+                .collect();
+            parameters["vocabulary"] = json!(vocab);
+
+            // 上下文增强：官方限制单轮总长 400 字符，超出会被服务端从末尾截断。
+            let (ctx, omitted) = context_text(&hotwords);
+            if omitted > 0 {
+                crate::log::log(format!(
+                    "千问上下文增强超过 {CONTEXT_MAX_CHARS} 字符上限，已忽略末尾 {omitted} 个词（即时热词词表不受影响）"
+                ));
+            }
+            if !ctx.is_empty() {
+                input["context"] = json!([{
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": ctx }]
+                }]);
+            }
+        }
+
+        let body = json!({
             "header": { "action": "run-task", "task_id": self.task_id, "streaming": "duplex" },
             "payload": {
                 "task_group": "audio",
                 "task": "asr",
                 "function": "recognition",
                 "model": self.model,
-                "parameters": {
-                    "format": "pcm",
-                    "sample_rate": 16_000,
-                    // 语义标点（跟随「自动添加标点」开关）：true 由 LLM 加标点更准但首字更慢，
-                    // false 用 VAD 断句、出字更快
-                    "semantic_punctuation_enabled": self.options.auto_punctuation,
-                    // 去语气词（跟随「口语顺滑」开关）：之前从未传过，开关对千问是摆设
-                    "disfluency_removal_enabled": self.options.smooth,
-                    // 中间结果：官方默认关，显式打开才能「边说边出字」
-                    "intermediate_result_enabled": true,
-                    // 近场听写 VAD。官方默认 far_field_meeting_16k 是「远场会议」场景
-                    // （会议室麦克风收全场声音），对麦克风说话的输入法场景用近场更准
-                    "vad_model": "near_meeting_16k",
-                    // 静音时保持连接，否则长时间不说话会被服务端断开
-                    "heartbeat": true
-                },
-                "input": {}
+                "parameters": parameters,
+                "input": input
             }
         });
-        // 个人词典（热词）：即时热词词表 + 上下文增强，两条都上，
-        // 专有名词（人名/品牌/术语）的命中率才明显。
-        let hotwords = hotword_list(&self.options.hotwords);
-        if !hotwords.is_empty() {
-            // 词 → 权重（官方范围 1~5，4 = 高优先但不过分抢占正常识别）
-            let vocab: serde_json::Map<String, serde_json::Value> = hotwords
-                .iter()
-                .map(|w| (w.clone(), json!(4)))
-                .collect();
-            body["payload"]["parameters"]["vocabulary"] = json!(vocab);
-            body["payload"]["input"]["context"] = json!([{
-                "role": "user",
-                "content": [{ "type": "input_text", "text": hotwords.join(" ") }]
-            }]);
-        }
         vec![Message::text(body.to_string())]
     }
 
@@ -191,26 +327,46 @@ mod tests {
         assert!(matches!(bare.parse(Message::Close(None)), Parsed::Finished));
     }
 
-    /// 「自动添加标点」开关必须真的落到请求参数里（之前不传，开关是摆设）
+    /// 千问流式模型不支持 `semantic_punctuation_enabled`（该参数只属于 Paraformer），
+    /// 不能把「自动添加标点」开关塞给它；只有自定义 Paraformer 模型才传。
     #[test]
-    fn punctuation_toggle_reaches_request() {
-        let cfg = QwenConfig::default();
+    fn streaming_model_does_not_send_unsupported_punctuation_param() {
+        let off = start_json(
+            &QwenConfig::default(),
+            &options_with(|o| o.auto_punctuation = false),
+        );
+        assert!(off["payload"]["parameters"]["semantic_punctuation_enabled"].is_null());
+
+        let cfg = QwenConfig {
+            model: "paraformer-realtime-v2".into(),
+            ..QwenConfig::default()
+        };
         let on = start_json(&cfg, &options_with(|o| o.auto_punctuation = true));
-        assert_eq!(on["payload"]["parameters"]["semantic_punctuation_enabled"], true);
-        let off = start_json(&cfg, &options_with(|o| o.auto_punctuation = false));
         assert_eq!(
-            off["payload"]["parameters"]["semantic_punctuation_enabled"],
-            false
+            on["payload"]["parameters"]["semantic_punctuation_enabled"],
+            true
         );
     }
 
-    /// 回归（千问 3.1）：「口语顺滑」开关必须落到 disfluency_removal_enabled。
-    /// 之前千问的启动帧从不带这个参数，开关对千问是摆设、界面还显示"暂不支持"。
+    /// 「口语顺滑」只对整句模型（qwen-audio-3.1-asr-flash-message）有效；
+    /// 流式模型不能发官方不支持的 `disfluency_removal_enabled`。
     #[test]
-    fn smooth_toggle_reaches_disfluency_removal() {
-        let cfg = QwenConfig::default();
+    fn smooth_only_sent_to_message_model() {
+        let streaming = start_json(&QwenConfig::default(), &options_with(|o| o.smooth = true));
+        assert!(
+            streaming["payload"]["parameters"]["disfluency_removal_enabled"].is_null(),
+            "流式模型不支持去语气词参数"
+        );
+
+        let cfg = QwenConfig {
+            model: crate::config::QWEN_MODEL_MESSAGE.into(),
+            ..QwenConfig::default()
+        };
         let on = start_json(&cfg, &options_with(|o| o.smooth = true));
-        assert_eq!(on["payload"]["parameters"]["disfluency_removal_enabled"], true);
+        assert_eq!(
+            on["payload"]["parameters"]["disfluency_removal_enabled"],
+            true
+        );
         let off = start_json(&cfg, &options_with(|o| o.smooth = false));
         assert_eq!(
             off["payload"]["parameters"]["disfluency_removal_enabled"],
@@ -218,17 +374,99 @@ mod tests {
         );
     }
 
-    /// 千问 3.1 固定参数：近场 VAD + 显式开启中间结果。
-    /// 官方默认远场（far_field_meeting_16k）与中间结果默认关，
-    /// 两项不显式传，输入法场景出字又慢又少。
+    /// 流式 3.1：只传近场 VAD，不传 `intermediate_result_enabled`
+    /// （该参数仅属于整句模型，流式模型本来就持续返回中间结果）。
     #[test]
-    fn near_field_vad_and_intermediate_results() {
+    fn streaming_31_uses_near_field_vad_without_message_only_param() {
         let body = start_json(&QwenConfig::default(), &Options::default());
-        assert_eq!(body["payload"]["parameters"]["vad_model"], "near_meeting_16k");
+        assert_eq!(
+            body["payload"]["parameters"]["vad_model"],
+            "near_meeting_16k"
+        );
+        assert!(body["payload"]["parameters"]["intermediate_result_enabled"].is_null());
+    }
+
+    /// 整句 3.1：近场 VAD + 显式打开中间结果（官方默认关，不开就没有「边说边出字」）。
+    #[test]
+    fn message_model_enables_intermediate_results_and_near_field_vad() {
+        let cfg = QwenConfig {
+            model: crate::config::QWEN_MODEL_MESSAGE.into(),
+            ..QwenConfig::default()
+        };
+        let body = start_json(&cfg, &Options::default());
+        assert_eq!(
+            body["payload"]["parameters"]["vad_model"],
+            "near_meeting_16k"
+        );
         assert_eq!(
             body["payload"]["parameters"]["intermediate_result_enabled"],
             true
         );
+    }
+
+    /// 3.0 流式模型官方文档没有 `vad_model`（仅适用于 3.1），不能传。
+    #[test]
+    fn streaming_30_does_not_send_31_only_vad_model() {
+        let cfg = QwenConfig {
+            model: "qwen-audio-3.0-asr-flash-streaming".into(),
+            ..QwenConfig::default()
+        };
+        let body = start_json(&cfg, &Options::default());
+        assert!(body["payload"]["parameters"]["vad_model"].is_null());
+    }
+
+    /// 识别语言 → `language_hints`（官方支持 zh/en/ja/ko/fr/de/ru/es 等；
+    /// 粤语不在列表里，保持自动检测）。
+    #[test]
+    fn language_selection_reaches_language_hints() {
+        let en = start_json(
+            &QwenConfig::default(),
+            &options_with(|o| o.language = "en".into()),
+        );
+        assert_eq!(en["payload"]["parameters"]["language_hints"], json!(["en"]));
+        let es = start_json(
+            &QwenConfig::default(),
+            &options_with(|o| o.language = "es".into()),
+        );
+        assert_eq!(es["payload"]["parameters"]["language_hints"], json!(["es"]));
+        let auto = start_json(&QwenConfig::default(), &Options::default());
+        assert!(auto["payload"]["parameters"]["language_hints"].is_null());
+        let yue = start_json(
+            &QwenConfig::default(),
+            &options_with(|o| o.language = "yue".into()),
+        );
+        assert!(yue["payload"]["parameters"]["language_hints"].is_null());
+    }
+
+    /// 上下文 400 字符上限：超出部分不能发出去充数（服务端会截断），并保留完整即时热词。
+    #[test]
+    fn context_text_is_truncated_at_400_chars() {
+        let words: Vec<String> = (0..80).map(|i| format!("热词{i:04}")).collect();
+        let (ctx, omitted) = context_text(&words);
+        assert!(ctx.chars().count() <= CONTEXT_MAX_CHARS);
+        assert!(omitted > 0, "80 个 6 字词+空格会超过 400 字符");
+        assert!(ctx.starts_with("热词0000 热词0001"));
+    }
+
+    /// 模型能力识别：界面据此决定开关是否可用，不能把流式/整句搞反。
+    #[test]
+    fn model_capabilities_are_detected() {
+        use crate::config::{QWEN_MODEL, QWEN_MODEL_MESSAGE};
+        assert!(!is_message_model(QWEN_MODEL));
+        assert!(is_streaming_model(QWEN_MODEL));
+        assert!(!supports_smooth(QWEN_MODEL));
+        assert!(!supports_auto_punctuation(QWEN_MODEL));
+
+        assert!(is_message_model(QWEN_MODEL_MESSAGE));
+        assert!(supports_smooth(QWEN_MODEL_MESSAGE));
+        assert!(supports_vad_model(QWEN_MODEL_MESSAGE));
+        assert!(!supports_auto_punctuation(QWEN_MODEL_MESSAGE));
+
+        assert!(supports_vad_model(QWEN_MODEL));
+        assert!(!supports_vad_model("qwen-audio-3.0-asr-flash-streaming"));
+        assert!(is_fun_asr("fun-asr-realtime"));
+        assert!(!supports_vocabulary("fun-asr-realtime"));
+        assert!(supports_vocabulary(QWEN_MODEL));
     }
 
     /// 个人词典（热词）：千问走「即时热词词表 + 上下文增强」两条通道，
@@ -249,7 +487,12 @@ mod tests {
         assert_eq!(body["payload"]["parameters"]["vocabulary"]["宝可梦"], 4);
         assert_eq!(body["payload"]["parameters"]["vocabulary"]["张三丰"], 4);
         assert_eq!(body["payload"]["parameters"]["vocabulary"]["BBVoxi"], 4);
-        assert_eq!(body["payload"]["parameters"]["vocabulary"].as_object().map(|m| m.len()), Some(3));
+        assert_eq!(
+            body["payload"]["parameters"]["vocabulary"]
+                .as_object()
+                .map(|m| m.len()),
+            Some(3)
+        );
         assert_eq!(
             body["payload"]["input"]["context"][0]["content"][0]["text"],
             "宝可梦 张三丰 BBVoxi"

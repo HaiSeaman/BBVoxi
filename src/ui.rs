@@ -4,10 +4,11 @@
 //! 顶部品牌栏 + 三页签分区 + 卡片行布局 + 底部固定操作条；所有颜色来自
 //! `Palette`，支持「跟随系统 / 浅色 / 深色」三选一（见 `ThemeMode`）。
 
+use crate::asr::{qwen, tencent};
 use crate::audio;
 use crate::autostart;
 use crate::config::{
-    Config, Provider, ThemeMode, LANGUAGES, TENCENT_ENGINES, TENCENT_URL,
+    Config, Provider, ThemeMode, LANGUAGES, QWEN_MODEL_PRESETS, TENCENT_ENGINES, TENCENT_URL,
 };
 use crate::hotkey::{self, Hotkey};
 use crate::session::{Cmd, Shared, Snapshot};
@@ -234,7 +235,11 @@ enum UpdateState {
     /// 查到新版本，**等主人点确认**才下载（主人选的"先问一句再装"）
     Found(Box<Release>),
     /// 正在下载
-    Downloading { version: String, done: u64, total: u64 },
+    Downloading {
+        version: String,
+        done: u64,
+        total: u64,
+    },
     /// 已经装好，重启才生效
     Installed { version: String },
     /// 正在起新版本（起完由 `main` 收尾退出）
@@ -368,6 +373,8 @@ pub struct SettingsApp {
     update_rx: Option<std::sync::mpsc::Receiver<UpdateMsg>>,
     /// 主人点了「立刻重启」：交给 `main` 统一执行退出（先收托盘再退，见 main 的退出路径）
     restart_requested: bool,
+    /// 千问模型选「自定义」时上次填写的模型名：在预置/自定义之间来回切时不丢
+    qwen_custom_model: String,
 }
 
 impl SettingsApp {
@@ -379,6 +386,14 @@ impl SettingsApp {
         paused: Arc<AtomicBool>,
     ) -> Self {
         let autostart = autostart::is_enabled();
+        let qwen_custom_model = if QWEN_MODEL_PRESETS
+            .iter()
+            .any(|(m, _)| *m == cfg.qwen.model.trim())
+        {
+            String::new()
+        } else {
+            cfg.qwen.model.trim().to_string()
+        };
         let saved = cfg.clone();
         let mut app = Self {
             edit: cfg,
@@ -403,6 +418,7 @@ impl SettingsApp {
             update: UpdateState::Idle,
             update_rx: None,
             restart_requested: false,
+            qwen_custom_model,
         };
         // 一开始就把麦克风列出来：主人打开「通用」页时下拉栏里就该有东西可选，
         // 而不是要他自己先想起来点一下「刷新」。
@@ -867,31 +883,52 @@ impl SettingsApp {
             );
             sep(ui, p);
 
-            // 标点：腾讯引擎由服务端决定，不支持时禁用并把原因写进说明 ——
-            // 不能给主人一个看起来能拨、实际不接线的开关。
-            // （口语顺滑三家都已接通：千问 3.1 disfluency_removal_enabled、
-            // 豆包 enable_ddc、腾讯 filter_modal。）
-            let punc_ok = !matches!(self.edit.provider, Provider::Tencent);
+            // 标点 / 口语顺滑是否可用按「服务商 + 模型/引擎」判定，不能给主人一个
+            // 看起来能拨、实际不接线的开关：
+            // - 腾讯引擎由服务端决定，不支持关闭标点；filter_modal 仅中文普通话系引擎支持；
+            // - 千问实时模型不支持关闭标点参数（semantic_punctuation 只属于 Paraformer）；
+            //   disfluency_removal_enabled 仅在整句模型 qwen-audio-3.1-asr-flash-message 上生效；
+            // - 豆包 enable_punc / enable_ddc 均支持。
+            let qwen_model = self.edit.qwen.model.trim().to_string();
+            let punc_ok = match self.edit.provider {
+                Provider::Tencent => false,
+                Provider::Qwen => qwen::supports_auto_punctuation(&qwen_model),
+                Provider::Doubao => true,
+            };
+            let punc_desc = match self.edit.provider {
+                Provider::Tencent => "腾讯云引擎由服务端决定，暂不支持此选项",
+                Provider::Qwen if !punc_ok => "千问模型自动加标点，不支持关闭",
+                _ => "识别结果自动补全逗号、句号等标点",
+            };
             setting_row(
                 ui,
                 p,
                 "自动添加标点",
-                if punc_ok {
-                    "识别结果自动补全逗号、句号等标点"
-                } else {
-                    "腾讯云引擎由服务端决定，暂不支持此选项"
-                },
+                punc_desc,
                 &mut self.edit.options.auto_punctuation,
                 punc_ok,
             );
             sep(ui, p);
+
+            let smooth_ok = match self.edit.provider {
+                Provider::Qwen => qwen::supports_smooth(&qwen_model),
+                Provider::Tencent => {
+                    tencent::engine_supports_smooth(&self.edit.tencent.engine_model_type)
+                }
+                Provider::Doubao => true,
+            };
+            let smooth_desc = match self.edit.provider {
+                Provider::Qwen if !smooth_ok => "当前模型不支持；选整句模型后可用",
+                Provider::Tencent if !smooth_ok => "所选引擎不支持（仅 16k_zh 等引擎）",
+                _ => "过滤「嗯、啊」等语气词与重复表述",
+            };
             setting_row(
                 ui,
                 p,
                 "口语顺滑",
-                "过滤「嗯、啊」等语气词与重复表述",
+                smooth_desc,
                 &mut self.edit.options.smooth,
-                true,
+                smooth_ok,
             );
             sep(ui, p);
             self.language_row(ui, p);
@@ -915,12 +952,18 @@ impl SettingsApp {
     /// 三家落实方式不同，详细说明进气泡；选「自动」时行为与从前完全一致。
     fn language_row(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let tip = match self.edit.provider {
-            // 千问模型自身多语种自动检测，选语言不产生任何参数
-            Provider::Qwen => "千问模型自动检测语种（含中英混说），保持「自动」即可",
-            Provider::Doubao => "选定后豆包按该语言识别。官方语言参数仅在整句模式下\
-生效，选定后会自动切换（出字稍晚一两秒）",
-            Provider::Tencent => "选定后腾讯使用对应语言引擎。法语 / 德语 / 俄语 / \
-西班牙语没有实时引擎，识别时会提示换服务商或改回「自动」",
+            Provider::Qwen => {
+                "千问模型自动检测语种；选定后通过 language_hints 提示模型\
+（粤语不在官方列表里，仍靠自动检测）"
+            }
+            Provider::Doubao => {
+                "选定后豆包通过 audio.language 按该语言识别。官方语言参数\
+仅在整句模式下生效，选定后会自动切换整句端点（出字稍晚一两秒）"
+            }
+            Provider::Tencent => {
+                "选定后腾讯使用对应语言引擎（法/德/西用 16k_fr/16k_de/16k_es）；\
+俄语没有实时引擎，识别时会提示换服务商或改回「自动」"
+            }
         };
         labeled_row(ui, "识别语言", p, |ui| {
             let selected = LANGUAGES
@@ -945,10 +988,10 @@ impl SettingsApp {
     }
 
     /// 个人词典（热词）：一行一个词。千问走即时热词 + 上下文增强、
-    /// 豆包走请求级热词；腾讯需控制台预建词表，这里如实说明。
+    /// 豆包走 `request.corpus.context`；腾讯走临时热词表 `hotword_list`。
     fn hotwords_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let desc = if self.edit.provider == Provider::Tencent {
-            "腾讯云需在控制台预建词表，此处填写暂不生效"
+            "腾讯云按临时热词表 hotword_list 生效（最多 128 个，词内不能有空格或逗号）"
         } else {
             "一行一个词（人名、品牌、术语），识别时优先命中"
         };
@@ -1138,7 +1181,7 @@ impl SettingsApp {
         match self.edit.provider {
             Provider::Qwen => {
                 self.secret_row(ui, p, "API Key", "qwen_key", TIP_API_KEY);
-                self.text_row(ui, p, "模型", "qwen_model", TIP_MODEL_QWEN);
+                self.qwen_model_row(ui, p);
                 self.text_row(ui, p, "接口地址", "qwen_url", TIP_ENDPOINT_QWEN);
             }
             Provider::Doubao => {
@@ -1243,7 +1286,10 @@ impl SettingsApp {
                                 .color(p.text),
                         );
                         ui.add_space(6.0);
-                        ui.label(small(format!("你现在用的是 v{}", env!("CARGO_PKG_VERSION"))).color(p.muted));
+                        ui.label(
+                            small(format!("你现在用的是 v{}", env!("CARGO_PKG_VERSION")))
+                                .color(p.muted),
+                        );
                         ui.add_space(8.0);
                         let notes = update::notes_summary(&rel.notes, 400);
                         if !notes.trim().is_empty() {
@@ -1253,8 +1299,10 @@ impl SettingsApp {
                             ui.add_space(8.0);
                         }
                         ui.label(
-                            small("更新包会从 GitHub 下载，下载完自动核对指纹，装好后需要重启一次。")
-                                .color(p.muted),
+                            small(
+                                "更新包会从 GitHub 下载，下载完自动核对指纹，装好后需要重启一次。",
+                            )
+                            .color(p.muted),
                         );
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
@@ -1295,8 +1343,7 @@ impl SettingsApp {
             // 装好了：重启才生效。**绝不能自动重启** —— 主人可能正说话说到一半
             UpdateState::Installed { version } => {
                 let mut choice: Option<bool> = None;
-                let modal =
-                    egui::Modal::new(egui::Id::new("bbvoxi_update_done")).show(ctx, |ui| {
+                let modal = egui::Modal::new(egui::Id::new("bbvoxi_update_done")).show(ctx, |ui| {
                     ui.set_width(320.0);
                     ui.label(heading("更新已装好").strong().color(p.text));
                     ui.add_space(6.0);
@@ -1621,8 +1668,11 @@ impl SettingsApp {
             );
             if self.has_unsaved_changes() {
                 let r = save_btn.rect;
-                ui.painter()
-                    .circle_filled(egui::pos2(r.right() - 5.0, r.top() + 5.0), 3.5, p.on_accent);
+                ui.painter().circle_filled(
+                    egui::pos2(r.right() - 5.0, r.top() + 5.0),
+                    3.5,
+                    p.on_accent,
+                );
             }
             if save_btn.clicked() {
                 self.save();
@@ -1645,9 +1695,7 @@ impl SettingsApp {
             // 免得连点几次同时跑好几个下载。
             let busy = matches!(
                 self.update,
-                UpdateState::Checking
-                    | UpdateState::Downloading { .. }
-                    | UpdateState::Restarting
+                UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Restarting
             );
             let label = match self.update {
                 UpdateState::Checking => "检查中…",
@@ -1820,6 +1868,57 @@ impl SettingsApp {
 
     // —— 字段 ——
 
+    /// 千问模型下拉：两个官方 3.1 预置模型 + 自定义模型名。
+    ///
+    /// 预置项覆盖语音输入最常用的两种形态（流式边说边出字 / 整句更稳）；
+    /// 选「自定义」时下方出现文本框，可填其他同协议的千问 / Fun-ASR 模型名。
+    fn qwen_model_row(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let presets = QWEN_MODEL_PRESETS;
+        let current = self.edit.qwen.model.trim().to_string();
+        let is_custom = !presets.iter().any(|(m, _)| *m == current);
+        let custom_saved = self.qwen_custom_model.clone();
+        let mut pick_custom = false;
+        labeled_row(ui, "模型", p, |ui| {
+            let selected = if is_custom {
+                "自定义模型…"
+            } else {
+                current.as_str()
+            };
+            egui::ComboBox::from_id_salt("qwen_model")
+                .selected_text(body(selected))
+                .width((ui.available_width() - INFO_W - 8.0).max(80.0))
+                .show_ui(ui, |ui| {
+                    for (id, desc) in presets {
+                        let label = format!("{id}（{desc}）");
+                        if ui
+                            .selectable_label(!is_custom && current == *id, label)
+                            .clicked()
+                        {
+                            self.edit.qwen.model = (*id).to_string();
+                        }
+                    }
+                    if ui.selectable_label(is_custom, "自定义模型…").clicked() {
+                        pick_custom = true;
+                    }
+                });
+            info(ui, p, TIP_MODEL_QWEN);
+        });
+        if pick_custom && !is_custom {
+            self.edit.qwen.model = custom_saved;
+        }
+        let now_custom = !presets
+            .iter()
+            .any(|(m, _)| *m == self.edit.qwen.model.trim());
+        if now_custom {
+            labeled_row(ui, "自定义模型", p, |ui| {
+                let width = (ui.available_width() - INFO_W - 8.0).max(80.0);
+                field_edit(ui, &mut self.edit.qwen.model, false, width);
+                info(ui, p, TIP_MODEL_QWEN_CUSTOM);
+            });
+            self.qwen_custom_model = self.edit.qwen.model.trim().to_string();
+        }
+    }
+
     /// 普通文本字段一行（标签左、输入框右、说明进气泡）
     fn text_row(&mut self, ui: &mut egui::Ui, p: &Palette, label: &str, id: &str, tip: &str) {
         labeled_row(ui, label, p, |ui| {
@@ -1953,18 +2052,26 @@ fn small(text: impl Into<String>) -> RichText {
 const TIP_API_KEY: &str = "在所选服务商的控制台里创建 API Key / 密钥，粘贴到这里。\
 「显示/隐藏」只影响这一行怎么显示。";
 
-const TIP_MODEL_QWEN: &str = "千问的模型名，不确定就保持默认\
-（qwen-audio-3.0-asr-flash-streaming）。";
+const TIP_MODEL_QWEN: &str = "千问实时识别模型：\
+qwen-audio-3.1-asr-flash-streaming 边说边出字（推荐默认）；\
+qwen-audio-3.1-asr-flash-message 整句识别更稳，支持「口语顺滑/去语气词」。\
+也可以选「自定义模型…」填写其他同协议的模型名。";
 
-const TIP_ENDPOINT_QWEN: &str = "接口地址，一般不用改：默认是阿里云百炼的官方地址，\
-只有开通了专属业务空间才需要换。";
+const TIP_MODEL_QWEN_CUSTOM: &str = "填写其他兼容本 WebSocket 协议的模型名，\
+例如 qwen-audio-3.0-asr-flash-streaming、fun-asr-realtime。\
+注意 qwen3-asr-flash-realtime 等使用 JSON 事件协议的模型不兼容。";
+
+const TIP_ENDPOINT_QWEN: &str = "接口地址，一般不用改：默认是阿里云百炼兼容地址\
+（旧域名仍可用）；官方推荐业务空间专属域名 \
+wss://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference。";
 
 const TIP_RES_DOUBAO: &str = "火山引擎的资源 ID（控制台里创建实例时给的那串），不确定就保持默认。";
 
 const TIP_APP_ID: &str = "腾讯云语音识别的 App ID（控制台里的数字 ID）。";
 
-const TIP_TENCENT_ENGINE: &str = "腾讯云的识别引擎。Hy-ASR-3.0-preview 只支持 60 秒以内的语音\
-（建议说到 55 秒就停）；16k_zh_en 支持中英混说。";
+const TIP_TENCENT_ENGINE: &str = "腾讯云的识别引擎。Hy-ASR 是混元最新大模型引擎\
+（原 Hy-ASR-3.0-preview 已改名），支持 5 分钟以内、16k 单声道 PCM；\
+16k_zh_en 支持中英混说。";
 
 const TIP_HOTKEY: &str = "修饰键 Ctrl / Alt / Shift / Win 随意搭配（1~4 个都行），主键支持字母、\
 数字、F1~F24、空格、方向键、翻页键和符号键；也可以整组只用修饰键（如 Ctrl + Win，先按住 \
@@ -1972,7 +2079,8 @@ Ctrl 再按 Win，全部松开后生效）。按下时会拦截该组合键。\n
 只有单独一个普通键（如 a）和单独一个修饰键（如 Ctrl）不能当快捷键：\
 前者会在所有程序里吞掉这个键，后者的「按住说话」和 Ctrl+C 分不开。";
 
-const TIP_MIC: &str = "「系统默认」= 跟着 Windows 当前的默认录音设备走（换耳机、插音箱都不用回来改），\
+const TIP_MIC: &str =
+    "「系统默认」= 跟着 Windows 当前的默认录音设备走（换耳机、插音箱都不用回来改），\
 推荐保持这一项。指定某一台之后，每次录音就只用这一台。\n\n\
 选中的设备被拔掉或被停用时，录音会自动退回系统默认设备（那一行会亮起提醒，日志里也有记录），\
 不会因为选错设备就录不出声音来。刚插上的新设备点「刷新」即可出现在列表里。";
@@ -2410,15 +2518,7 @@ fn segmented<T: Copy + PartialEq>(
 
 /// 服务商分段选择器：三家一眼看全，比下拉少一次点击
 fn provider_selector(ui: &mut egui::Ui, p: &Palette, current: &mut Provider) {
-    segmented(
-        ui,
-        p,
-        p.card,
-        current,
-        &Provider::ALL,
-        short_label,
-        true,
-    );
+    segmented(ui, p, p.card, current, &Provider::ALL, short_label, true);
 }
 
 fn short_label(provider: Provider) -> &'static str {
@@ -2459,7 +2559,13 @@ mod test_util {
         let shared = Arc::new(Shared::new(ctx));
         prepare(&shared);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        SettingsApp::new(cfg, shared_cfg, shared, tx, Arc::new(AtomicBool::new(false)))
+        SettingsApp::new(
+            cfg,
+            shared_cfg,
+            shared,
+            tx,
+            Arc::new(AtomicBool::new(false)),
+        )
     }
 }
 
@@ -2526,7 +2632,10 @@ mod tests {
 
         app.discard_changes();
 
-        assert_eq!(app.edit, app.saved, "丢弃之后 edit 必须回到上一次保存的样子");
+        assert_eq!(
+            app.edit, app.saved,
+            "丢弃之后 edit 必须回到上一次保存的样子"
+        );
         assert!(
             !app.has_unsaved_changes(),
             "丢弃之后不该还留着「未保存的改动」"
@@ -2571,7 +2680,10 @@ mod tests {
             download_url: "https://example.invalid/1.5.0.exe".into(),
             digest: Some("sha256:abcdef".into()),
         })));
-        assert!(matches!(app.update, UpdateState::Found(_)), "应当停在等确认");
+        assert!(
+            matches!(app.update, UpdateState::Found(_)),
+            "应当停在等确认"
+        );
         let (line, _) = app.update_line(&p).expect("发现新版本时底部要有字");
         assert!(line.contains("1.5.0"), "要写清是哪个版本：{line}");
 
@@ -2593,12 +2705,11 @@ mod tests {
         // 4) 失败：**不占用底部那行**（否则后面所有状态消息都被它压住），
         //    原因走状态消息如实说出来
         app.apply_update_msg(UpdateMsg::Failed("下载失败：等待超时".into()));
+        assert!(app.update_line(&p).is_none(), "失败不该继续霸占底部那一行");
         assert!(
-            app.update_line(&p).is_none(),
-            "失败不该继续霸占底部那一行"
-        );
-        assert!(
-            app.status.as_ref().is_some_and(|s| !s.ok && s.text.contains("更新失败")),
+            app.status
+                .as_ref()
+                .is_some_and(|s| !s.ok && s.text.contains("更新失败")),
             "失败原因要进状态消息（主人可能只看底部那行）"
         );
     }
@@ -2958,7 +3069,12 @@ mod tests {
             }
             // 主按钮与分段选择器
             check(dark, "主按钮文字", p.on_accent, p.accent);
-            check(dark, "选中的服务商文字", p.accent, tint_over(card, p.accent));
+            check(
+                dark,
+                "选中的服务商文字",
+                p.accent,
+                tint_over(card, p.accent),
+            );
             // 禁用控件：字是"正文色 × DISABLED_ALPHA"画上去的
             check(
                 dark,
@@ -3005,7 +3121,10 @@ mod tests {
                 ));
             });
             let (inactive, hovered, active, noninteractive, alpha) = got.expect("跑过一帧");
-            assert_eq!(inactive, p.text, "没悬停时控件文字要用正文色（dark={dark}）");
+            assert_eq!(
+                inactive, p.text,
+                "没悬停时控件文字要用正文色（dark={dark}）"
+            );
             assert_eq!(hovered, p.text, "鼠标划过时文字不许变色（dark={dark}）");
             assert_eq!(active, p.text, "按下时文字不许变色（dark={dark}）");
             assert_eq!(
@@ -3197,9 +3316,7 @@ mod layout {
         pub fn card_count(&self, card: [u8; 4]) -> usize {
             self.rects
                 .iter()
-                .filter(|r| {
-                    r.fill == card && r.w > 400.0 && r.w < PANEL_MIN_W && r.h > 40.0
-                })
+                .filter(|r| r.fill == card && r.w > 400.0 && r.w < PANEL_MIN_W && r.h > 40.0)
                 .count()
         }
     }
@@ -3409,7 +3526,10 @@ mod layout {
             "下拉栏不能装作是「系统默认」，要写明已选的那台不在线"
         );
         let h = snap.content_height();
-        assert!(h <= 600.0, "选了不在线的麦克风之后，通用页高 {h}px，超预算了");
+        assert!(
+            h <= 600.0,
+            "选了不在线的麦克风之后，通用页高 {h}px，超预算了"
+        );
     }
 
     /// 回归（设备名一长，「刷新」按钮就被顶出窗口、点都点不到）：
@@ -3421,13 +3541,20 @@ mod layout {
     #[test]
     fn a_long_microphone_name_keeps_the_row_inside_the_window() {
         let long = "耳机麦克风 (Jabra Evolve2 65 Hands-Free AG Audio)";
-        let snap = probe_with(full_cfg(), 580.0, 1500.0, |_| {}, Tab::General, |app| {
-            app.mics = vec![audio::MicDevice {
-                id: "wasapi:long".into(),
-                label: long.into(),
-            }];
-            app.edit.options.mic_device = "wasapi:long".into();
-        });
+        let snap = probe_with(
+            full_cfg(),
+            580.0,
+            1500.0,
+            |_| {},
+            Tab::General,
+            |app| {
+                app.mics = vec![audio::MicDevice {
+                    id: "wasapi:long".into(),
+                    label: long.into(),
+                }];
+                app.edit.options.mic_device = "wasapi:long".into();
+            },
+        );
         let mut bad = Vec::new();
         for t in &snap.texts {
             if t.y > snap.h - BOTTOM_RESERVED {
@@ -3499,7 +3626,11 @@ mod layout {
                 ));
             }
         }
-        assert!(bad.is_empty(), "底部区域有文字超出窗口：\n{}", bad.join("\n"));
+        assert!(
+            bad.is_empty(),
+            "底部区域有文字超出窗口：\n{}",
+            bad.join("\n")
+        );
     }
 
     /// 快捷键设得很长时，品牌栏和通用页都不能出问题：副标题**截断**（不换行、
@@ -3619,7 +3750,13 @@ mod layout {
                 continue;
             }
             if t.x + t.w > snap.w - 4.0 {
-                bad.push(format!("x={:.1} w={:.1} right={:.1}：{:?}", t.x, t.w, t.x + t.w, t.s));
+                bad.push(format!(
+                    "x={:.1} w={:.1} right={:.1}：{:?}",
+                    t.x,
+                    t.w,
+                    t.x + t.w,
+                    t.s
+                ));
             }
         }
         assert!(bad.is_empty(), "反馈条有文字超出窗口：\n{}", bad.join("\n"));

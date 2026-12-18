@@ -1,6 +1,7 @@
 //! 腾讯云实时语音识别（WebSocket）。
 //! 地址已核实：wss://asr.cloud.tencent.com/asr/v2/{appid}?{参数}&signature=...
-//! 鉴权是 AppID + SecretID + SecretKey 三元组，本地算 HMAC-SHA1 签名；引擎推荐 Hy-ASR-3.0-preview。
+//! 鉴权是 AppID + SecretID + SecretKey 三元组，本地算 HMAC-SHA1 签名；
+//! 默认引擎 Hy-ASR（官方 2026-12-14 起由 Hy-ASR-3.0-preview 改名，支持 5 分钟以内、16k 单声道 PCM）。
 
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::STANDARD;
@@ -121,9 +122,8 @@ fn tencent_hint(code: i64) -> &'static str {
 
 /// 语言 → 腾讯实时识别引擎映射。
 ///
-/// 腾讯的实时引擎按语言分型号（16k_zh / 16k_yue / 16k_en / 16k_ja / 16k_ko）；
-/// 法语/德语/俄语/西班牙语只有录音文件识别支持、没有实时引擎，
-/// 明确报错（让主人换服务商或改回「自动」），绝不悄悄用错引擎瞎识别。
+/// 腾讯的实时引擎按语言分型号（16k_zh / 16k_yue / 16k_en / 16k_ja / 16k_ko /
+/// 16k_fr / 16k_de / 16k_es）；只有俄语没有实时引擎，明确报错。
 fn engine_for_language(lang: &str) -> Result<Option<&'static str>> {
     match lang {
         // 跟随用户在「语音服务」页自选的引擎
@@ -133,21 +133,93 @@ fn engine_for_language(lang: &str) -> Result<Option<&'static str>> {
         "en" => Ok(Some("16k_en")),
         "ja" => Ok(Some("16k_ja")),
         "ko" => Ok(Some("16k_ko")),
-        // 这四种语言腾讯只有录音文件识别、没有实时引擎：明确报错
-        // （让主人换服务商或改回「自动」），绝不悄悄用中文引擎瞎识别
-        "fr" | "de" | "ru" | "es" => bail!("腾讯云暂不支持该语言的实时识别，请换服务商或改回「自动」"),
+        "fr" => Ok(Some("16k_fr")),
+        "de" => Ok(Some("16k_de")),
+        "es" => Ok(Some("16k_es")),
+        // 俄语没有实时引擎：明确报错，绝不悄悄用中文引擎瞎识别
+        "ru" => bail!("腾讯云暂无俄语实时识别引擎，请换服务商或改回「自动」"),
         // 配置文件手改坏了等极端情况：当「自动」处理，别拦着主人用
         _ => Ok(None),
     }
 }
 
-/// 生成带签名的 WebSocket 地址（`smooth` 控制 filter_modal，对应「口语顺滑」开关；
-/// `language` 非 auto 时覆盖为对应语言的引擎）
-pub fn signed_url(cfg: &TencentConfig, smooth: bool, language: &str) -> Result<String> {
-    signed_url_at(cfg, now_secs(), smooth, language)
+/// 该腾讯引擎是否支持 `filter_modal`（口语顺滑）/ `convert_num_mode`。
+/// 官方文档标注「目前支持中文普通话引擎」，Hy-ASR / 外语引擎不在支持列表里。
+pub fn engine_supports_smooth(engine: &str) -> bool {
+    let e = engine.trim().to_ascii_lowercase();
+    e.starts_with("16k_zh") || e.starts_with("8k_zh")
 }
 
-fn signed_url_at(cfg: &TencentConfig, now: u64, smooth: bool, language: &str) -> Result<String> {
+/// 把个人词典转成腾讯临时热词表 `hotword_list`（`词|权重,词|权重`）。
+///
+/// 官方限制：单个热词不超过 30 字符、不能含空格、最多 128 个；权重 1~11（10 为高优先），
+/// 11 是超级热词、100 是强制替换（可能影响整体字准率），这里统一用稳妥的 10。
+fn hotword_list_param(raw: &str) -> Option<String> {
+    let mut items = Vec::new();
+    for word in crate::asr::hotword_list(raw) {
+        if items.len() >= 128 {
+            break;
+        }
+        if word.chars().count() > 30
+            || word.chars().any(char::is_whitespace)
+            || word.contains(',')
+            || word.contains('|')
+        {
+            continue;
+        }
+        items.push(format!("{word}|10"));
+    }
+    (!items.is_empty()).then(|| items.join(","))
+}
+
+/// 查询串取值编码：只保留 RFC 3986 unreserved（字母数字与 `-._~`），
+/// 中文、`|`、`,` 等必须编码后才能放进 URL；签名原文仍按官方示例用未编码值拼接。
+fn encode_query_value(value: &str) -> String {
+    const QUERY_EXTRA: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+        .add(b' ')
+        .add(b'"')
+        .add(b'#')
+        .add(b'%')
+        .add(b'&')
+        .add(b'+')
+        .add(b',')
+        .add(b'/')
+        .add(b':')
+        .add(b';')
+        .add(b'<')
+        .add(b'=')
+        .add(b'>')
+        .add(b'?')
+        .add(b'@')
+        .add(b'[')
+        .add(b'\\')
+        .add(b']')
+        .add(b'^')
+        .add(b'`')
+        .add(b'{')
+        .add(b'|')
+        .add(b'}');
+    utf8_percent_encode(value, QUERY_EXTRA).to_string()
+}
+
+/// 生成带签名的 WebSocket 地址（`smooth` 控制 filter_modal，对应「口语顺滑」开关；
+/// `language` 非 auto 时覆盖为对应语言的引擎；`hotwords` 转成临时热词表）
+pub fn signed_url(
+    cfg: &TencentConfig,
+    smooth: bool,
+    language: &str,
+    hotwords: &str,
+) -> Result<String> {
+    signed_url_at(cfg, now_secs(), smooth, language, hotwords)
+}
+
+fn signed_url_at(
+    cfg: &TencentConfig,
+    now: u64,
+    smooth: bool,
+    language: &str,
+    hotwords: &str,
+) -> Result<String> {
     let app_id = cfg.app_id.trim();
     let secret_id = cfg.secret_id.trim();
     let secret_key = cfg.secret_key.trim();
@@ -178,25 +250,40 @@ fn signed_url_at(cfg: &TencentConfig, now: u64, smooth: bool, language: &str) ->
     params.insert("voice_id".into(), voice_id);
     params.insert("voice_format".into(), "1".into()); // pcm
     params.insert("needvad".into(), "1".into());
-    params.insert("convert_num_mode".into(), "1".into());
-    params.insert("filter_dirty".into(), "0".into());
-    // 语气词过滤（=「口语顺滑」开关）：之前写死 0，开关对腾讯是摆设
-    params.insert("filter_modal".into(), if smooth { "1" } else { "0" }.into());
-    params.insert("filter_punc".into(), "0".into());
+    if engine_supports_smooth(engine) {
+        // 以下参数官方文档均标注「目前支持中文普通话引擎」，非中文引擎不下发。
+        params.insert("convert_num_mode".into(), "1".into());
+        params.insert("filter_dirty".into(), "0".into());
+        params.insert("filter_punc".into(), "0".into());
+        // 语气词过滤（=「口语顺滑」开关）：仅中文普通话系引擎文档支持
+        params.insert("filter_modal".into(), if smooth { "1" } else { "0" }.into());
+    }
+    if let Some(list) = hotword_list_param(hotwords) {
+        params.insert("hotword_list".into(), list);
+    }
 
-    let query = params
+    // 签名原文：官方要求按字典序、用未编码的参数值拼接
+    let sign_query = params
         .iter()
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join("&");
-    let origin = format!("asr.cloud.tencent.com/asr/v2/{app_id}?{query}");
+    let sign_origin = format!("asr.cloud.tencent.com/asr/v2/{app_id}?{sign_query}");
 
     let mut mac = Hmac::<Sha1>::new_from_slice(secret_key.as_bytes()).context("SecretKey 非法")?;
-    mac.update(origin.as_bytes());
+    mac.update(sign_origin.as_bytes());
     let signature = STANDARD.encode(mac.finalize().into_bytes());
-    let encoded = utf8_percent_encode(&signature, NON_ALPHANUMERIC).to_string();
+    let encoded_sig = utf8_percent_encode(&signature, NON_ALPHANUMERIC).to_string();
 
-    Ok(format!("wss://{origin}&signature={encoded}"))
+    // 真正放进 URL 的查询串要逐项编码（中文、竖线等）
+    let url_query = params
+        .iter()
+        .map(|(k, v)| format!("{k}={}", encode_query_value(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    Ok(format!(
+        "wss://asr.cloud.tencent.com/asr/v2/{app_id}?{url_query}&signature={encoded_sig}"
+    ))
 }
 
 fn now_secs() -> u64 {
@@ -223,12 +310,12 @@ mod tests {
             app_id: "1259223000".into(),
             secret_id: "AKIDexample".into(),
             secret_key: "SecretKeyExample".into(),
-            engine_model_type: "Hy-ASR-3.0-preview".into(),
+            engine_model_type: "Hy-ASR".into(),
         }
     }
 
     /// 回归（断线被说成"没有识别到内容"）：腾讯收到**任何**关闭帧都当成
-    /// "识别正常结束"，关闭码和原因全丢 —— 包括 60 秒引擎上限踢人、鉴权掉线。
+    /// "识别正常结束"，关闭码和原因全丢 —— 鉴权掉线、服务端过载都会这样。
     /// 主人得到的却是「没有识别到内容，请靠近麦克风再说一次」，完全被带偏。
     #[test]
     fn abnormal_close_reports_the_reason() {
@@ -255,7 +342,10 @@ mod tests {
             reason: "done".into(),
         }));
         assert!(matches!(normal.parse(frame), Parsed::Finished));
-        assert!(matches!(Tencent::new().parse(Message::Close(None)), Parsed::Finished));
+        assert!(matches!(
+            Tencent::new().parse(Message::Close(None)),
+            Parsed::Finished
+        ));
     }
 
     #[test]
@@ -269,10 +359,10 @@ mod tests {
 
     #[test]
     fn url_contains_required_params_and_signature() {
-        let url = signed_url_at(&cfg(), 1_743_000_000, true, "auto").unwrap();
+        let url = signed_url_at(&cfg(), 1_743_000_000, true, "auto", "").unwrap();
         assert!(url.starts_with("wss://asr.cloud.tencent.com/asr/v2/1259223000?"));
         for key in [
-            "engine_model_type=Hy-ASR-3.0-preview",
+            "engine_model_type=Hy-ASR",
             "expired=1743003600",
             "nonce=",
             "secretid=AKIDexample",
@@ -299,38 +389,86 @@ mod tests {
         assert_eq!(keys, sorted);
     }
 
-    /// 「口语顺滑」开关必须真的落到 filter_modal 参数里
+    /// 「口语顺滑」只对中文普通话系引擎（如 16k_zh）传 filter_modal；
+    /// Hy-ASR 文档不支持该参数，不能假装开关有效。
     #[test]
-    fn smooth_toggle_reaches_filter_modal() {
-        let on = signed_url_at(&cfg(), 1_743_000_000, true, "auto").unwrap();
+    fn smooth_only_sent_for_mandarin_engine() {
+        let zh = TencentConfig {
+            engine_model_type: "16k_zh".into(),
+            ..cfg()
+        };
+        let on = signed_url_at(&zh, 1_743_000_000, true, "auto", "").unwrap();
         assert!(on.contains("filter_modal=1"));
-        let off = signed_url_at(&cfg(), 1_743_000_000, false, "auto").unwrap();
+        let off = signed_url_at(&zh, 1_743_000_000, false, "auto", "").unwrap();
         assert!(off.contains("filter_modal=0"));
+
+        let hy = signed_url_at(&cfg(), 1_743_000_000, true, "auto", "").unwrap();
+        assert!(!hy.contains("filter_modal="), "Hy-ASR 不该传 filter_modal");
+        assert!(!hy.contains("convert_num_mode="));
     }
 
     /// 识别语言 → 腾讯引擎映射：非 auto 时覆盖用户自选引擎；
-    /// auto 时用用户自选引擎；不支持的语言（腾讯无实时引擎）明确报错。
+    /// auto 时用用户自选引擎；法/德/西有实时引擎，俄语没有、明确报错。
     #[test]
     fn language_overrides_engine_and_unsupported_errors() {
-        // 选了英语 → 引擎必须换成 16k_en（而不是用户自选的 Hy-ASR-3.0-preview）
-        let en = signed_url_at(&cfg(), 1_743_000_000, true, "en").unwrap();
-        assert!(en.contains("engine_model_type=16k_en"), "选英语应切 16k_en：{en}");
-        let yue = signed_url_at(&cfg(), 1_743_000_000, true, "yue").unwrap();
+        // 选了英语 → 引擎必须换成 16k_en（而不是用户自选的 Hy-ASR）
+        let en = signed_url_at(&cfg(), 1_743_000_000, true, "en", "").unwrap();
+        assert!(
+            en.contains("engine_model_type=16k_en"),
+            "选英语应切 16k_en：{en}"
+        );
+        let yue = signed_url_at(&cfg(), 1_743_000_000, true, "yue", "").unwrap();
         assert!(yue.contains("engine_model_type=16k_yue"));
+        for (lang, engine) in [("fr", "16k_fr"), ("de", "16k_de"), ("es", "16k_es")] {
+            let u = signed_url_at(&cfg(), 1_743_000_000, true, lang, "").unwrap();
+            assert!(
+                u.contains(&format!("engine_model_type={engine}")),
+                "{lang} 应切 {engine}"
+            );
+        }
         // auto → 用户自选引擎
-        let auto = signed_url_at(&cfg(), 1_743_000_000, true, "auto").unwrap();
-        assert!(auto.contains("engine_model_type=Hy-ASR-3.0-preview"));
-        // 法语：腾讯没有实时引擎，必须报错而不是拿中文引擎瞎识别
-        let fr = signed_url_at(&cfg(), 1_743_000_000, true, "fr");
-        assert!(fr.is_err(), "无实时引擎的语言必须报错");
-        assert!(fr.unwrap_err().to_string().contains("暂不支持"));
+        let auto = signed_url_at(&cfg(), 1_743_000_000, true, "auto", "").unwrap();
+        assert!(auto.contains("engine_model_type=Hy-ASR"));
+        // 俄语：腾讯没有实时引擎，必须报错而不是拿中文引擎瞎识别
+        let ru = signed_url_at(&cfg(), 1_743_000_000, true, "ru", "");
+        assert!(ru.is_err(), "无实时引擎的语言必须报错");
+        assert!(ru.unwrap_err().to_string().contains("暂无俄语"));
+    }
+
+    /// 个人词典 → 临时热词表 `hotword_list`（词|权重，逗号分隔，URL 编码）。
+    #[test]
+    fn hotwords_become_url_encoded_hotword_list() {
+        let url = signed_url_at(&cfg(), 1_743_000_000, true, "auto", "宝可梦\n张三丰\n").unwrap();
+        assert!(url.contains("hotword_list="), "应带 hotword_list 参数");
+        // 中文和 | 必须 URL 编码，不能直接把空格/竖线塞进 URL
+        assert!(!url.contains('|'), "竖线必须编码");
+        assert!(
+            url.contains("%E5%AE%9D%E5%8F%AF%E6%A2%A6%7C10"),
+            "热词应编码为 UTF-8 + |10"
+        );
+        // 含空格 / 逗号 / 竖线的词不符合腾讯限制，应被过滤
+        let filtered = signed_url_at(
+            &cfg(),
+            1_743_000_000,
+            true,
+            "auto",
+            "有 空格\n含,逗号\n含|竖线\n正常词",
+        )
+        .unwrap();
+        assert!(!filtered.contains("%E6%9C%89%20"), "带空格的词应被过滤");
+        assert!(filtered.contains("%E6%AD%A3%E5%B8%B8%E8%AF%8D%7C10"));
+        assert!(
+            !filtered.contains("%E5%90%AB%7C%E7%AB%96%E7%BA%BF"),
+            "带竖线的词应被过滤"
+        );
+        assert_eq!(filtered.matches("hotword_list=").count(), 1);
     }
 
     #[test]
     fn missing_credentials_is_rejected() {
         let mut c = cfg();
         c.secret_key = "  ".into();
-        assert!(signed_url_at(&c, 0, true, "auto").is_err());
+        assert!(signed_url_at(&c, 0, true, "auto", "").is_err());
     }
 
     /// 回归（腾讯最后一包永不结束会话 → 主人松手后白等 8 秒超时）：
