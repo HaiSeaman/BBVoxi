@@ -64,26 +64,24 @@ fn utf16_z(text: &str) -> Vec<u16> {
 
 /// 把 `text` 放进剪贴板
 pub fn write_text(text: &str) -> Result<()> {
-    let units = utf16_z(text);
-    let bytes = units.len() * 2;
-
     let _guard = open()?;
+    write_text_locked(text)
+}
+
+/// 在**已经打开**剪贴板的前提下写入。
+///
+/// 为什么先记下旧文本：`EmptyClipboard` 之后如果 `SetClipboardData` 失败，主人的
+/// 剪贴板就被清空了、而我们又没换上新的 —— 那是他复制了半天的内容。记一份是为了
+/// 这种情况下把旧文本放回去（尽力而为：放不回去就在错误里如实说）。
+fn write_text_locked(text: &str) -> Result<()> {
+    let previous = read_text_locked();
     // 顺序要紧：先备好新内容，**最后**才 EmptyClipboard。反过来的话，
-    // 后面任一步失败都会留下"主人的内容已经被清掉、我们又没换上新的"
-    // 这种最糟状态 —— 那时我们手里连他原来那份的副本都没有。
+    // 后面任一步失败都会留下"主人的内容已经被清掉、我们又没换上新的"这种最糟状态。
+    let hglobal = alloc_filled(&utf16_z(text))?;
+    // SAFETY: 剪贴板已由调用方打开；hglobal 是 `alloc_filled` 刚分配并填好的内存
     unsafe {
-        // 必须 GMEM_MOVEABLE：这块内存要交给内核跨进程搬运，不是我们的堆内存
-        let hglobal = GlobalAlloc(GMEM_MOVEABLE, bytes)?;
-        let dst = GlobalLock(hglobal);
-        if dst.is_null() {
-            let _ = GlobalFree(Some(hglobal));
-            return Err(anyhow!("剪贴板内存锁定失败"));
-        }
-        std::ptr::copy_nonoverlapping(units.as_ptr(), dst as *mut u16, units.len());
-        let _ = GlobalUnlock(hglobal);
-        // 到这一步新内容已经就位，紧接着换上：中间没有任何可失败的步骤。
-        // 但清空失败也要**手动**把这块全局内存还回去 —— 用 `?` 直接返回会漏掉
-        // GlobalFree，而 GMEM_MOVEABLE 是系统全局内存，泄漏了会一直挂在进程里。
+        // 清空失败要**手动**把这块全局内存还回去 —— 用 `?` 直接返回会漏掉 GlobalFree，
+        // 而 GMEM_MOVEABLE 是系统全局内存，泄漏了会一直挂在进程里。
         if let Err(e) = EmptyClipboard() {
             let _ = GlobalFree(Some(hglobal));
             return Err(anyhow!("清空剪贴板失败：{e}"));
@@ -91,8 +89,50 @@ pub fn write_text(text: &str) -> Result<()> {
         // 成功之后所有权归系统，不能再 GlobalFree —— 释放它会留下悬空句柄
         if let Err(e) = SetClipboardData(format(), Some(HANDLE(hglobal.0))) {
             let _ = GlobalFree(Some(hglobal));
-            return Err(anyhow!("写入剪贴板失败：{e}"));
+            // 换上失败：主人的剪贴板已经被清空。尽力把原来那份文本放回去
+            let restored = previous
+                .as_deref()
+                .map(|old| put_data(&utf16_z(old)).is_ok())
+                .unwrap_or(false);
+            return Err(anyhow!(
+                if restored {
+                    format!("写入剪贴板失败：{e}（已把原来的内容放回剪贴板）")
+                } else {
+                    format!("写入剪贴板失败：{e}（剪贴板原有内容已无法恢复）")
+                }
+            ));
         }
+    }
+    Ok(())
+}
+
+/// 分配一块可移动全局内存并填入 UTF-16 数据。返回的句柄由调用方负责
+/// `GlobalFree`（失败时）或交给剪贴板（成功时）。
+fn alloc_filled(units: &[u16]) -> Result<HGLOBAL> {
+    // SAFETY: 只调用系统分配/锁定接口，失败路径都已处理；
+    // 锁定的内存至少有 units.len() * 2 字节，拷贝不越界
+    unsafe {
+        // 必须 GMEM_MOVEABLE：这块内存要交给内核跨进程搬运，不是我们的堆内存
+        let hglobal = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2)?;
+        let dst = GlobalLock(hglobal);
+        if dst.is_null() {
+            let _ = GlobalFree(Some(hglobal));
+            return Err(anyhow!("剪贴板内存锁定失败"));
+        }
+        std::ptr::copy_nonoverlapping(units.as_ptr(), dst as *mut u16, units.len());
+        let _ = GlobalUnlock(hglobal);
+        Ok(hglobal)
+    }
+}
+
+/// 把一份 UTF-16 数据直接交给（已打开、已清空的）剪贴板
+fn put_data(units: &[u16]) -> Result<()> {
+    let hglobal = alloc_filled(units)?;
+    // SAFETY: hglobal 是刚分配并填好的可移动全局内存；成功后所有权归系统，失败时仍归我们
+    let result = unsafe { SetClipboardData(format(), Some(HANDLE(hglobal.0))) };
+    if let Err(e) = result {
+        let _ = unsafe { GlobalFree(Some(hglobal)) };
+        return Err(anyhow!("写入剪贴板失败：{e}"));
     }
     Ok(())
 }
@@ -101,22 +141,29 @@ pub fn write_text(text: &str) -> Result<()> {
 /// （主人复制的是图片/文件，或剪贴板正被占用）—— 调用方据此决定"没得还原"。
 pub fn read_text() -> Option<String> {
     let _guard = open().ok()?;
+    read_text_locked()
+}
+
+/// 在**已经打开**剪贴板的前提下读取文本
+fn read_text_locked() -> Option<String> {
+    // SAFETY: 剪贴板已打开；句柄只在本次读取期间使用
     unsafe {
         let handle = GetClipboardData(format()).ok()?;
         let hglobal = HGLOBAL(handle.0);
-        let ptr = GlobalLock(hglobal) as *const u16;
-        if ptr.is_null() {
-            return None;
-        }
-        // GlobalSize 给的是字节数；长度按"到第一个 NUL 为止"算，
-        // 不信任 size（延迟渲染/别人写坏的情况下它未必等于真实长度）
+        // 先问大小、再锁定：规范只**要求**文本格式用可移动全局内存，并不保证每个
+        // 程序都照做；对付不了的句柄 GlobalSize 会给 0，直接当作"读不出来"，不去硬锁它。
+        // GlobalSize 给的是字节数；长度按"到第一个 NUL 为止"算，不信任 size
+        //（延迟渲染/别人写坏的情况下它未必等于真实长度）
         let cap = GlobalSize(hglobal) / 2;
         if cap == 0 {
             // GlobalSize 返回 0 = 这块内存现在读不出来（句柄已被换掉、延迟渲染还没
             // 落地）。必须返回 None（"读不出来"），**不能**把它当成"剪贴板里是空
             // 字符串"：调用方 `write_text_verified` 会因此报一句"剪贴板可能已被
             // 其他程序改写"—— 一个编造出来的诊断，排障时会被引到错方向。
-            let _ = GlobalUnlock(hglobal);
+            return None;
+        }
+        let ptr = GlobalLock(hglobal) as *const u16;
+        if ptr.is_null() {
             return None;
         }
         let mut len = 0;

@@ -451,13 +451,65 @@ fn fetch_to_file(
 /// 它按标准姿势做「旧文件改名让位 → 新文件原子就位 → 本进程退出后由它的小助手
 /// 删掉旧文件」。它要求程序所在目录**可写**（`precheck_dir` 已经提前查过）。
 pub fn install(downloaded: &Path) -> Result<()> {
+    let exe = std::env::current_exe().context("定位当前程序路径失败")?;
+    // 先留一份旧版本备份。`self_replace` 第一步就把当前 exe 改名让位，之后任何一步
+    // 失败（小助手起不来、磁盘满、临时文件改名失败）它都**不会回滚** —— 原路径上
+    // 会空着，主人关掉程序就找不到 BBVoxi.exe 了，只能重新去 GitHub 下载。
+    let backed_up = std::fs::copy(&exe, backup_path(&exe)).is_ok();
+    if !backed_up {
+        crate::log::log("更新前没能留下旧版本备份（目录可能只读），替换失败时无法自动回滚");
+    }
+
     let outcome = self_replace::self_replace(downloaded)
         .context("替换程序文件失败（可能被杀软/别的程序占用，或目录没有写权限）");
+    if outcome.is_err() && backed_up && !exe.exists() {
+        restore_backup(&exe, "替换程序文件失败");
+    }
     // 下载的那份**不管成没成都删掉**：成了的话内容已经拷进去了，留着只会让主人
     // 下次在目录里看到一个多余的 `BBVoxi-x.y.z.new.exe`；没成的话它也没用了
     // （下次更新会重新下）。
     let _ = std::fs::remove_file(downloaded);
     outcome
+}
+
+/// 旧版本备份的路径：与程序同目录的 `BBVoxi.bak.exe`
+fn backup_path(exe: &Path) -> PathBuf {
+    exe.with_extension("bak.exe")
+}
+
+/// 把备份的旧版本放回原路径（会覆盖掉装坏的新文件）。成功返回 true。
+fn restore_backup(exe: &Path, why: &str) -> bool {
+    let backup = backup_path(exe);
+    if !backup.exists() {
+        return false;
+    }
+    match std::fs::rename(&backup, exe) {
+        Ok(()) => {
+            crate::log::log(format!("{why}：已把旧版本放回原路径"));
+            true
+        }
+        Err(e) => {
+            crate::log::log(format!(
+                "{why}：没能把旧版本放回原路径（{e}），请手动把 {} 改名为 {}",
+                backup.display(),
+                exe.display()
+            ));
+            false
+        }
+    }
+}
+
+/// 启动时清掉上次更新留下的旧版本备份。
+///
+/// 备份只在"新版本还没被确认能起来"的那一小段时间里有意义；新版本既然已经正常
+/// 启动了，留着它只会让主人以为目录里多了一个要用的文件。删不掉就算了，不拦启动。
+pub fn cleanup_stale_backup() {
+    if let Ok(exe) = std::env::current_exe() {
+        let backup = backup_path(&exe);
+        if backup.exists() {
+            let _ = std::fs::remove_file(&backup);
+        }
+    }
 }
 
 /// 起一个新进程跑刚装上的新版本；调用方随后应当立刻退出本进程。
@@ -478,10 +530,24 @@ pub fn restart() -> Result<()> {
         .context("启动新版本失败，请手动双击 BBVoxi.exe")?;
     std::thread::sleep(RESTART_SMOKE_WAIT);
     match child.try_wait() {
-        Ok(None) => Ok(()),
-        Ok(Some(status)) => bail!(
-            "新版本刚启动就退出了（{status}）：更新可能没成功，请点「手动下载」重新下一份"
-        ),
+        Ok(None) => {
+            // 新版本确实起来了：旧版本备份没用了
+            let _ = std::fs::remove_file(backup_path(&exe));
+            Ok(())
+        }
+        Ok(Some(status)) => {
+            // 装上去的新文件是坏的：把旧版本放回原路径，老进程继续好好活着
+            let restored =
+                restore_backup(&exe, &format!("新版本刚启动就退出了（{status}）"));
+            bail!(
+                "新版本刚启动就退出了（{status}）：更新没成功。{}",
+                if restored {
+                    "已把旧版本放回原路径，请点「手动下载」重新下一份"
+                } else {
+                    "请点「手动下载」重新下一份"
+                }
+            )
+        }
         Err(e) => bail!("无法确认新版本是否启动（{e}）：请手动双击 BBVoxi.exe 试试"),
     }
 }

@@ -204,6 +204,9 @@ pub fn start(wanted: &str, level: Arc<AtomicU32>) -> Result<Capture> {
                 tail_lost: thread_tail_lost.clone(),
                 level: thread_level,
             };
+            // 出错回调只把原因放进共享槽（回调里不写日志），由这里轮询时写进日志
+            let err_slot = handles.error.clone();
+            let mut err_logged = false;
             let stream = match build_stream(handles, &wanted) {
                 Ok(s) => s,
                 Err(e) => {
@@ -221,6 +224,7 @@ pub fn start(wanted: &str, level: Arc<AtomicU32>) -> Result<Capture> {
             // `log_callback_notes`：回调里不能写日志）。
             while !thread_stopped.load(Ordering::Relaxed) {
                 log_callback_notes(&thread_dropped, &thread_tail_lost);
+                log_mic_error_once(&err_slot, &mut err_logged);
                 std::thread::sleep(Duration::from_millis(50));
             }
             // 会话可能还在等"尾帧补发完"：这里再给回调一点时间（**回调每来一批音频
@@ -231,7 +235,12 @@ pub fn start(wanted: &str, level: Arc<AtomicU32>) -> Result<Capture> {
             }
             // 收工前把最后积压的话说完（否则"尾帧丢了"这条日志永远不会出现）
             log_callback_notes(&thread_dropped, &thread_tail_lost);
+            // 出错回调一置位 stopped 上面循环就会退出，所以这里还要再补写一次原因
+            log_mic_error_once(&err_slot, &mut err_logged);
             drop(stream);
+            // `drop(stream)` 会等采集回调线程收工，其间仍可能跑最后一次回调并置位
+            // "尾帧丢了 / 丢帧了" —— 再收一次尾，否则最关键的这次现场恰恰被吞掉
+            log_callback_notes(&thread_dropped, &thread_tail_lost);
         })
         .context("启动音频线程失败")?;
 
@@ -299,6 +308,20 @@ fn log_callback_notes(frame_dropped: &AtomicBool, tail_lost: &AtomicBool) {
     }
 }
 
+/// 把出错回调放进共享槽的原因写进日志（只写一次）。
+/// 回调本身跑在音频线程上不能写日志（见 `build_stream` 里 `on_err` 的说明），所以由
+/// 采集线程在这里代写 —— 注意只**读**不取走：这份原因会话收尾时还要拿去报给主人。
+fn log_mic_error_once(error: &Mutex<Option<String>>, logged: &mut bool) {
+    if *logged {
+        return;
+    }
+    let guard = error.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(msg) = guard.as_ref() {
+        crate::log::log(format!("麦克风采集错误：{msg}"));
+        *logged = true;
+    }
+}
+
 fn build_stream(handles: CaptureHandles, wanted: &str) -> Result<cpal::Stream> {
     let host = cpal::default_host();
     let device = pick_input_device(&host, wanted)?;
@@ -323,10 +346,11 @@ fn build_stream(handles: CaptureHandles, wanted: &str) -> Result<cpal::Stream> {
     let on_err = {
         let stopped = handles.stopped.clone();
         let error = handles.error.clone();
+        // 这个回调跑在**音频线程**上，只做两件最轻的事。原因**不在这里写日志**：
+        // 写日志要抢全局锁 + 文件 I/O，音频线程被拖住几十毫秒就直接丢音；
+        // 原因由采集线程轮询时写进日志（见 `log_mic_error_once`）。
         move |e: cpal::StreamError| {
-            let msg = format!("{e}");
-            crate::log::log(format!("麦克风采集错误：{msg}"));
-            *error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+            *error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{e}"));
             stopped.store(true, Ordering::Relaxed);
         }
     };

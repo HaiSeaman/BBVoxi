@@ -49,10 +49,11 @@ impl Qwen {
             }
         });
         // 停顿多久判一句话说完。0 = 不传，用官方默认 800ms（行为与升级前一致）。
-        // 官方范围 [200, 6000]，界面上只给安全档位。
+        // 官方范围 [200, 6000]，界面上只给安全档位；手改配置写出的越界值在这里夹住
+        // （和豆包一样），否则服务端会直接拒绝整个会话。
         if self.options.sentence_silence_ms > 0 {
             body["payload"]["parameters"]["max_sentence_silence"] =
-                json!(self.options.sentence_silence_ms);
+                json!(self.options.sentence_silence_ms.clamp(200, 6000));
         }
         // 保留方言说法：官方注明仅 3.1 系列支持，用户改成老模型名时不硬塞
         if self.options.keep_dialect && self.model.contains("3.1") {

@@ -226,7 +226,14 @@ impl LiveTyper {
         // 这里要是返回 Ok，主人刚说的话两条路都走不通 —— 既不进目标程序、
         // 也不进剪贴板，直接丢掉。
         if let Some(reason) = &self.failure {
-            return Err(anyhow!("{reason}"));
+            // 中途失败时目标窗口里可能留着半句话（已经打进去、退格又删不掉的那截）：
+            // 说出来，主人才知道要去检查一下，而不是只看到"结果在剪贴板里"。
+            let leftover = if self.sent.is_empty() {
+                ""
+            } else {
+                "（目标窗口里可能残留半句话，请检查）"
+            };
+            return Err(anyhow!("{reason}{leftover}"));
         }
         // 测试模式：结果只回显在设置窗里，「永不外打」是软件对主人的承诺。
         // 返回 true 表示"无需（也严禁）再由调用方兜底" —— 这条路绝不许碰剪贴板。

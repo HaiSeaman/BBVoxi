@@ -1,14 +1,19 @@
-//! 录音悬浮条：屏幕底部居中的**圆角长方形**悬浮条，显示实时彩虹波形、计时和状态。
+//! 录音悬浮条：屏幕底部居中的**圆角长方形**悬浮条，显示实时彩虹音符、彩虹计时和状态。
 //!
 //! 设计取舍（为什么这样做）：
 //! - **圆角长方形**：窗口用 Win32 `SetWindowRgn` 裁成圆角长方形（见 `apply_rounded_region`），
 //!   就算显卡/驱动不支持逐像素透明，四角也不存在、不会露出直角方块；
-//!   内部是深靛蓝玻璃底 + 细亮边，只留彩色波形、大号等宽计时与状态文字。
+//!   内部是深靛蓝玻璃底 + 细亮边，只留彩色音符、大号等宽计时与状态文字。
+//! - **留白左右对称**：宽度不写死，而是「左留白 + 音符组 + 间隔 + 计时 + 右留白」算出来的
+//!   （`pill_width`）；内容整组水平居中（`centered_left`），左右留白因此永远相等。
+//!   文字再按实测的字体墨迹中心做上下修正（`CJK_INK_DROP_EM` / `MONO_INK_RISE_EM`），
+//!   免得「行框居中、墨迹偏上或偏下」造成上下留白不等。
+//! - **一条彩虹**：9 根音符从琥珀过渡到薄荷绿；计时数字用同一条彩虹、方向相反
+//!   （两端暖、中间冷），整条左右对称。
 //! - **同进程 egui 第二视口**：复用主界面的字体、主题和渲染栈，不新开进程/线程，
 //!   不加载图片或动图；只在录音/识别期间注册，空闲时视口直接销毁，平时零占用。
 //! - **无左右图标**：按主人要求去掉最左红点与最右按钮/小锁；取消用 Esc、锁定在托盘/设置里。
-//! - **纯矢量绘制**：波形条、圆点、文字描边全是矩形/线段/字形，
-//!   每帧不分配内存；动画只在录音时以约 30 帧刷新。
+//! - **纯矢量绘制**：音符条、圆点、文字描边全是矩形/线段/字形；动画只在录音时以约 30 帧刷新。
 //! - **音量来自音频回调**：`audio::start` 在原有回调里顺手算 RMS 写进原子值，
 //!   这里只做取值、平滑和绘制，不加锁、不做 FFT。
 //! - **不抢焦点**：视口初始不激活 + 鼠标点击穿透（锁定时）+ Win32 补上
@@ -20,9 +25,10 @@
 use crate::config::{Config, OverlaySize};
 use crate::session::Shared;
 use eframe::egui;
-use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use egui::text::{LayoutJob, TextFormat};
+use egui::{Color32, CornerRadius, FontId, Galley, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// 悬浮视口的窗口标题：仅用于 Win32 按标题找到它并补上「不激活」样式，界面看不到。
 const OVERLAY_TITLE: &str = "BBVoxi Overlay";
@@ -35,18 +41,27 @@ fn viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("bbvoxi_recording_overlay")
 }
 
-/// 三档大小对应的全部尺寸（逻辑像素）。改一处即可整体缩放，保证比例稳定。
+/// 三档大小对应的全部尺寸（逻辑像素）。
+///
+/// 宽度故意不放进这里：它由 `pill_width` 按内容算出来，改字号/条宽/留白时
+/// 不用再手工同步宽度，左右留白也就不会一边长一边短。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Metrics {
-    pub w: f32,
     pub h: f32,
+    /// 左右留白：内容组两侧到圆角条边缘的距离，两侧相同
     pub pad: f32,
-    /// 中间彩虹波形：条宽、条间距、最大条高
+    /// 音符条：条宽、条间距、最大条高
     pub bar_w: f32,
     pub bar_gap: f32,
     pub bar_max_h: f32,
-    /// 计时与「识别中…」的字号（加大过，远看清楚）
+    /// 音符组与计时数字之间的间隔
+    pub group_gap: f32,
+    /// 计时与状态文字的字号（加大过，远看清楚）
     pub font: f32,
+    /// 「识别中」三个小圆点：最大半径、圆心间距、圆点组与文字的间隔
+    pub dot_r: f32,
+    pub dot_gap: f32,
+    pub dot_text_gap: f32,
     /// 圆角长方形的圆角半径（也是 Win32 窗口圆角区域的半径）
     pub radius: f32,
 }
@@ -54,36 +69,108 @@ pub struct Metrics {
 pub fn metrics(size: OverlaySize) -> Metrics {
     match size {
         OverlaySize::Small => Metrics {
-            w: 172.0,
             h: 44.0,
             pad: 14.0,
             bar_w: 4.0,
-            bar_gap: 4.0,
+            bar_gap: 3.0,
             bar_max_h: 26.0,
-            font: 14.0,
-            radius: 16.0,
+            group_gap: 10.0,
+            font: 16.0,
+            dot_r: 3.0,
+            dot_gap: 8.5,
+            dot_text_gap: 6.5,
+            radius: 15.0,
         },
         OverlaySize::Medium => Metrics {
-            w: 220.0,
             h: 54.0,
-            pad: 16.0,
+            pad: 18.0,
             bar_w: 5.0,
-            bar_gap: 5.0,
-            bar_max_h: 36.0,
-            font: 17.0,
+            bar_gap: 4.0,
+            bar_max_h: 34.0,
+            group_gap: 13.0,
+            font: 20.0,
+            dot_r: 3.8,
+            dot_gap: 10.5,
+            dot_text_gap: 8.0,
             radius: 18.0,
         },
         OverlaySize::Large => Metrics {
-            w: 272.0,
             h: 66.0,
-            pad: 20.0,
+            pad: 22.0,
             bar_w: 6.0,
-            bar_gap: 6.0,
-            bar_max_h: 46.0,
-            font: 21.0,
+            bar_gap: 5.0,
+            bar_max_h: 44.0,
+            group_gap: 16.0,
+            font: 25.0,
+            dot_r: 4.6,
+            dot_gap: 12.5,
+            dot_text_gap: 10.0,
             radius: 22.0,
         },
     }
+}
+
+/// 音符条根数（固定 9 根：中间最高、两边渐低，左右对称）
+const BAR_COUNT: usize = 9;
+
+/// 计时常规位数（mm:ss）。超过 99 分钟会多一位：条宽不变、内容仍居中，两侧留白同步变窄。
+const TIMER_CHARS: usize = 5;
+
+/// Hack 等宽字体一位数字的步进（em）。量不到字体时的兜底值，只影响留白大小、不影响对称。
+const NOMINAL_ADV_EM: f32 = 0.602;
+
+/// 音符组（全部音符条）的总宽度
+pub fn bars_width(m: &Metrics) -> f32 {
+    BAR_COUNT as f32 * m.bar_w + (BAR_COUNT - 1) as f32 * m.bar_gap
+}
+
+/// 悬浮条宽度 = 左留白 + 音符组 + 组间隔 + 五位计时 + 右留白。
+///
+/// 为什么按内容算：写死宽度时，音符组只能「在剩下的空间里居中」，
+/// 左侧就会多出一截空白、右边紧贴留白 —— 正是「一边留白长一边留白短」的来源。
+/// `mono_adv` 是等宽字体一位数字的宽度（逻辑像素）。
+pub fn pill_width(m: &Metrics, mono_adv: f32) -> f32 {
+    2.0 * m.pad + bars_width(m) + m.group_gap + TIMER_CHARS as f32 * mono_adv
+}
+
+/// 把一段内容水平居中放进圆角条：返回内容左缘的 x。
+/// 左右留白因此必然相等（各 = `(pill_w - content_w) / 2`）。
+pub fn centered_left(pill_w: f32, content_w: f32) -> f32 {
+    (pill_w - content_w) * 0.5
+}
+
+/// 等宽字体一位数字的宽度（逻辑像素），从当前字体里量。
+fn mono_advance(ctx: &egui::Context, font: f32) -> f32 {
+    let w = ctx.fonts_mut(|f| f.glyph_width(&FontId::monospace(font), '0'));
+    if w > 0.0 {
+        w
+    } else {
+        font * NOMINAL_ADV_EM
+    }
+}
+
+/// 取自 Logo 的彩虹色带：琥珀 → 橙珊瑚 → 珊瑚 → 粉 → 紫 → 蓝紫 → 天蓝 → 青 → 薄荷绿
+const SPECTRUM: [(u8, u8, u8); 9] = [
+    (0xFF, 0xB6, 0x5C),
+    (0xFF, 0x98, 0x72),
+    (0xFF, 0x7F, 0x95),
+    (0xF0, 0x6B, 0xC8),
+    (0xB9, 0x7A, 0xFF),
+    (0x84, 0x98, 0xFF),
+    (0x5B, 0x9C, 0xFF),
+    (0x36, 0xD8, 0xE8),
+    (0x3D, 0xE3, 0xB8),
+];
+
+/// 彩虹色带上的颜色：`t = 0` 是琥珀，`t = 1` 是薄荷绿，中间按相邻两色线性过渡。
+pub fn spectrum(t: f32) -> Color32 {
+    let last = (SPECTRUM.len() - 1) as f32;
+    let t = t.clamp(0.0, 1.0) * last;
+    let i = (t.floor() as usize).min(SPECTRUM.len() - 2);
+    let f = t - i as f32;
+    let (a, b) = (SPECTRUM[i], SPECTRUM[i + 1]);
+    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * f).round() as u8;
+    Color32::from_rgb(mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
 }
 
 /// 把原始 RMS（0~1）映射成适合绘制的 0~1 音量。
@@ -332,6 +419,8 @@ struct OverlayUi {
     style_passthrough: Option<bool>,
     /// 已应用的圆角窗口区域（物理宽、高、圆角半径）；变化时重设
     region: Option<(i32, i32, i32)>,
+    /// 拖动刚结束时的新位置：等主程序拿去落盘（见 `persist_pos`）
+    pos_to_persist: Option<[i32; 2]>,
 }
 
 /// 悬浮条与主程序之间的桥：主程序每帧调用 [`OverlayBridge::frame`] 注册视口，
@@ -359,6 +448,7 @@ impl OverlayBridge {
                 hwnd: None,
                 style_passthrough: None,
                 region: None,
+                pos_to_persist: None,
             })),
         }
     }
@@ -378,7 +468,7 @@ impl OverlayBridge {
     /// 不用 egui 的 `ViewportCommand::MousePassthrough`：winit 每次切换它都会用
     /// 自己的标志表重写 GWL_EXSTYLE，把我们加的 `WS_EX_NOACTIVATE` 一起抹掉，
     /// 窗口就又会抢焦点了。这里自己读写扩展样式，两项一起管住。
-    fn sync_window_style(&self, passthrough: bool, m: &Metrics, ppp: f32) {
+    fn sync_window_style(&self, passthrough: bool, w: f32, m: &Metrics, ppp: f32) {
         let raw = {
             let mut st = self.ui.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(raw) = st.hwnd {
@@ -423,7 +513,7 @@ impl OverlayBridge {
             }
         }
         // 圆角窗口区域：物理像素尺寸随 DPI/档位变化，变了才重设
-        let pw = (m.w * ppp).round().max(1.0) as i32;
+        let pw = (w * ppp).round().max(1.0) as i32;
         let ph = (m.h * ppp).round().max(1.0) as i32;
         let pr = (m.radius * ppp).round().max(1.0) as i32;
         let want_region = (pw, ph, pr);
@@ -447,9 +537,23 @@ impl OverlayBridge {
             return;
         }
         c.options.overlay_pos = Some(pos);
-        if let Err(e) = c.save() {
-            crate::log::log(format!("保存悬浮条位置失败：{e:#}"));
-        }
+        // 这里**只改内存里的共享副本，不自己写盘**：共享副本可能装着主人还没保存的
+        // 改动（点过「测试识别」之后），整份写盘会把它们悄悄存进文件，主人随后点
+        // 「放弃」还以为没生效。真正落盘交给主程序，用「已保存的配置 + 新位置」来写
+        // （见 `SettingsApp::persist_overlay_pos`）。
+        self.ui
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pos_to_persist = Some(pos);
+    }
+
+    /// 主程序每帧取走「拖动刚结束、等着落盘」的新位置（没有就返回 None）。
+    pub fn take_pos_to_persist(&self) -> Option<[i32; 2]> {
+        self.ui
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pos_to_persist
+            .take()
     }
 
     /// 主程序每帧调用：录音/识别时注册悬浮视口，空闲时让 egui 自动关闭它。
@@ -482,7 +586,8 @@ impl OverlayBridge {
         }
 
         let m = metrics(size);
-        let window_size = [m.w, m.h];
+        // 宽度按内容算（左右留白各 pad），这样音符组与计时之间不会多出一截空白
+        let window_size = [pill_width(&m, mono_advance(ctx, m.font)), m.h];
         let ppp = ctx.pixels_per_point().max(0.5);
         let work = work_area(ppp);
         let mut st = self.ui.lock().unwrap_or_else(|e| e.into_inner());
@@ -522,7 +627,7 @@ impl OverlayBridge {
         });
 
         // 窗口已存在时立刻同步（例如托盘/设置切换了锁定，或进入识别中）
-        self.sync_window_style(locked || act.recognizing, &m, ppp);
+        self.sync_window_style(locked || act.recognizing, window_size[0], &m, ppp);
     }
 
     /// 视口回调：画胶囊、处理拖动与按钮。
@@ -533,13 +638,15 @@ impl OverlayBridge {
             return;
         }
         let m = metrics(size);
+        let pill_w = pill_width(&m, mono_advance(ui.ctx(), m.font));
         // 首个绘制帧窗口已经存在，立刻接管扩展样式与圆角区域
         self.sync_window_style(
             locked || act.recognizing,
+            pill_w,
             &m,
             ui.ctx().pixels_per_point().max(0.5),
         );
-        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(m.w, m.h));
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(pill_w, m.h));
         let painter = ui.painter().with_clip_rect(rect);
 
         // —— 音量平滑与动画相位 ——
@@ -567,126 +674,21 @@ impl OverlayBridge {
             st.last_tick = Some(now);
         }
 
-        // —— 圆角长方形底板：深靛蓝半透明玻璃 + 细亮边 ——
-        // 不再依赖「系统是否支持逐像素透明」：窗口本身被 Win32 圆角区域剪成圆角长方形，
-        // 四角直接不存在，绝不会出现直角方块；支持透明时底色还带一点通透玻璃感。
-        let pill = rect;
-        let radius = CornerRadius::same(m.radius.round().clamp(1.0, 255.0) as u8);
-        painter.rect_filled(
-            pill,
-            radius,
-            Color32::from_rgba_unmultiplied(16, 19, 42, 226),
-        );
-        painter.rect_stroke(
-            pill.shrink(0.8),
-            CornerRadius::same((m.radius.round() as u8).saturating_sub(1)),
-            Stroke::new(1.2, Color32::from_rgba_unmultiplied(208, 214, 255, 46)),
-            StrokeKind::Inside,
-        );
-        // 顶部一条极淡高光：有点玻璃质感，不抢波形风头
-        painter.line_segment(
-            [
-                Pos2::new(pill.left() + m.radius, pill.top() + 1.6),
-                Pos2::new(pill.right() - m.radius, pill.top() + 1.6),
-            ],
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
-        );
-
-        let cy = rect.center().y;
-        let recognizing = act.recognizing;
-        let connecting = act.recording && act.started.is_none();
-        let text_color = Color32::from_rgb(0xFF, 0xFE, 0xFF);
-
-        if recognizing {
-            // 识别中：三个小彩点 + 大号加粗文字（居中显示，不左右跳）
-            let text_font = FontId::proportional(m.font);
-            let text = "识别中…";
-            let text_w = text_width_pts(&painter, text, &text_font);
-            let dots_w = 34.0;
-            let total = dots_w + 8.0 + text_w;
-            let x0 = rect.center().x - total / 2.0;
-            let dot_colors = [
-                Color32::from_rgb(0xFF, 0x7F, 0x95), // 珊瑚粉
-                Color32::from_rgb(0xA4, 0x7D, 0xFF), // 紫
-                Color32::from_rgb(0x3C, 0xE0, 0xC7), // 青绿
-            ];
-            for (i, color) in dot_colors.iter().enumerate() {
-                let t = (phase * 3.5 + i as f32 * 0.6).sin() * 0.5 + 0.5;
-                let r = 2.2 + 1.6 * t;
-                let c = Pos2::new(x0 + 9.0 + i as f32 * 10.5, cy);
-                painter.circle_filled(c, r, *color);
-            }
-            outlined_text_at(
-                &painter,
-                x0 + dots_w + 8.0,
-                cy,
-                text,
-                text_font,
-                text_color,
-                true,
-            );
-        } else if connecting {
-            // 连接中：只居中显示大号文字，不画任何圆圈图案
-            let text_font = FontId::proportional(m.font);
-            let text = "正在连接…";
-            let text_w = text_width_pts(&painter, text, &text_font);
-            outlined_text_at(
-                &painter,
-                rect.center().x - text_w / 2.0,
-                cy,
-                text,
-                text_font,
-                text_color,
-                false,
-            );
+        // 画面只取决于尺寸、音量、相位和当前状态（见 `draw_pill`）
+        let view = if act.recognizing {
+            View::Recognizing
+        } else if act.recording && act.started.is_none() {
+            View::Connecting
         } else {
-            // 录音中：左侧 9 根加大振幅的彩虹波形 + 右侧大号等宽计时
-            let elapsed_text = format_clock(act.elapsed().as_secs());
-            let timer_font = FontId::monospace(m.font);
-            let timer_w = text_width_pts(&painter, &elapsed_text, &timer_font);
-            let timer_x = pill.right() - m.pad - timer_w;
-            outlined_text_at(
-                &painter,
-                timer_x,
-                cy,
-                &elapsed_text,
-                timer_font,
-                text_color,
-                true,
-            );
-
-            let bars_left = pill.left() + m.pad;
-            let bars_right = timer_x - m.pad * 0.8;
-            const ENV: [f32; 9] = [0.36, 0.58, 0.78, 0.92, 1.0, 0.92, 0.78, 0.58, 0.36];
-            // 取自 Logo 彩虹渐变：琥珀 → 珊瑚 → 粉 → 紫 → 天蓝 → 青 → 薄荷绿
-            let palette: [Color32; 9] = [
-                Color32::from_rgb(0xFF, 0xB6, 0x5C),
-                Color32::from_rgb(0xFF, 0x98, 0x72),
-                Color32::from_rgb(0xFF, 0x7F, 0x95),
-                Color32::from_rgb(0xF0, 0x6B, 0xC8),
-                Color32::from_rgb(0xB9, 0x7A, 0xFF),
-                Color32::from_rgb(0x84, 0x98, 0xFF),
-                Color32::from_rgb(0x5B, 0x9C, 0xFF),
-                Color32::from_rgb(0x36, 0xD8, 0xE8),
-                Color32::from_rgb(0x3D, 0xE3, 0xB8),
-            ];
-            let count = ENV.len();
-            let total_w = count as f32 * m.bar_w + (count - 1) as f32 * m.bar_gap;
-            let start_x = bars_left + ((bars_right - bars_left - total_w) * 0.5).max(0.0);
-            // 振幅加大：音量映射更灵敏 + 再放大 1.3 倍，正常说话就能顶起大半条
-            let base_amp = (level * 1.3).clamp(0.06, 1.0);
-            for (i, env) in ENV.iter().enumerate() {
-                let wobble = 0.76 + 0.24 * (phase * 8.0 + i as f32 * 0.75).sin();
-                let h = (m.bar_max_h * base_amp * env * wobble).max(4.0);
-                let cx = start_x + i as f32 * (m.bar_w + m.bar_gap) + m.bar_w / 2.0;
-                let bar_radius = CornerRadius::same((m.bar_w / 2.0).ceil() as u8);
-                let bar = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(m.bar_w, h));
-                painter.rect_filled(bar, bar_radius, palette[i]);
+            View::Recording {
+                elapsed: act.elapsed(),
             }
-        }
+        };
+        draw_pill(&painter, &m, pill_w, level, phase, view);
 
         // —— 拖动（未锁定且非识别中时整条圆角条都能拖）——
-        if !locked && !recognizing {
+        let pill = rect;
+        if !locked && !act.recognizing {
             let hover = ui.input(|i| i.pointer.hover_pos());
             let drag_resp = ui.interact(pill, ui.id().with("overlay_drag"), Sense::hover());
             let ppp = ui.ctx().pixels_per_point().max(0.5);
@@ -725,7 +727,7 @@ impl OverlayBridge {
                         let work = work_area(ppp);
                         let old = st.pos.unwrap_or(viewport_pos);
                         let new =
-                            clamp_position([old[0] + dx, old[1] + dy], [m.w, m.h], work);
+                            clamp_position([old[0] + dx, old[1] + dy], [pill_w, m.h], work);
                         st.pos = Some(new);
                         if new != old {
                             ui.ctx().send_viewport_cmd(egui::ViewportCommand::OuterPosition(
@@ -745,45 +747,214 @@ impl OverlayBridge {
     }
 }
 
-/// 量一段文字在指定字体/字号下的宽度（逻辑像素）
-fn text_width_pts(painter: &egui::Painter, text: &str, font: &FontId) -> f32 {
-    painter
-        .layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE)
-        .size()
-        .x
+/// 悬浮条当前要画的画面（由会话状态决定）
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum View {
+    /// 松手后等识别结果：三个小彩点 +「识别中…」
+    Recognizing,
+    /// 已按下、服务还没连上：只有「正在连接…」
+    Connecting,
+    /// 录音中：彩虹音符 + 彩虹计时
+    Recording { elapsed: Duration },
 }
 
-/// 画带深色描边的文字：白字 + 深色描边，深色圆角底上更醒目，白底应用里也读得清。
-/// `bold=true` 时叠画一遍微偏移的同色字，模拟加粗（时间数字和「识别中」用）。
-fn outlined_text_at(
+/// 画整条悬浮条的画面。只依赖尺寸、音量、相位和当前画面，不碰窗口、配置与会话，
+/// 所以摆位与配色可以单独验证。
+fn draw_pill(
     painter: &egui::Painter,
+    m: &Metrics,
+    pill_w: f32,
+    level: f32,
+    phase: f32,
+    view: View,
+) {
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(pill_w, m.h));
+
+    // —— 圆角长方形底板：深靛蓝半透明玻璃 + 细亮边 ——
+    // 不再依赖「系统是否支持逐像素透明」：窗口本身被 Win32 圆角区域剪成圆角长方形，
+    // 四角直接不存在，绝不会出现直角方块；支持透明时底色还带一点通透玻璃感。
+    let pill = rect;
+    let radius = CornerRadius::same(m.radius.round().clamp(1.0, 255.0) as u8);
+    painter.rect_filled(
+        pill,
+        radius,
+        Color32::from_rgba_unmultiplied(16, 19, 42, 226),
+    );
+    painter.rect_stroke(
+        pill.shrink(0.8),
+        CornerRadius::same((m.radius.round() as u8).saturating_sub(1)),
+        Stroke::new(1.2, Color32::from_rgba_unmultiplied(208, 214, 255, 46)),
+        StrokeKind::Inside,
+    );
+    // 顶部一条极淡高光：有点玻璃质感，不抢音符风头
+    painter.line_segment(
+        [
+            Pos2::new(pill.left() + m.radius, pill.top() + 1.6),
+            Pos2::new(pill.right() - m.radius, pill.top() + 1.6),
+        ],
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+    );
+
+    let cy = rect.center().y;
+    // 模拟加粗的偏移跟着字号缩放，三档大小下笔画粗细一致
+    let bold_dx = m.font * BOLD_EM;
+
+    match view {
+        View::Recognizing => {
+            // 识别中：三个小彩点 + 大号加粗文字，整组居中（左右留白相等、不左右跳）
+            let font = FontId::proportional(m.font);
+            let galley = painter.layout_no_wrap("识别中…".to_owned(), font, TEXT_COLOR);
+            // 圆点组宽度按「两端圆点的最大半径」算：圆点怎么呼吸都不会挤偏留白
+            let dots_w = 2.0 * m.dot_gap + 2.0 * m.dot_r;
+            // 按看得见的笔画居中：文字末尾的「…」右侧还有一点空白，扣掉它
+            let text_ink_w = galley.size().x - m.font * CJK_ELLIPSIS_TRAIL_EM;
+            let x0 = centered_left(pill_w, dots_w + m.dot_text_gap + text_ink_w);
+            // 与计时同一条彩虹：两端暖、中间冷
+            let dot_colors = [spectrum(0.25), spectrum(1.0), spectrum(0.25)];
+            for (i, color) in dot_colors.iter().enumerate() {
+                let t = (phase * 3.5 + i as f32 * 0.6).sin() * 0.5 + 0.5;
+                let r = m.dot_r * (0.58 + 0.42 * t);
+                let c = Pos2::new(x0 + m.dot_r + i as f32 * m.dot_gap, cy);
+                painter.circle_filled(c, r, *color);
+            }
+            paint_text(
+                painter,
+                &galley,
+                x0 + dots_w + m.dot_text_gap,
+                cy,
+                bold_dx,
+                -m.font * CJK_INK_DROP_EM,
+            );
+        }
+        View::Connecting => {
+            // 连接中：只居中显示大号文字，不画任何圆圈图案
+            let font = FontId::proportional(m.font);
+            let galley = painter.layout_no_wrap("正在连接…".to_owned(), font, TEXT_COLOR);
+            let text_ink_w = galley.size().x - m.font * CJK_ELLIPSIS_TRAIL_EM;
+            paint_text(
+                painter,
+                &galley,
+                centered_left(pill_w, text_ink_w),
+                cy,
+                0.0,
+                -m.font * CJK_INK_DROP_EM,
+            );
+        }
+        View::Recording { elapsed } => {
+            // 录音中：左侧 9 根彩虹音符 + 右侧彩虹计时，整组居中、左右留白相等
+            let elapsed_text = format_clock(elapsed.as_secs());
+            let galley = painter.layout_job(rainbow_job(&elapsed_text, &FontId::monospace(m.font)));
+            let bars_w = bars_width(m);
+            // 按看得见的笔画居中（扣掉末位数字右侧的空白），左右留白才真的相等
+            let bars_left = centered_left(
+                pill_w,
+                bars_w + m.group_gap + timer_ink_width(m, galley.size().x),
+            );
+            paint_text(
+                painter,
+                &galley,
+                bars_left + bars_w + m.group_gap,
+                cy,
+                bold_dx,
+                m.font * MONO_INK_RISE_EM,
+            );
+
+            const ENV: [f32; BAR_COUNT] = [0.36, 0.58, 0.78, 0.92, 1.0, 0.92, 0.78, 0.58, 0.36];
+            // 振幅加大：音量映射更灵敏 + 再放大 1.3 倍，正常说话就能顶起大半条
+            let base_amp = (level * 1.3).clamp(0.06, 1.0);
+            let bar_radius = CornerRadius::same((m.bar_w / 2.0).floor() as u8);
+            for (i, env) in ENV.iter().enumerate() {
+                let wobble = 0.76 + 0.24 * (phase * 8.0 + i as f32 * 0.75).sin();
+                // 安静时收成一颗圆点（高度 = 条宽），说话才长高
+                let h = (m.bar_max_h * base_amp * env * wobble).max(m.bar_w);
+                let cx = bars_left + i as f32 * (m.bar_w + m.bar_gap) + m.bar_w / 2.0;
+                let bar = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(m.bar_w, h));
+                painter.rect_filled(bar, bar_radius, spectrum(i as f32 / (BAR_COUNT - 1) as f32));
+            }
+        }
+    }
+}
+
+/// 状态文字颜色：带一点淡紫的白，和设置页正文同色，比纯白柔和
+const TEXT_COLOR: Color32 = Color32::from_rgb(0xF5, 0xF3, 0xFF);
+
+/// 模拟加粗的横向叠画偏移（em）
+const BOLD_EM: f32 = 0.035;
+
+/// 微软雅黑汉字的**墨迹中心**比行框中心低这么多（em）：实测 100px 字号下
+/// 「识别中…」「正在连接…」的墨迹中心比行框中心低 4.5~4.9px。
+/// 画字时往上补回来，上下留白才真的相等（否则上面留白短、下面留白长）。
+const CJK_INK_DROP_EM: f32 = 0.047;
+
+/// Hack 等宽数字的**墨迹中心**比行框中心高这么多（em）：由字形度量算得
+/// （上伸 0.928 - 下伸 0.236 - 数字高 0.729，再除以 2）。画字时往下补。
+const MONO_INK_RISE_EM: f32 = 0.018;
+
+/// Hack 等宽数字**右侧的空白**（侧边距，em）：实测 0.064~0.075。
+/// 计时居中时扣掉它，左右留白才是按「看得见的笔画」算的。
+const MONO_RSB_EM: f32 = 0.066;
+
+/// 微软雅黑省略号「…」**右侧的空白**（em）：实测 0.073。
+/// 两句状态文字都以「…」结尾，不扣掉它右边就会多出一点空白。
+const CJK_ELLIPSIS_TRAIL_EM: f32 = 0.073;
+
+/// 计时文字**看得见的宽度**（逻辑像素）：行框宽度扣掉末位数字右侧的空白，
+/// 再加上模拟加粗往右多出来的那一点。
+pub fn timer_ink_width(m: &Metrics, galley_w: f32) -> f32 {
+    galley_w - m.font * MONO_RSB_EM + m.font * BOLD_EM * 0.5
+}
+
+/// 彩虹计时排版：每个字符一节、各带一色。
+///
+/// 颜色取自与音符相同的彩虹、方向相反（最左薄荷绿 → 最右琥珀）：
+/// 整条悬浮条于是两端暖、中间冷，左右对称。
+fn rainbow_job(text: &str, font: &FontId) -> LayoutJob {
+    let n = text.chars().count();
+    let mut job = LayoutJob::default();
+    for (i, ch) in text.chars().enumerate() {
+        let mut buf = [0u8; 4];
+        let t = if n > 1 {
+            1.0 - i as f32 / (n - 1) as f32
+        } else {
+            1.0
+        };
+        job.append(
+            ch.encode_utf8(&mut buf),
+            0.0,
+            TextFormat {
+                font_id: font.clone(),
+                color: spectrum(t),
+                ..Default::default()
+            },
+        );
+    }
+    job
+}
+
+/// 画文字。
+///
+/// - `left_x`：文字左缘；`center_y`：希望**墨迹中心**落在的高度
+/// - `ink_dy`：墨迹中心相对行框中心的偏差修正（正值往下挪）
+/// - `bold_dx > 0`：向右叠画一遍模拟加粗（整段左移半个偏移，加粗后左右仍然对称）
+///
+/// 为什么不描边：字始终画在深色底板上（底板 89% 不透明，再亮的桌面透过来也还是深色），
+/// 描边只会多出一圈发虚的黑边，反而显脏。
+fn paint_text(
+    painter: &egui::Painter,
+    galley: &Arc<Galley>,
     left_x: f32,
     center_y: f32,
-    text: &str,
-    font: FontId,
-    color: Color32,
-    bold: bool,
+    bold_dx: f32,
+    ink_dy: f32,
 ) {
-    let shadow_color = Color32::from_rgba_unmultiplied(10, 12, 26, 220);
-    let shadow = painter.layout_no_wrap(text.to_owned(), font.clone(), shadow_color);
-    let fg = painter.layout_no_wrap(text.to_owned(), font, color);
-    let pos = Pos2::new(left_x, center_y - fg.size().y / 2.0);
-    for (dx, dy) in [
-        (-1.0, 0.0),
-        (1.0, 0.0),
-        (0.0, -1.0),
-        (0.0, 1.0),
-        (-0.85, -0.85),
-        (0.85, -0.85),
-        (-0.85, 0.85),
-        (0.85, 0.85),
-    ] {
-        painter.galley(pos + Vec2::new(dx, dy), shadow.clone(), shadow_color);
+    let pos = Pos2::new(
+        left_x - bold_dx * 0.5,
+        center_y - galley.size().y * 0.5 + ink_dy,
+    );
+    if bold_dx > 0.0 {
+        painter.galley(pos + Vec2::new(bold_dx, 0.0), galley.clone(), Color32::WHITE);
     }
-    if bold {
-        painter.galley(pos + Vec2::new(0.7, 0.0), fg.clone(), color);
-    }
-    painter.galley(pos, fg, color);
+    painter.galley(pos, galley.clone(), Color32::WHITE);
 }
 
 /// 设置页用的三档文字
@@ -825,13 +996,159 @@ mod tests {
         let s = metrics(OverlaySize::Small);
         let m = metrics(OverlaySize::Medium);
         let l = metrics(OverlaySize::Large);
-        assert!(s.w < m.w && m.w < l.w);
+        let adv = |x: &Metrics| x.font * NOMINAL_ADV_EM;
+        assert!(pill_width(&s, adv(&s)) < pill_width(&m, adv(&m)));
+        assert!(pill_width(&m, adv(&m)) < pill_width(&l, adv(&l)));
         assert!(s.h < m.h && m.h < l.h);
         assert!(s.bar_max_h < m.bar_max_h && m.bar_max_h < l.bar_max_h);
-        assert!(m.radius <= m.h / 2.0 + 0.01, "圆角不能超过半高");
+        assert!(s.font < m.font && m.font < l.font);
+        for x in [s, m, l] {
+            assert!(
+                x.radius <= x.h / 2.0 + 0.01,
+                "圆角不能超过半高（要的是圆角长方形，不是胶囊）"
+            );
+            assert!(x.bar_max_h <= x.h - 8.0, "音符顶到最高时上下也各留 4px 以上");
+            assert!(x.pad >= x.radius * 0.7, "内容不能贴到圆角弧线上");
+            assert!(x.group_gap > x.bar_gap * 2.0, "两组之间的间隔要明显大于条间距");
+        }
         assert_eq!(size_label(OverlaySize::Small), "小");
         assert_eq!(size_label(OverlaySize::Medium), "中");
         assert_eq!(size_label(OverlaySize::Large), "大");
+    }
+
+    fn all_sizes() -> [OverlaySize; 3] {
+        [
+            OverlaySize::Small,
+            OverlaySize::Medium,
+            OverlaySize::Large,
+        ]
+    }
+
+    /// 录音态：音符组 + 间隔 + 计时，左右留白必须相等（主人最在意的一条）。
+    /// 留白按「看得见的笔画」算：计时行框右侧那一小截空白不算数。
+    #[test]
+    fn recording_row_margins_are_equal_on_both_sides() {
+        for size in all_sizes() {
+            let m = metrics(size);
+            let adv = m.font * NOMINAL_ADV_EM;
+            let pill_w = pill_width(&m, adv);
+            for chars in [5.0, 6.0, 7.0] {
+                let content = bars_width(&m) + m.group_gap + timer_ink_width(&m, chars * adv);
+                let left = centered_left(pill_w, content);
+                let right = pill_w - (left + content);
+                assert!(
+                    (left - right).abs() < 1e-3,
+                    "{size:?} {chars} 位计时：左留白 {left}、右留白 {right}，必须相等"
+                );
+                assert!(left > 0.0, "{size:?} {chars} 位计时：内容不能顶出圆角条");
+                if chars == 5.0 {
+                    assert!(
+                        left >= m.pad && left <= m.pad + 1.5,
+                        "常规五位计时：两侧留白应约等于 pad（{}），实际 {left}",
+                        m.pad
+                    );
+                }
+            }
+            // 扣掉的只是末位数字右侧那一小截：墨迹宽度略小于行框宽度
+            let w = 5.0 * adv;
+            assert!(timer_ink_width(&m, w) < w);
+            assert!(timer_ink_width(&m, w) > w - m.font * 0.1);
+        }
+    }
+
+    /// 识别中 / 连接中：内容整组居中，左右留白相等，且不比录音态窄
+    #[test]
+    fn status_row_is_centered_with_equal_margins() {
+        for size in all_sizes() {
+            let m = metrics(size);
+            let pill_w = pill_width(&m, m.font * NOMINAL_ADV_EM);
+            // 圆点组宽度按「两端圆点的最大半径」算，圆点呼吸时不会挤偏留白
+            let dots_w = 2.0 * m.dot_gap + 2.0 * m.dot_r;
+            // 中文按最宽的情况估（兜底字体里省略号占一整格）：识别中… 4 格、正在连接… 5 格；
+            // 末尾「…」右侧的空白要扣掉
+            let trail = m.font * CJK_ELLIPSIS_TRAIL_EM;
+            for content in [
+                dots_w + m.dot_text_gap + 4.0 * m.font - trail,
+                5.0 * m.font - trail,
+            ] {
+                let left = centered_left(pill_w, content);
+                let right = pill_w - (left + content);
+                assert!((left - right).abs() < 1e-3, "{size:?} 状态行左右留白必须相等");
+                assert!(left >= m.pad, "{size:?} 状态行比录音态窄，留白只会更大");
+            }
+        }
+    }
+
+    /// 彩虹色带：两端与正中间是 Logo 的三个原色，计时数字与音符同一条彩虹、方向相反
+    #[test]
+    fn spectrum_hits_the_logo_stops_and_mirrors_for_the_timer() {
+        assert_eq!(spectrum(0.0), Color32::from_rgb(0xFF, 0xB6, 0x5C), "起点琥珀");
+        assert_eq!(spectrum(1.0), Color32::from_rgb(0x3D, 0xE3, 0xB8), "终点薄荷绿");
+        assert_eq!(spectrum(0.5), Color32::from_rgb(0xB9, 0x7A, 0xFF), "正中间紫");
+        assert_eq!(spectrum(-3.0), spectrum(0.0), "越界要夹住");
+        assert_eq!(spectrum(7.0), spectrum(1.0));
+
+        let notes: Vec<Color32> = (0..BAR_COUNT)
+            .map(|i| spectrum(i as f32 / (BAR_COUNT - 1) as f32))
+            .collect();
+        assert_eq!(notes.first(), Some(&spectrum(0.0)), "最左音符是琥珀");
+        assert_eq!(notes.last(), Some(&spectrum(1.0)), "最右音符是薄荷绿");
+
+        let job = rainbow_job("00:07", &FontId::monospace(20.0));
+        let colors: Vec<Color32> = job.sections.iter().map(|s| s.format.color).collect();
+        assert_eq!(
+            colors,
+            vec![
+                spectrum(1.0),
+                spectrum(0.75),
+                spectrum(0.5),
+                spectrum(0.25),
+                spectrum(0.0)
+            ],
+            "计时五位：薄荷绿 → 琥珀，与音符方向相反"
+        );
+        assert_eq!(job.text, "00:07", "每个字符一节，拼起来还是原来的字");
+    }
+
+    /// 用真实字体量一遍：等宽数字/冒号同宽，五位计时宽度 = 5 个步进，实测下留白仍对称
+    #[test]
+    fn measured_monospace_matches_the_width_formula() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 100.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |_| {});
+
+        for size in all_sizes() {
+            let m = metrics(size);
+            let font = FontId::monospace(m.font);
+            let (digit, colon, text_w) = ctx.fonts_mut(|f| {
+                (
+                    f.glyph_width(&font, '0'),
+                    f.glyph_width(&font, ':'),
+                    f.layout_no_wrap("00:00".to_owned(), font.clone(), Color32::WHITE)
+                        .size()
+                        .x,
+                )
+            });
+            assert!(digit > 0.0, "等宽字体必须量得到");
+            assert!((digit - colon).abs() < 1e-3, "等宽字体里冒号和数字一样宽");
+            assert!(
+                (text_w - 5.0 * digit).abs() < 0.6,
+                "{size:?} 五位计时宽度应约等于 5 个步进（实际 {text_w}）"
+            );
+            let pill_w = pill_width(&m, digit);
+            let content = bars_width(&m) + m.group_gap + timer_ink_width(&m, text_w);
+            let left = centered_left(pill_w, content);
+            let right = pill_w - (left + content);
+            assert!((left - right).abs() < 1e-3, "{size:?} 实测字体下左右留白也要相等");
+            assert!(
+                left >= m.pad && left <= m.pad + 1.5,
+                "{size:?} 实测字体下两侧留白应约等于 pad（{}），实际 {left}",
+                m.pad
+            );
+        }
     }
 
     #[test]

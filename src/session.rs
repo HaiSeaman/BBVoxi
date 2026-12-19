@@ -202,6 +202,9 @@ impl Shared {
         self.update(|s| {
             s.recording = false;
             s.recognizing = false;
+            // 测试识别在开麦克风/连服务那一步就失败时走的就是这里：
+            // 不复位的话快照会长期停在"测试模式"，之后按它判断的代码都会走偏。
+            s.test_mode = false;
             s.hint.clear();
             s.error = Some(message);
         });
@@ -325,6 +328,9 @@ async fn run_session(
     // 快捷键/托盘触发的录音：先把设置窗收起来，焦点回到用户的应用，
     // 这样识别结果才会打进光标所在的位置（测试模式保留窗口，方便看结果）
     if !test {
+        // 先「咚」一声：主人按下快捷键的瞬间就知道已经开始录音了（测试识别不出声；
+        // 开关关闭或音量为 0 时 sound 自己会静音）
+        crate::sound::start(cfg.options.sound_enabled, cfg.options.sound_volume);
         shared.hide_settings();
     }
 
@@ -488,18 +494,7 @@ async fn run_session(
     if cancelled {
         capture.stop();
         drop(capture);
-        typer.cancel(foreground_window());
-        drop(client);
-        shared.update(|s| {
-            s.recording = false;
-            s.recognizing = false;
-            s.hint.clear();
-            s.error = None;
-            s.text.clear();
-            s.test_mode = false;
-        });
-        log::log("已取消本次录音（音频与结果已丢弃，连接直接释放）");
-        return;
+        return finish_cancelled(shared, rx, &mut typer, client);
     }
 
     // 收尾：先把麦克风停掉，再收干残留音频，最后发结束指令。
@@ -521,7 +516,29 @@ async fn run_session(
     // 上限 300ms，绝不为了尾巴把收尾卡死。
     let tail_deadline = tokio::time::Instant::now() + Duration::from_millis(300);
     while !capture.tail_flushed() && tokio::time::Instant::now() < tail_deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        // 这一段（以及下面「收干残留音频」）里钩子仍认「录音中」：主人松手后立刻
+        // 按 Esc 取消，指令会在这时到。不收下它就等于把这次取消吞掉，文字照样打出去。
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            cmd = rx.recv() => match cmd {
+                Some(Cmd::Cancel) => {
+                    log::log("取消本次录音（收尾阶段按了 Esc：音频与结果作废）");
+                    cancelled = true;
+                    break;
+                }
+                Some(Cmd::Start) | Some(Cmd::Stop) => {
+                    log::log("收尾期间的按键已忽略（此时麦克风已释放，录不到内容）");
+                }
+                Some(Cmd::Test) => shared.notice("上一次识别还没结束，请稍后再点「测试识别」"),
+                Some(Cmd::StartupFailure(msg)) => shared.report(msg),
+                // 命令通道关闭 = 进程正在退出
+                None => break,
+            },
+        }
+    }
+    if cancelled {
+        drop(capture);
+        return finish_cancelled(shared, rx, &mut typer, client);
     }
 
     // 采集**出过错**就把「麦克风异常」记成失败原因。
@@ -562,20 +579,40 @@ async fn run_session(
                 break;
             };
             let wait = left;
-            match tokio::time::timeout(wait, client.send_audio(&frame)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    log::log(format!("收尾发送残留音频失败：{e:#}"));
-                    break;
-                }
-                Err(_) => {
-                    log::log("收尾发送残留音频超时（网络不通）");
-                    break;
-                }
+            // 同样要收 Esc 取消（见上面「等尾巴」那段）；其余按键按收尾规矩丢弃
+            tokio::select! {
+                sent = tokio::time::timeout(wait, client.send_audio(&frame)) => match sent {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        log::log(format!("收尾发送残留音频失败：{e:#}"));
+                        break;
+                    }
+                    Err(_) => {
+                        log::log("收尾发送残留音频超时（网络不通）");
+                        break;
+                    }
+                },
+                cmd = rx.recv() => match cmd {
+                    Some(Cmd::Cancel) => {
+                        log::log("取消本次录音（收尾阶段按了 Esc：音频与结果作废）");
+                        cancelled = true;
+                        break;
+                    }
+                    Some(Cmd::Start) | Some(Cmd::Stop) => {
+                        log::log("收尾期间的按键已忽略（此时麦克风已释放，录不到内容）");
+                    }
+                    Some(Cmd::Test) => shared.notice("上一次识别还没结束，请稍后再点「测试识别」"),
+                    Some(Cmd::StartupFailure(msg)) => shared.report(msg),
+                    None => break,
+                },
             }
         }
     }
     drop(capture); // 释放麦克风与接收端
+
+    if cancelled {
+        return finish_cancelled(shared, rx, &mut typer, client);
+    }
 
     // 麦克风已经释放，接下来等识别结果（腾讯同步请求可能要几秒）：状态从「录音中」
     // 切到「识别中」，不能继续显示"录音中 00:12"骗主人还在录。
@@ -586,9 +623,10 @@ async fn run_session(
     });
 
     // 给服务端发结束指令 —— 失败时这一步**更要发**：服务端手里那句往往已经定稿，
-    // 发了它才会把最终结果吐出来。只有推流那一步明确失败（链路不可信）时才跳过，
-    // 免得白等一个 5 秒超时。
-    if !link_broken {
+    // 发了它才会把最终结果吐出来。有两种情况跳过：推流那一步明确失败（链路不可信），
+    // 或者服务端已经明确结束（`state.done`，例如它先发来了最后一包或关闭帧）——
+    // 往已经收场的任务/连接上再发结束指令只会白等一个 5 秒超时、刷一条失败日志。
+    if !link_broken && !client.state.done {
         if let Err(e) = client.finish().await {
             log::log(format!("发送结束指令失败：{e:#}"));
             // 只有"服务端还没结束"时这算失败：它正等着我们的结束帧，
@@ -606,17 +644,7 @@ async fn run_session(
     // 测试指令还排在命令队列里，必须按和等待循环相同的规矩消化掉 —— 否则会话结束后
     // worker 会把那条 Start 当成一次新会话启动，录到 0 音频再报「没有识别到内容」，
     // 还会把刚拿到的结果从界面上顶掉。
-    while let Ok(cmd) = rx.try_recv() {
-        match cmd {
-            Cmd::Start | Cmd::Stop | Cmd::Cancel => {
-                log::log("收尾期间的按键已忽略（此时麦克风已释放，录不到内容）");
-            }
-            Cmd::Test => {
-                shared.notice("上一次识别还没结束，请稍后再点「测试识别」");
-            }
-            Cmd::StartupFailure(msg) => shared.report(msg),
-        }
-    }
+    discard_tail_commands(rx, shared);
 
     let deadline = tokio::time::Instant::now() + final_wait(link_broken);
     while !client.state.done {
@@ -680,6 +708,11 @@ async fn run_session(
     }
 
     let text = client.take_result();
+    // 识别出文字了：「叮」一声告诉主人结果出来了（没识别到内容、测试模式都不出声；
+    // 开关关闭或音量为 0 时 sound 自己会静音）
+    if !test && !text.is_empty() {
+        crate::sound::done(cfg.options.sound_enabled, cfg.options.sound_volume);
+    }
     let asr_error = client.state.last_error.clone();
     // 主动发一条关闭帧再放手：让服务端看到的是「正常关闭」而不是异常断开
     // （`close()` 以前是个没人调用的死函数，收尾时补上这次调用它才有意义）。
@@ -719,6 +752,7 @@ async fn run_session(
         // 会话中途失败：**结果照样交付**（能打进光标处就打，打不了就进剪贴板），
         // 并把"为什么失败 + 结果在哪"合成一句话报出来
         deliver_after_failure(shared, &cfg, &mut typer, test, &text, &reason).await;
+        discard_tail_commands(rx, shared);
         return;
     }
 
@@ -728,6 +762,7 @@ async fn run_session(
             Some(e) => shared.fail(e),
             None => shared.fail("没有识别到内容，请靠近麦克风再说一次"),
         }
+        discard_tail_commands(rx, shared);
         return;
     }
     log::log(format!("识别完成（{} 字）", text.chars().count()));
@@ -736,6 +771,7 @@ async fn run_session(
         // 测试模式：结果只回显在设置窗里。既不能注入（会打进设置窗背后的程序），
         // 也不能收起设置窗 —— 主人正盯着它看结果。
         log::log("测试模式：结果只回显在窗口里，不输入任何字符");
+        discard_tail_commands(rx, shared);
         return;
     }
 
@@ -764,6 +800,48 @@ async fn run_session(
         // 注入失败：错误照报，但结果已经放进剪贴板了（理由同上）
         Delivery::Failed(message) => shared.fail(message),
     }
+    // 函数结束前的最后一道清队列：发关闭帧、交付文字的那几秒里主人又按下的快捷键，
+    // 同样不能被 worker 当成一次新会话（见 `discard_tail_commands`）。
+    discard_tail_commands(rx, shared);
+}
+
+/// 收尾期间的按键一律丢弃（麦克风已释放，录不到内容）。
+///
+/// 为什么每个出口都要清：不清的话，那条 `Start` 会排进队列，等这次会话结束后被
+/// worker 当成一次新会话启动 —— 录到 0 音频再报一句「没有识别到内容」，
+/// 还会把刚显示出来的结果顶掉（"幽灵会话"）。
+fn discard_tail_commands(rx: &mut UnboundedReceiver<Cmd>, shared: &Shared) {
+    while let Ok(cmd) = rx.try_recv() {
+        match cmd {
+            Cmd::Start | Cmd::Stop | Cmd::Cancel => {
+                log::log("收尾期间的按键已忽略（此时麦克风已释放，录不到内容）");
+            }
+            Cmd::Test => shared.notice("上一次识别还没结束，请稍后再点「测试识别」"),
+            Cmd::StartupFailure(msg) => shared.report(msg),
+        }
+    }
+}
+
+/// 取消本次录音的收尾：撤销已实时打进去的预览文字、释放连接、清空界面状态，
+/// 并丢掉此刻已经排进队列的按键（主人是按着 Esc 取消的，那一下 Esc 自己也在队列里）。
+fn finish_cancelled(
+    shared: &Shared,
+    rx: &mut UnboundedReceiver<Cmd>,
+    typer: &mut typer::LiveTyper,
+    client: AsrClient,
+) {
+    typer.cancel(foreground_window());
+    drop(client);
+    shared.update(|s| {
+        s.recording = false;
+        s.recognizing = false;
+        s.hint.clear();
+        s.error = None;
+        s.text.clear();
+        s.test_mode = false;
+    });
+    discard_tail_commands(rx, shared);
+    log::log("已取消本次录音（音频与结果已丢弃，连接直接释放）");
 }
 
 /// 放弃自动输入时给主人看的那句话（含"到底复制成功了没有"）。
@@ -888,6 +966,19 @@ async fn deliver_result(
     text: &str,
 ) -> Delivery {
     ensure_target_focus(shared).await;
+    // 收起设置窗后焦点仍在本程序：同样绝不往自己的窗口打字，整段放进剪贴板。
+    if foreground_is_own() {
+        log::log("注入前焦点仍在本程序窗口，本次不自动输入（结果放进剪贴板）");
+        return Delivery::HandedOff(match put_on_clipboard(shared, text) {
+            None => "焦点仍在本程序窗口，为避免打错地方，本次结果没有自动输入。\
+                      已复制到剪贴板，按 Ctrl+V 粘贴"
+                .to_string(),
+            Some(why) => format!(
+                "焦点仍在本程序窗口，为避免打错地方，本次结果没有自动输入。\
+                 但没能复制到剪贴板（{why}），可在设置窗里手动复制"
+            ),
+        });
+    }
     match typer.finish(text, foreground_window()) {
         Ok(true) => {
             // 「识别结果留一份到剪贴板」（默认开，见 `config::Options`）。
@@ -968,6 +1059,11 @@ async fn deliver_after_failure(
 /// 实时阶段和收尾等结果的阶段各要一次，抽出来免得两处写法走偏
 /// （前台窗口是必填参数，见 `LiveTyper::guard`）。
 fn sync_live(typer: &mut typer::LiveTyper, shared: &Shared, text: &str) {
+    // 焦点还在本程序窗口（设置窗没来得及收起）时**一个字都不打**：
+    // 否则实时输入会打进自己的输入框（比如 API Key 那一栏）。
+    if foreground_is_own() {
+        return;
+    }
     if let Err(e) = typer.sync(text, foreground_window()) {
         shared.report(format!("{e}"));
     }

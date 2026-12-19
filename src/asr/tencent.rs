@@ -47,7 +47,7 @@ impl Tencent {
         if base_url.is_empty() {
             bail!("腾讯云需要填写接口地址");
         }
-        if !crate::config::valid_endpoint(&base_url, &["http://", "https://"]) {
+        if !crate::config::valid_endpoint(&base_url, &["https://"]) {
             bail!(
                 "腾讯云接口地址格式不对（应为 https://主机名/路径，且不能含空格）：{base_url}"
             );
@@ -62,6 +62,17 @@ impl Tencent {
 
     /// 录音期间累积 16kHz 单声道 PCM（同步接口没有「边录边传」）。
     pub fn push_audio(&mut self, pcm: &[i16]) {
+        // 上限 30 分钟：正常录音远到不了，但万一快捷键状态卡住一直录下去，
+        // 不设上限内存会无限涨（每秒 32KB）。
+        const MAX_SAMPLES: usize = 16_000 * 60 * 30;
+        let room = MAX_SAMPLES.saturating_sub(self.samples.len());
+        if room < pcm.len() {
+            if room > 0 {
+                self.samples.extend_from_slice(&pcm[..room]);
+                crate::log::log("腾讯云录音已达 30 分钟上限，超出部分不再累积");
+            }
+            return;
+        }
         self.samples.extend_from_slice(pcm);
     }
 
@@ -304,6 +315,12 @@ pub fn parse_ok_body(body: &str) -> Result<String> {
         if let Some(msg) = extract_error_message(&v) {
             bail!("腾讯云返回错误：{msg}");
         }
+    }
+    // 既没有 `output` 也没有 `text`：这根本不是识别接口的返回（网关/代理回了
+    // `{"code":0,"msg":"ok"}` 这类东西）。当成"没说话"会把这一段悄悄吞掉，
+    // 主人只会看到一句误导的「没有识别到内容」。
+    if v.get("output").is_none() && v.get("text").is_none() {
+        bail!("腾讯云返回结构异常（没有 output / text 字段）：{body}");
     }
     Ok(v["output"]["text"]
         .as_str()

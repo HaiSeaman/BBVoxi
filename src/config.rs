@@ -287,7 +287,19 @@ pub struct Options {
     pub overlay_size: OverlaySize,
     /// 拖动后的位置（逻辑像素坐标）；None = 每次用默认的屏幕底部居中。
     pub overlay_pos: Option<[i32; 2]>,
+
+    // —— 提示音（开始「咚」、识别出文字「叮」）——
+    /// 提示音开关（默认开）。测试识别不出声，只有快捷键录音才响。
+    pub sound_enabled: bool,
+    /// 提示音音量（百分比，0~`SOUND_VOLUME_MAX`，默认 100）。
+    /// 100% = 设计响度（峰值 0.5），200% = 满幅（峰值 1.0）；0% 等于静音。
+    pub sound_volume: u32,
 }
+
+/// 提示音音量上限（百分比）：200% 正好是满幅，再往上只能硬削波把声音弄毛。
+pub const SOUND_VOLUME_MAX: u32 = 200;
+/// 提示音默认音量（百分比）
+pub const SOUND_VOLUME_DEFAULT: u32 = 100;
 
 impl Default for Options {
     fn default() -> Self {
@@ -328,6 +340,9 @@ impl Default for Options {
             overlay_locked: false,
             overlay_size: OverlaySize::Medium,
             overlay_pos: None,
+            // 提示音默认开、100%：与升级前一直响的行为一致
+            sound_enabled: true,
+            sound_volume: SOUND_VOLUME_DEFAULT,
         }
     }
 }
@@ -455,6 +470,17 @@ fn migrate(cfg: &mut Config) -> bool {
     true
 }
 
+/// 手改配置可能把提示音音量写成 500 之类的怪数：夹回 0~200，
+/// 免得界面滑块显示的数和实际播放的音量对不上。返回是否改动了配置（改了就该写回文件）。
+fn clamp_sound_volume(cfg: &mut Config) -> bool {
+    if cfg.options.sound_volume > SOUND_VOLUME_MAX {
+        cfg.options.sound_volume = SOUND_VOLUME_MAX;
+        true
+    } else {
+        false
+    }
+}
+
 fn dir() -> Result<PathBuf> {
     dirs::config_dir().context("无法定位系统配置目录")
 }
@@ -500,8 +526,12 @@ fn load_from(file: &std::path::Path) -> (Config, bool) {
     // ponytail: 配置损坏时回退默认值，不让用户被一个坏文件卡死
     match serde_json::from_str::<Config>(&text) {
         Ok(mut cfg) => {
-            if migrate(&mut cfg) {
-                if let Err(e) = cfg.save() {
+            let volume_fixed = clamp_sound_volume(&mut cfg);
+            let migrated = migrate(&mut cfg);
+            if migrated || volume_fixed {
+                // 写回**读的那个文件**（`save_to(file)`），不是默认路径：
+                // 否则从一个非默认路径读进来时，会把主人真正的配置覆盖掉。
+                if let Err(e) = cfg.save_to(file) {
                     // 写回失败不影响这次启动：内存里已经是新值，下次启动会再试一遍。
                     // 但必须留下痕迹 —— 否则主人下次开还是老样子，又会以为"没改"。
                     crate::log::log(format!("升级配置后写回失败（下次启动会再试一遍）: {e}"));
@@ -513,9 +543,37 @@ fn load_from(file: &std::path::Path) -> (Config, bool) {
             // 不能用 eprintln!：release 下 windows_subsystem="windows"，没有控制台，
             // 这一行会直接消失。这里不是"恢复默认"就完了 —— 主人需要知道凭据为什么没了。
             backup_unreadable(file, &format!("解析失败：{e}"));
-            (Config::default(), false)
+            (salvage_keys(&text), false)
         }
     }
+}
+
+/// 整份配置解析失败时，把三家的 API Key 抢救回来填进默认配置。
+///
+/// 为什么：解析失败常常只是某一个字段的写法不对（比如手改配置把数字写成了字符串），
+/// 其余内容都是好的。回退默认配置等于把主人的密钥全丢了 —— 他得重新去三家后台
+/// 复制密钥，而原因只是一个手滑。原文件已经另存为 `.bad`，这里只捞最要紧的三把钥匙。
+fn salvage_keys(text: &str) -> Config {
+    let mut cfg = Config::default();
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+        return cfg;
+    };
+    let pick = |section: &str| {
+        v.get(section)
+            .and_then(|s| s.get("api_key"))
+            .and_then(|k| k.as_str())
+            .map(str::to_owned)
+    };
+    if let Some(k) = pick("qwen") {
+        cfg.qwen.api_key = k;
+    }
+    if let Some(k) = pick("doubao") {
+        cfg.doubao.api_key = k;
+    }
+    if let Some(k) = pick("tencent") {
+        cfg.tencent.api_key = k;
+    }
+    cfg
 }
 
 /// 读不出来 / 解析不了时，**先把原文件另存一份**，再退回默认值。
@@ -556,8 +614,18 @@ impl Config {
         // 静默回退默认配置（凭据全丢）。同卷内的改名是原子的：要么旧文件，
         // 要么完整的新文件，不会出现"半截"状态。
         let tmp = temp_path(path);
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, path)?;
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            std::io::Write::write_all(&mut f, json.as_bytes())?;
+            // 先落盘再改名：只改名不落盘的话，断电时"改名成功、数据还在缓存里"，
+            // 留下的就是一个 0 字节的正式配置（凭据全丢）。
+            f.sync_all()?;
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            // 改名失败不能把临时文件留在盘上：里面是明文 API Key
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -619,7 +687,8 @@ impl Config {
             Provider::Tencent => {
                 !self.tencent.api_key.trim().is_empty()
                     && !self.tencent.model.trim().is_empty()
-                    && valid_endpoint(&self.tencent.base_url, &["http://", "https://"])
+                    // 只认 https：明文 http 会把 API Key 裸着发出去
+                    && valid_endpoint(&self.tencent.base_url, &["https://"])
             }
         }
     }
@@ -950,6 +1019,57 @@ mod tests {
         cfg.save_to(&path).unwrap();
         let back: Config = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(back, cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 提示音的开关与音量：老文件没有这两项时默认「开、100%」，行为与升级前一致。
+    #[test]
+    fn sound_fields_default_for_old_configs() {
+        let old: Config = serde_json::from_str(
+            "{\"version\":3,\"provider\":\"qwen\",\"hotkey\":\"ctrl+win\",\
+             \"qwen\":{},\"doubao\":{},\"tencent\":{},\"options\":{},\"theme\":\"system\"}",
+        )
+        .expect("老配置文件必须能读进来");
+        assert!(old.options.sound_enabled, "提示音默认开");
+        assert_eq!(old.options.sound_volume, SOUND_VOLUME_DEFAULT, "默认 100%");
+        assert_eq!(old.options, Options::default());
+    }
+
+    /// 提示音开关与音量必须能存下来、读回来还是同一个值。
+    #[test]
+    fn sound_fields_survive_a_save_and_reload() {
+        let dir = std::env::temp_dir().join(format!("bbvoxi_sound_{}", uuid::Uuid::new_v4()));
+        let path = dir.join("config.json");
+        let cfg = Config {
+            options: Options {
+                sound_enabled: false,
+                sound_volume: 150,
+                ..Options::default()
+            },
+            ..Config::default()
+        };
+        cfg.save_to(&path).unwrap();
+        let back: Config = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back, cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 手改配置把音量写成 500：读进来夹回 200，并顺手写回文件修正。
+    #[test]
+    fn out_of_range_sound_volume_is_clamped_on_load() {
+        let dir = std::env::temp_dir().join(format!("bbvoxi_vol_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let mut cfg = Config::default();
+        cfg.options.sound_volume = 500;
+        cfg.save_to(&path).unwrap();
+        let (loaded, _) = load_from(&path);
+        assert_eq!(loaded.options.sound_volume, SOUND_VOLUME_MAX);
+        let disk: Config = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            disk.options.sound_volume, SOUND_VOLUME_MAX,
+            "修正后的音量要写回文件"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -426,6 +426,17 @@ pub fn current_mods() -> Mods {
     CTX.get().map(read_mods).unwrap_or_default()
 }
 
+/// 把钩子记着的修饰键状态清零（设置界面开始录制快捷键时调用）。
+///
+/// 为什么需要：钩子的修饰键记账可能卡死（锁屏 / UAC 弹窗 / 远程桌面丢过松手事件）。
+/// 带着一个"永远按着"的修饰键去录制，会把主人没按的组合录进去；Esc 也会被当成
+/// 主键（而不是"取消录制"），录成一个 `Ctrl+Esc` 立刻全局生效。
+pub fn reset_mods() {
+    if let Some(ctx) = CTX.get() {
+        write_mods(ctx, Mods::default());
+    }
+}
+
 /// 录音中按 Esc 该怎么处理（纯函数，便于单测）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EscAction {
@@ -570,21 +581,28 @@ pub fn spawn(
 ) -> Result<()> {
     set_current(hk);
     crate::log::log(format!("注册全局快捷键：{}", hk.display()));
-    CTX.set(HookCtx {
-        tx: tx.clone(),
-        paused,
-        recording,
-        esc_swallowed: AtomicBool::new(false),
-        ctrl: AtomicBool::new(false),
-        alt: AtomicBool::new(false),
-        shift: AtomicBool::new(false),
-        win: AtomicBool::new(false),
-        armed: AtomicBool::new(false),
-        held_vk: AtomicU32::new(0),
-        pending_win: AtomicU32::new(0),
-        session_win: AtomicU32::new(0),
-    })
-    .ok();
+    if CTX
+        .set(HookCtx {
+            tx: tx.clone(),
+            paused,
+            recording,
+            esc_swallowed: AtomicBool::new(false),
+            ctrl: AtomicBool::new(false),
+            alt: AtomicBool::new(false),
+            shift: AtomicBool::new(false),
+            win: AtomicBool::new(false),
+            armed: AtomicBool::new(false),
+            held_vk: AtomicU32::new(0),
+            pending_win: AtomicU32::new(0),
+            session_win: AtomicU32::new(0),
+        })
+        .is_err()
+    {
+        // 第二次初始化：钩子回调会继续用**旧的**通道和开关，新配置等于没生效。
+        // 静默继续的话，表现是"快捷键全废且毫无提示"，必须报出来。
+        report_hook_failure(&tx, "钩子上下文被重复初始化");
+        return Err(anyhow::anyhow!("钩子上下文被重复初始化"));
+    }
     spawn_replay_worker();
 
     // 钩子线程自己一份 sender（装钩子失败要往界面上报，见 `report_hook_failure`）
@@ -630,24 +648,6 @@ pub fn spawn(
 /// 和"真的发一个 Stop"）。
 fn end_orphaned_hold(ctx: &HookCtx) {
     reset_hold(ctx);
-}
-
-/// 捕捉（改键）期间，这个 Win 事件该不该被我们吞掉？
-///
-/// 为什么不能无脑吞：Win 的**按下**只有在"当前快捷键组合里要用 Win"时才会被我们
-/// 接管（见 `decide` 里的 `owns_win`）。组合里不含 Win 时，主人按 Win 是原样放行给
-/// 外壳的 —— 这时候再把他松开的那一下吞掉，外壳就永远等不到"Win 松开了"，
-/// 之后随便敲个字母都会触发 Win+X（打开资源管理器），比弹一下开始菜单更糟。
-/// 所以只吞**确实由我们接管过**的那些（`pending_win` / `session_win` 记着的那两次按下）。
-///
-/// 抽成纯函数是为了能单测：判错的代价是"Win 键卡住"这种全系统级别的怪毛病。
-fn swallow_win_while_capturing(
-    hotkey_uses_win: bool,
-    pending_win: u32,
-    session_win: u32,
-    vk: u32,
-) -> bool {
-    hotkey_uses_win || pending_win == vk || session_win == vk
 }
 
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -715,19 +715,15 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             end_orphaned_hold(ctx);
         }
         if classify_modifier(vk) == Some(ModKind::Win) {
-            // 只吞我们确实接管过的 Win（判定见 `swallow_win_while_capturing`）：
-            // 组合里不含 Win 时，主人按下 Win 本来就是放行给外壳的，
-            // 再把它的松开吞掉，外壳会以为 Win 一直按着（之后敲字母就触发 Win+X）。
-            if swallow_win_while_capturing(
-                current().win,
-                ctx.pending_win.load(Ordering::Relaxed),
-                ctx.session_win.load(Ordering::Relaxed),
-                vk,
-            ) {
-                ctx.pending_win.store(0, Ordering::Relaxed);
-                ctx.session_win.store(0, Ordering::Relaxed);
-                return LRESULT(1);
-            }
+            // 捕捉期间 Win 的按下和松开**一律吞掉**（不管当前快捷键里有没有它）。
+            // 按下不吞的话，外壳会弹开始菜单并抢走焦点，捕捉当场结束 —— 主人就
+            // 永远没法把快捷键改成含 Win 的组合，而且没有任何提示。
+            // 按下和松开成对吞：外壳两个都没看见，不会留下"Win 还按着"的假状态。
+            // 顺带把「临时接管」的记账清掉：那次按下的 keyup 正好在这里被吞，
+            // 留着的记账会在捕捉结束后拿着一次早已过期的 Win 去补发。
+            ctx.pending_win.store(0, Ordering::Relaxed);
+            ctx.session_win.store(0, Ordering::Relaxed);
+            return LRESULT(1);
         }
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
@@ -735,8 +731,13 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
     // 录音中按 Esc = 取消本次录音（不输出文字、不留剪贴板）。
     // 只在正在录音时拦截，平时 Esc 原样放行给前台程序；按下和松开一起吞，
     // 避免前台只收到一个孤零零的松开事件。
+    //
+    // 例外：Esc 本身就是快捷键的触发键（主人录了 Ctrl+Esc 之类）时不能当取消 ——
+    // 那时长按的自动重复会在录音开始后几百毫秒到达，这里一看到"录音中 + Esc"就把
+    // 录音取消了，结果这个组合永远录不满半秒。正在被我们按住的那把 Esc 交给下面的
+    // `decide` 照常处理（重复事件自然会被吞掉）。
     const VK_ESCAPE: u32 = 0x1B;
-    if vk == VK_ESCAPE {
+    if vk == VK_ESCAPE && ctx.held_vk.load(Ordering::Relaxed) != vk {
         let recording = ctx.recording.load(Ordering::Relaxed);
         let was_swallowed = ctx.esc_swallowed.load(Ordering::Relaxed);
         match esc_action(down, recording, was_swallowed) {
@@ -1257,26 +1258,6 @@ mod tests {
             rx.try_recv().is_err(),
             "没在录音就不该发 Stop（每次保存设置都会走到这里）"
         );
-    }
-
-    /// 回归（Win 键卡住 → 之后敲字母弹开始菜单/资源管理器）：捕捉（改键）期间
-    /// **只吞我们确实接管过的 Win**。组合里不含 Win 时主人按 Win 是放行给外壳的，
-    /// 再把它的松开吞掉，外壳就永远等不到"Win 松开了"。
-    #[test]
-    fn capturing_only_swallows_the_win_we_actually_took_over() {
-        const LWIN: u32 = 0x5B;
-        const RWIN: u32 = 0x5C;
-
-        // 组合里要用 Win（默认的 Ctrl+Win）：捕捉期间照吞（否则一按就弹开始菜单、
-        // 捕捉当场结束，Ctrl+Win 永远录不上）
-        assert!(swallow_win_while_capturing(true, 0, 0, LWIN));
-        // 组合里不含 Win，且我们没接管过这个键 → 放行（这是被修掉的那个 bug）
-        assert!(!swallow_win_while_capturing(false, 0, 0, LWIN));
-        // 组合里不含 Win，但我们确实接管过这次按下（左 Win）→ 它的松开必须吞
-        assert!(swallow_win_while_capturing(false, LWIN, 0, LWIN));
-        assert!(swallow_win_while_capturing(false, 0, LWIN, LWIN));
-        // 接管的是左 Win，按下的却是右 Win → 不归我们管，放行
-        assert!(!swallow_win_while_capturing(false, LWIN, 0, RWIN));
     }
 
     /// 三处"默认快捷键"必须说的是同一个组合：配置文件里的字符串

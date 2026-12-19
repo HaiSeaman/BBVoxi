@@ -4,7 +4,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 #[cfg(not(windows))]
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,14 +18,29 @@ const MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// 内容可能互相穿插。要让多实例也串行需要跨进程锁（命名互斥量），这里不做。
 static LOCK: Mutex<()> = Mutex::new(());
 
-/// 重入保护：本进程已经在写日志时再次进入就直接放弃本次写入。
-///
-/// 为什么必须有它：panic 钩子（见 main.rs）会在 panic 时调 `log()`，而 panic 很可能
-/// 就发生在 `log()` 内部（例如下面打开/写文件、写 stderr 出问题）。那一刻我们还
-/// **持有**上面那把非重入的 `LOCK`，同线程二次加锁会自死锁 —— 界面永久冻结，连
-/// 崩溃日志都写不出来。宁可丢一条日志也绝不能锁死。
-/// 代价：别的线程正好在写日志时，本线程这一条会被丢掉（日志量很低，可以接受）。
-static IN_LOG: AtomicBool = AtomicBool::new(false);
+// 重入保护（**按线程**）：本线程已经在写日志时再次进入就直接放弃本次写入。
+//
+// 为什么必须有它：panic 钩子（见 main.rs）会在 panic 时调 `log()`，而 panic 很可能
+// 就发生在 `log()` 内部（例如下面打开/写文件、写 stderr 出问题）。那一刻我们还
+// **持有**上面那把非重入的 `LOCK`，同线程二次加锁会自死锁 —— 界面永久冻结，连
+// 崩溃日志都写不出来。宁可丢一条日志也绝不能锁死。
+//
+// 为什么按线程而不是全进程：全进程共用一个标记时，**别的线程**正好在写日志，
+// 本线程这条（最要紧的是崩溃日志）就被静默丢掉了；某个线程卡在写盘里，标记
+// 还会一直占着，全进程从此不再记日志。别的线程要写就排队等 `LOCK` 即可。
+thread_local! {
+    static IN_LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 进入日志：返回 true 表示本线程已经在写（重入），调用方应立刻放弃。
+fn enter_log() -> bool {
+    // 线程销毁阶段 TLS 可能已不可用：那就当作没在写（此时不可能是同线程重入）
+    IN_LOG.try_with(|f| f.replace(true)).unwrap_or(false)
+}
+
+fn leave_log() {
+    let _ = IN_LOG.try_with(|f| f.set(false));
+}
 
 /// 上一次「滚动失败」的时刻（毫秒，见 `now_ms`）；0 = 从未失败过。
 static LAST_ROTATE_FAIL: AtomicU64 = AtomicU64::new(0);
@@ -47,13 +62,13 @@ struct InLogGuard;
 
 impl Drop for InLogGuard {
     fn drop(&mut self) {
-        IN_LOG.store(false, Ordering::SeqCst);
+        leave_log();
     }
 }
 
 pub fn log(msg: impl AsRef<str>) {
-    // 重入保护：已经在写日志就直接返回，绝不二次加锁（见 `IN_LOG` 的说明）
-    if IN_LOG.swap(true, Ordering::SeqCst) {
+    // 重入保护：本线程已经在写日志就直接返回，绝不二次加锁（见 `IN_LOG` 的说明）
+    if enter_log() {
         return;
     }
     let _reset = InLogGuard;

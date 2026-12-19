@@ -616,7 +616,8 @@ pub fn line_list(s: &str) -> Vec<String> {
 pub fn request_spec(cfg: &Config) -> Result<(String, Vec<(String, String)>)> {
     match cfg.provider {
         Provider::Qwen => Ok((
-            cfg.qwen.base_url.clone(),
+            // 去首尾空白：粘贴地址时很容易带上空格或换行，校验会放行，建连却会失败
+            cfg.qwen.base_url.trim().to_string(),
             vec![(
                 "Authorization".to_string(),
                 format!("Bearer {}", cfg.qwen.api_key.trim()),

@@ -179,7 +179,10 @@ fn set_named(name: &str, enabled: bool) -> Result<()> {
         None => unsafe { RegDeleteValueW(key, &name) },
     };
     let _ = unsafe { RegCloseKey(key) };
-    if err.0 != 0 {
+    // 关闭自启时，"值本来就不存在"（错误码 2）算成功：目标状态已经达成。
+    // 不放过它的话，主人会看到一句"写入注册表失败（错误码 2）"，而自启其实已经关了。
+    let already_gone = value.is_none() && err.0 == 2;
+    if err.0 != 0 && !already_gone {
         bail!("写入注册表失败（错误码 {}）", err.0);
     }
     Ok(())

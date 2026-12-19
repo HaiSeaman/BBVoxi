@@ -155,9 +155,14 @@ fn flush_batch(buf: &mut Vec<INPUT>, units: usize, header: usize) -> Result<usiz
     if sent >= expected {
         return Ok(units);
     }
-    // 只进去一部分：每单元 2 个事件，先扣掉不占字符的修饰键重置头。
+    // 只进去一部分：每单元 2 个事件（按下 + 抬起），先扣掉不占字符的修饰键重置头。
     // 返回真实提交数，让上层只对没进去的那段尾巴做兜底，避免重复粘贴。
-    Ok(sent.saturating_sub(header) / 2)
+    //
+    // 事件数可能是**奇数**（按下进去了、抬起被丢）：字符在按下时就打出来了，
+    // 这时必须**向上**取整把它算作已提交 —— 向下取整会让上层把它再粘一遍，
+    // 目标里就多出一个重复的字。
+    let events = sent.saturating_sub(header);
+    Ok(events.div_ceil(2).min(units))
 }
 
 /// 剪贴板粘贴：注入一次 `Ctrl+V`。

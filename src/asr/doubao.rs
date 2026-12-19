@@ -255,12 +255,11 @@ impl Doubao {
                 }
                 if u["definite"].as_bool().unwrap_or(false) {
                     definite.push_str(text);
-                }
-            }
-            // 当前这句还没定稿的尾部：只取最后一条非定稿片段
-            if let Some(last) = list.last() {
-                if !last["definite"].as_bool().unwrap_or(false) {
-                    partial = last["text"].as_str().unwrap_or("").trim().to_string();
+                } else {
+                    // 还没定稿的尾部：不止一条非定稿片段时要全部接上。
+                    // 只取最后一条会把前面的非定稿片段既不算定稿、也不算中间结果，
+                    // 凭空从预览和最终文本里消失。
+                    partial.push_str(text);
                 }
             }
         } else if let Some(text) = result["text"].as_str() {
@@ -281,9 +280,17 @@ impl Doubao {
         // `finished` 必须跟着文本一起上报：最后一包可能同时带着新定稿的句子，
         // 只回文本的话会话就等不到结束（主人松手后白等 8 秒超时）。
         if !newly_final.is_empty() {
+            // 最后一包可能同时带着「新定稿」和「还没定稿的尾巴」：定稿会清空状态里
+            // 上一帧的未定稿尾部，而这一包就是终点、不会再有下一帧把尾巴补回来 ——
+            // 所以收尾时直接把尾巴接在定稿后面一起交出去，否则最后几个字会被吞掉。
+            let text = if self.finished && !partial.is_empty() {
+                format!("{newly_final}{partial}")
+            } else {
+                newly_final
+            };
             Parsed::Text {
                 kind: Kind::Final,
-                text: newly_final,
+                text,
                 finished: self.finished,
                 id: Some(DOUBAO_FINAL_ID),
             }
@@ -680,6 +687,47 @@ mod tests {
                 assert!(finished, "带着文本的最后一包也要结束会话");
             }
             other => panic!("应返回文本，实际：{other:?}"),
+        }
+    }
+
+    /// 最后一包同时带着「新定稿」和「未定稿的尾巴」：定稿会清空上一帧的尾巴，
+    /// 这一包又是终点，尾巴不跟着交出去就会丢字。
+    #[test]
+    fn last_packet_with_definite_and_tail_keeps_the_tail() {
+        use crate::asr::Transcript;
+
+        let mut d = Doubao::new(&cfg(), &Options::default());
+        let mut t = Transcript::default();
+        let body = json!({
+            "result": { "utterances": [
+                { "text": "今天天气", "definite": true },
+                { "text": "真不错", "definite": false }
+            ] }
+        });
+        t.absorb(d.parse(real_frame(0b0011, Some(1), &body.to_string(), false)));
+        assert!(t.done, "最后一包必须结束会话");
+        assert_eq!(
+            t.final_text + &t.partial_text,
+            "今天天气真不错",
+            "最后一包的尾巴不能丢"
+        );
+    }
+
+    /// 一帧里有多条非定稿片段时，不能只取最后一条（前面的字会凭空消失）。
+    #[test]
+    fn multiple_partial_utterances_are_joined() {
+        let mut d = Doubao::new(&cfg(), &Options::default());
+        let body = json!({ "result": { "utterances": [
+            { "text": "先说一半", "definite": false },
+            { "text": "再说一半", "definite": false }
+        ] } });
+        match d.parse(server_frame(&body.to_string())) {
+            Parsed::Text {
+                kind: Kind::Partial,
+                text,
+                ..
+            } => assert_eq!(text, "先说一半再说一半"),
+            other => panic!("应返回中间结果，实际：{other:?}"),
         }
     }
 

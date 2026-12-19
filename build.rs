@@ -57,10 +57,22 @@ fn find_rc() -> Option<PathBuf> {
         .map(|e| e.path())
         .filter(|p| p.is_dir())
         .collect();
-    versions.sort();
+    // 按数字段比较版本号（10.0.26100.0 > 10.0.9999.0）。按字符串字典序排会把
+    // 位数不同的版本排反，选到旧版 rc.exe。
+    versions.sort_by_key(|p| version_key(p));
     versions
         .into_iter()
         .rev()
         .map(|v| v.join("x64").join("rc.exe"))
         .find(|p| p.is_file())
+}
+
+/// 把 SDK 目录名（形如 `10.0.26100.0`）拆成数字段，供版本排序用
+fn version_key(path: &Path) -> Vec<u32> {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .split('.')
+        .map(|seg| seg.parse::<u32>().unwrap_or(0))
+        .collect()
 }

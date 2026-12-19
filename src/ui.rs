@@ -9,7 +9,7 @@ use crate::audio;
 use crate::autostart;
 use crate::config::{
     qwen_model_is_message, CommonFeature, Config, OverlaySize, Provider, ThemeMode, ZhVariant,
-    LANGUAGES, QWEN_MODELS,
+    LANGUAGES, QWEN_MODELS, SOUND_VOLUME_MAX,
 };
 use crate::hotkey::{self, Hotkey};
 use crate::overlay;
@@ -716,6 +716,11 @@ impl SettingsApp {
         self.set_status(false, "有改动还没保存：先点「保存」再退出，否则改动会丢");
     }
 
+    /// 托盘「退出」被"正在录音/识别"拦下时：亮出设置窗并在底部状态条说明原因
+    pub fn warn_busy_before_quit(&mut self) {
+        self.set_status(false, "正在录音或识别：等这句话说完再退出，不然这次就白说了");
+    }
+
     /// 取走"该把窗口收起来了"这个请求（取走即清零，由 `main` 执行隐藏）
     pub fn take_hide_request(&mut self) -> bool {
         std::mem::take(&mut self.hide_requested)
@@ -959,6 +964,12 @@ impl SettingsApp {
                     }
                 });
             });
+        // 录制快捷键时换了页签：录制到此为止。否则「重新录制」的提示和「取消」按钮
+        // 都留在原来的页签上，主人却在别的页签里按组合键（比如在密钥框里按 Ctrl+V），
+        // 那一下会被录成新快捷键并立刻全局生效。
+        if tab != self.tab {
+            self.end_capture();
+        }
         self.tab = tab;
     }
 
@@ -1279,17 +1290,65 @@ impl SettingsApp {
         });
     }
 
-    /// 通用页：快捷键 / 麦克风 / 开机自启 / 界面主题
+    /// 通用页：快捷键 / 麦克风 / 提示音 / 开机自启 / 界面主题
     fn general_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         card(p, ui, |ui, p| {
             self.hotkey_row(ui, p);
             sep(ui, p);
             self.mic_row(ui, p);
             sep(ui, p);
+            self.sound_rows(ui, p);
+            sep(ui, p);
             self.autostart_row(ui, p);
             sep(ui, p);
             self.theme_row(ui, p);
         });
+    }
+
+    /// 提示音：总开关 + 音量滑块（0~200%）。
+    ///
+    /// 两行共用右侧宽度预算 `SOUND_CTRL_W`：左侧说明列跟着收缩，
+    /// 窄窗口（最小 520 宽）下也不会把整行撑出卡片。
+    fn sound_rows(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        setting_row(
+            ui,
+            p,
+            "提示音",
+            "按下快捷键「咚」一声，识别出文字「叮」一声（测试识别不出声）",
+            &mut self.edit.options.sound_enabled,
+            true,
+        );
+        ui.add_space(2.0);
+        let on = self.edit.options.sound_enabled;
+        let mut volume = self.edit.options.sound_volume.min(SOUND_VOLUME_MAX);
+        ui.push_id("sound_volume", |ui| {
+            ui.horizontal(|ui| {
+                let avail = ui.available_width();
+                ui.vertical(|ui| {
+                    ui.set_min_width((avail - SOUND_CTRL_W).max(120.0));
+                    ui.label(body("提示音音量").strong().color(p.text));
+                    ui.label(small("0%～200%，0% 就是静音").color(p.muted));
+                });
+                ui.add_enabled_ui(on, |ui| {
+                    ui.scope(|ui| {
+                        // 拖过的部分用主色实心填充（egui 默认的半透明色不够醒目）；
+                        // 轨迹宽度压进预算，右侧现值框（"100%"）跟着排在行尾。
+                        ui.spacing_mut().slider_width = SOUND_SLIDER_W;
+                        let v = ui.visuals_mut();
+                        v.slider_trailing_fill = true;
+                        v.selection.bg_fill = p.accent;
+                        ui.add(
+                            egui::Slider::new(&mut volume, 0..=SOUND_VOLUME_MAX)
+                                .suffix("%")
+                                .clamping(egui::SliderClamping::Always),
+                        );
+                    });
+                });
+            });
+        });
+        if volume != self.edit.options.sound_volume {
+            self.edit.options.sound_volume = volume;
+        }
     }
 
     /// 悬浮条页：显示开关、大小三档、锁定（鼠标穿透）、恢复默认位置。
@@ -1360,11 +1419,31 @@ impl SettingsApp {
         }
     }
 
+    /// 悬浮条被拖到了新位置：把「已保存的配置 + 新位置」写进文件。
+    ///
+    /// 为什么不用共享副本整份写盘：点过「测试识别」后，共享副本里装着主人还没保存
+    /// 的改动（可能正打算丢弃），整份写盘会把它们悄悄存进文件。
+    pub fn persist_overlay_pos(&mut self, pos: [i32; 2]) {
+        let mut disk = self.saved.clone();
+        disk.options.overlay_pos = Some(pos);
+        if let Err(e) = disk.save() {
+            self.set_status(false, format!("保存悬浮条位置失败：{e:#}"));
+            return;
+        }
+        self.saved = disk;
+        self.edit.options.overlay_pos = Some(pos);
+    }
+
     /// 立即落盘悬浮条锁定状态（托盘菜单 / 悬浮条上的锁按钮共用）。
     /// 只改锁定这一项：主人在设置里没保存的其他改动不会被顺手写进文件。
     pub fn set_overlay_locked(&mut self, locked: bool) {
         if self.saved.options.overlay_locked == locked {
             self.edit.options.overlay_locked = locked;
+            // 共享副本可能还是另一个值（点过「测试识别」后它装着未保存的改动）：
+            // 托盘菜单和悬浮条读的是它，不一起改的话，菜单文字和鼠标穿透都不会变。
+            if let Ok(mut guard) = self.shared_cfg.lock() {
+                guard.options.overlay_locked = locked;
+            }
             return;
         }
         let mut disk = self.saved.clone();
@@ -1565,6 +1644,11 @@ impl SettingsApp {
         let disk = theme_disk_copy(&self.saved, mode);
         match disk.save() {
             Ok(()) => {
+                // 共享副本也要跟着换：钩子、悬浮条读的是它，不同步的话
+                // 界面和后台各用各的主题。
+                if let Ok(mut guard) = self.shared_cfg.lock() {
+                    *guard = disk.clone();
+                }
                 self.saved = disk;
                 self.set_status(true, "主题已切换并保存");
             }
@@ -2138,6 +2222,21 @@ impl SettingsApp {
                 return false;
             }
         };
+        // 提示音音量夹回合法范围（滑块本身有 clamping，这里再兜一层，防止配置被改坏）
+        self.edit.options.sound_volume = self.edit.options.sound_volume.min(SOUND_VOLUME_MAX);
+        // 粘贴进来的接口地址 / 模型名 / 资源 ID 常带首尾空格或换行：校验时会被
+        // 忽略（照样放行），实际建连却用原串 → 报"非法接口地址"或 404。落盘前统一去掉。
+        for field in [
+            &mut self.edit.qwen.base_url,
+            &mut self.edit.tencent.base_url,
+            &mut self.edit.tencent.model,
+            &mut self.edit.doubao.resource_id,
+        ] {
+            let trimmed = field.trim();
+            if trimmed.len() != field.len() {
+                *field = trimmed.to_string();
+            }
+        }
         match self.edit.save() {
             Ok(()) => {
                 // 快捷键要立刻生效，不能等重启（否则用户改完按了没反应，以为坏了）
@@ -2166,6 +2265,9 @@ impl SettingsApp {
         self.hotkey_error = None;
         // 上一轮留下的半截修饰键状态，不能带到这一轮来
         self.pending_mods = None;
+        // 钩子那边的修饰键记账也清零：它可能卡死在一个"永远按着"的修饰键上
+        // （锁屏/UAC 丢过松手事件），带着它录制会把主人没按的组合录进去。
+        hotkey::reset_mods();
         self.paused.store(true, Ordering::Relaxed);
         // 捕捉期间钩子是暂停的，按键会原样进到窗口。
         // 若这之前焦点还停在某个输入框（比如密钥框），按下的字母会被插进去，
@@ -2204,6 +2306,17 @@ impl SettingsApp {
 
     fn handle_capture(&mut self, ctx: &egui::Context) {
         if !self.capturing {
+            return;
+        }
+        // 弹窗开着时不能继续录快捷键：主人此刻按的组合键是想操作弹窗的
+        // （发现新版本、关窗确认），却会被录成新快捷键并立刻全局生效。
+        if self.confirm_close
+            || matches!(
+                self.update,
+                UpdateState::Found(_) | UpdateState::Installed { .. }
+            )
+        {
+            self.end_capture();
             return;
         }
         // 窗口失去焦点就退出捕捉：否则钩子会一直停在「暂停」状态，按什么都没反应
@@ -2393,6 +2506,11 @@ const HOTKEY_CTRL_W: f32 = 320.0;
 const MIC_CTRL_W: f32 = 292.0;
 /// 「刷新」按钮的宽度预算（`ghost_button` 的宽度 = 文字宽 + 左右内边距 24）
 const MIC_BTN_W: f32 = 52.0;
+/// 通用页「提示音音量」行右侧的宽度预算：滑块轨迹 140 + 间距 8 + 数值框（"100%" 含百分号
+/// 约 46）≈ 194，再加左右列之间一格 item_spacing 和字体差异余量，取 220。
+const SOUND_CTRL_W: f32 = 220.0;
+/// 提示音音量滑块的轨迹宽度
+const SOUND_SLIDER_W: f32 = 140.0;
 /// 快捷键键帽区的固定宽度：普通双键组合（如 Ctrl + Win）能完整放下，
 /// 超出（四个修饰键 + 主键）就退回一整块截断键帽，完整内容悬停可见。
 const KEYCAPS_W: f32 = 148.0;
@@ -4305,6 +4423,29 @@ mod layout {
         assert!(
             snap.text_y("Ctrl").is_some() && snap.text_y("Win").is_some(),
             "快捷键要拆成一颗颗键帽显示（默认 Ctrl + Win）"
+        );
+    }
+
+    /// 通用页要有提示音开关和音量滑块（0~200%），说明写清开始「咚」、结束「叮」。
+    #[test]
+    fn general_page_has_sound_toggle_and_volume_slider() {
+        let snap = probe_tab(Config::default(), 580.0, 1500.0, |_| {}, Tab::General);
+        assert!(snap.text_y("提示音").is_some(), "通用页要有提示音开关");
+        assert!(snap.text_y("提示音音量").is_some(), "通用页要有提示音音量滑块");
+        assert!(
+            snap.texts.iter().any(|t| t.s.contains("咚") && t.s.contains("叮")),
+            "说明要写清楚开始「咚」、结束「叮」"
+        );
+        assert!(
+            snap.texts.iter().any(|t| t.s.contains("0%") && t.s.contains("200%")),
+            "音量说明要写清 0%～200% 的范围"
+        );
+        // egui 的数值框把数字和后缀分开画成两段文字：数字 "100" + 单位 "%"
+        assert!(
+            snap.texts.iter().any(|t| t.s == "100")
+                && snap.texts.iter().any(|t| t.s == "%"),
+            "默认音量 100% 要显示在滑块旁边，实际文字：{:?}",
+            snap.texts.iter().map(|t| &t.s).collect::<Vec<_>>()
         );
     }
 

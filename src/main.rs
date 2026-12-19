@@ -10,6 +10,7 @@ mod injector;
 mod log;
 mod overlay;
 mod session;
+mod sound;
 mod typer;
 mod ui;
 mod update;
@@ -31,6 +32,11 @@ fn main() -> Result<()> {
     // 它**必须跳过单实例检查** —— 老进程此刻还在退出路上，锁还没释放，
     // 不跳过的话新实例会以为"已经有人在跑"，发个唤醒消息就把自己关掉，
     // 主人看到的现象是"点了重启，什么都没发生"。
+    // 唤醒事件必须**先于**单实例锁创建：第二个实例在锁检查失败时会立刻发唤醒，
+    // 那时第一个实例要是还没建事件，第二个实例建完、置位、退出，句柄一关内核对象
+    // 就销毁了 —— 唤醒丢失，主人双击后什么窗口都不弹。
+    let wake = WakeEvent::create();
+
     let updated_restart = std::env::args().any(|a| a == "--updated");
     if updated_restart {
         // 接班实例：等老进程松手再拿锁（见 `single_instance_lock_waiting` 的说明）。
@@ -52,9 +58,17 @@ fn main() -> Result<()> {
         WakeEvent::signal_running_instance();
         return Ok(());
     }
-    let wake = WakeEvent::create();
+    // 上次更新留下的旧版本备份：新版本已经能正常启动，留着只会让主人误会。
+    // 接班实例（--updated）不清：它要是刚起来就退，老进程还要靠这份备份回滚。
+    if !updated_restart {
+        update::cleanup_stale_backup();
+    }
 
-    let (cfg, first_run) = config::load_or_default()?;
+    let (cfg, first_run) = config::load_or_default().map_err(|e| {
+        // release 版没有控制台：不写日志的话主人只看到"双击毫无反应"，连哪一步挂了都不知道
+        log::log(format!("读取配置失败：{e:#}"));
+        e
+    })?;
     // --settings：即使已配置也直接打开设置窗（方便手动查看/排障）
     let force_settings = std::env::args().any(|a| a == "--settings");
     let (win_w, win_h, win_pos) = window_geometry();
@@ -679,9 +693,17 @@ impl eframe::App for App {
                     "托盘：锁定悬浮条位置（鼠标点击穿透）"
                 });
             } else if event.id == self.quit_item.id() {
+                // 正在录音/识别时直接 `process::exit` 会把这次说话硬杀：已经实时
+                // 打出去的预览文字留在目标程序里变成半句话，最终结果也丢了。
+                // 先拦下并说明原因（和"更新后立刻重启"用的是同一条规矩）。
+                let snap = self.shared.snapshot();
                 // 设置里改了东西还没保存时，直接退出会把改动静默丢掉；
                 // 亮出设置窗并说明原因，让主人自己决定是保存还是放弃。
-                if self.settings.has_unsaved_changes() {
+                if snap.recording || snap.recognizing {
+                    log::log("托盘退出被拦下：正在录音或识别");
+                    self.show_settings(ctx);
+                    self.settings.warn_busy_before_quit();
+                } else if self.settings.has_unsaved_changes() {
                     log::log("托盘退出被拦下：设置里有未保存的改动");
                     self.show_settings(ctx);
                     self.settings.warn_unsaved_before_quit();
@@ -707,6 +729,10 @@ impl eframe::App for App {
             .options
             .overlay_pos;
         self.settings.sync_overlay_pos(shared_pos);
+        // 拖动刚结束：把新位置落盘（用「已保存的配置 + 新位置」，不带未保存的改动）
+        if let Some(pos) = self.overlay.take_pos_to_persist() {
+            self.settings.persist_overlay_pos(pos);
+        }
 
         // 录音/识别中注册悬浮条视口，空闲时让 egui 自动关闭它（不占资源）
         self.overlay.frame(ctx);
