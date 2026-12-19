@@ -243,9 +243,14 @@ pub struct Options {
     pub clipboard_fallback: bool,
     /// 识别结果总留一份到剪贴板（成功输入也留）
     pub keep_on_clipboard: bool,
-    /// 个人词典（热词），用英文逗号分隔：人名、品牌名、术语等会被优先识别。
+    /// 个人词典（即时热词），用英文/中文逗号分隔（兼容旧换行）：人名、品牌名、术语等会被优先识别。
     /// 千问走即时热词 + 上下文增强；豆包走请求级热词；腾讯 TokenHub 同步接口暂无热词参数。
+    /// 注：千问的预编译热词（vocabulary_id）暂未接入。
     pub hotwords: String,
+    /// 热词增强开关：关闭后个人词典不随识别请求发送。
+    /// 官方没有独立的总开关参数，这是本程序自己的「是否启用热词」开关，
+    /// 默认开 = 与升级前一致（词典为空时本来就不发任何热词参数）。
+    pub hotwords_enabled: bool,
     /// 识别语言（"auto" = 跟随各家默认的中英自动检测）。
     /// 非自动时：豆包传官方 language 参数（自动切整句端点）、千问与腾讯模型自身
     /// 多语种自动检测（无需参数）。
@@ -272,7 +277,7 @@ pub struct Options {
     pub keep_dialect: bool,
     /// 繁体输出（豆包 `output_zh_variant`）。默认简体。
     pub zh_variant: ZhVariant,
-    /// 敏感词（一行一个），命中后替换成等长星号。
+    /// 敏感词（逗号分隔，兼容旧换行），命中后替换成等长星号。
     /// 千问 `special_word_filter` / 豆包 `sensitive_words_filter`。
     pub sensitive_words: String,
     /// 首字加速（豆包 `enable_accelerate_text` + `accelerate_score`）。
@@ -292,11 +297,12 @@ pub struct Options {
     /// 提示音开关（默认开）。测试识别不出声，只有快捷键录音才响。
     pub sound_enabled: bool,
     /// 提示音音量（百分比，0~`SOUND_VOLUME_MAX`，默认 100）。
-    /// 100% = 设计响度（峰值 0.5），200% = 满幅（峰值 1.0）；0% 等于静音。
+    /// 按有效值（RMS）归一化：100% = RMS 0.10，200% = RMS 0.20（峰值约 0.98 不削波）；
+    /// 两声 RMS 一致，不会出现「咚」很响、「叮」很小；0% 等于静音。
     pub sound_volume: u32,
 }
 
-/// 提示音音量上限（百分比）：200% 正好是满幅，再往上只能硬削波把声音弄毛。
+/// 提示音音量上限（百分比）：200% 在保证「叮」峰值不削波的前提下达到最大响度。
 pub const SOUND_VOLUME_MAX: u32 = 200;
 /// 提示音默认音量（百分比）
 pub const SOUND_VOLUME_DEFAULT: u32 = 100;
@@ -321,6 +327,7 @@ impl Default for Options {
             keep_on_clipboard: true,
             // 个人词典默认空（不传热词，行为与升级前完全一致）
             hotwords: String::new(),
+            hotwords_enabled: true,
             // 语言默认"自动"：不传 language 参数，行为与升级前完全一致
             language: "auto".into(),
             // 麦克风默认空 = 跟随系统默认设备（与升级前一致）
@@ -584,6 +591,25 @@ fn backup_unreadable(file: &std::path::Path, why: &str) {
              **在确认之前先别点保存**，否则原文件会被默认配置覆盖。"
         )),
     }
+}
+
+/// 导入备份时把配置整理成当前版本该有的样子：老版本升级、音量夹回范围、
+/// 接口地址/资源 ID/模型名去首尾空白（和界面点保存时的处理保持一致）。
+pub(crate) fn normalize_imported(mut cfg: Config) -> Config {
+    let _ = clamp_sound_volume(&mut cfg);
+    let _ = migrate(&mut cfg);
+    for field in [
+        &mut cfg.qwen.base_url,
+        &mut cfg.tencent.base_url,
+        &mut cfg.tencent.model,
+        &mut cfg.doubao.resource_id,
+    ] {
+        let trimmed = field.trim();
+        if trimmed.len() != field.len() {
+            *field = trimmed.to_string();
+        }
+    }
+    cfg
 }
 
 impl Config {
@@ -880,6 +906,7 @@ mod tests {
         )
         .expect("老配置文件必须能读进来");
         assert_eq!(old.options.hotwords, "");
+        assert!(old.options.hotwords_enabled, "老配置缺省时热词增强默认开");
         assert_eq!(old.options.language, "auto");
         assert_eq!(
             old.options.mic_device, "",
@@ -941,6 +968,7 @@ mod tests {
                 zh_variant: ZhVariant::HongKong,
                 sensitive_words: "密码\n身份证".into(),
                 first_word_accel: true,
+                hotwords_enabled: false,
                 ..Options::default()
             },
             ..Config::default()

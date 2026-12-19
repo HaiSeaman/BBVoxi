@@ -592,20 +592,11 @@ fn build_backend(cfg: &Config) -> Backend {
     }
 }
 
-/// 个人词典解析：用英文逗号分隔（兼容旧配置里的换行与中文逗号），
-/// 去首尾空格、去空项。千问（vocabulary + context）和豆包（request.context 热词）
-/// 共用这一份解析，保证两家看到的词表永远一致。
+/// 词表解析：用英文/中文逗号分隔（兼容旧配置里的换行），去首尾空格、去空项。
+/// 个人词典（千问 vocabulary + context、豆包 request.context 热词）和敏感词
+/// 共用这一份解析，保证所有词表行为一致。
 pub fn hotword_list(s: &str) -> Vec<String> {
     s.split([',', '，', '\n', '\r'])
-        .map(str::trim)
-        .filter(|w| !w.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-/// 敏感词解析：仍然是一行一个（不按逗号拆，免得把含逗号的敏感词拆开）。
-pub fn line_list(s: &str) -> Vec<String> {
-    s.lines()
         .map(str::trim)
         .filter(|w| !w.is_empty())
         .map(str::to_string)
@@ -832,11 +823,14 @@ mod tests {
         assert!(hotword_list("  ,， \n").is_empty());
     }
 
-    /// 敏感词不跟着个人词典改成逗号分隔：仍是一行一个。
+    /// 敏感词也用逗号分隔（和主人口头要求一致），同时兼容旧配置里的换行。
     #[test]
-    fn sensitive_line_list_keeps_one_per_line() {
-        assert_eq!(line_list("密码\n 身份证 \n\n"), vec!["密码", "身份证"]);
-        assert_eq!(line_list("甲,乙"), vec!["甲,乙"]);
+    fn sensitive_words_also_split_on_commas_and_old_newlines() {
+        assert_eq!(
+            hotword_list("密码, 身份证，手机号 ,"),
+            vec!["密码", "身份证", "手机号"]
+        );
+        assert_eq!(hotword_list("旧词一\n旧词二\n\n"), vec!["旧词一", "旧词二"]);
     }
 
     /// 腾讯 TokenHub 走同步接口：没有 Key 时 connect 就必须报错，不能等到录完才说；

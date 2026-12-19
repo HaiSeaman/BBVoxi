@@ -53,29 +53,17 @@ pub struct Snapshot {
     /// 麦克风已释放、服务端正在出最终结果（腾讯同步接口的 HTTP 请求全在这段时间里）。
     /// 界面/托盘据此显示「识别中」而不是「录音中」，同时继续保持测试/重启拦截。
     pub recognizing: bool,
-    pub text: String,
-    pub hint: String,
     pub error: Option<String>,
     /// 一次**不算错误**的提示（例如"结果已放进剪贴板"）。
     /// 与 `error` 分开是为了界面上的颜色与托盘提示分开：这类情况不是故障，
     /// 只是这次没能自动输入而已。
     pub notice: Option<String>,
-    /// 上一次结果**确实**留在剪贴板里了吗（写完回读核对过）。
-    ///
-    /// 界面靠它决定要不要说"这份结果也留在了剪贴板"—— 说错了比不说更糟：
-    /// 主人照着去 Ctrl+V 却什么也粘不出来，正是他报的那个"提示说复制好了、
-    /// 却找不到"。所以这个标记只由**核对通过**的那一次写入置位。
-    pub kept_on_clipboard: bool,
-    pub last_result: String,
+    /// 设置页「测试识别」刚识别出的文字（测试结果不输入、不记历史，
+    /// 只通过界面底部的极窄状态行回显）；开新会话时清掉。
+    pub test_result: Option<String>,
     pub started: Option<Instant>,
     /// 这是设置页的「测试识别」而不是正常录音：悬浮条不显示，结果也不外打
     pub test_mode: bool,
-}
-
-impl Snapshot {
-    pub fn elapsed(&self) -> Duration {
-        self.started.map(|t| t.elapsed()).unwrap_or_default()
-    }
 }
 
 pub struct Shared {
@@ -219,13 +207,11 @@ impl Shared {
         self.update(|s| {
             s.recording = true;
             s.recognizing = false;
-            s.text.clear();
-            s.hint = "正在连接…".into();
             s.error = None;
             // 上一次留下的"结果已放进剪贴板"提示这时就该退场了：
             // 它挂着的意义是"主人还没去粘贴"，而不是长期状态
             s.notice = None;
-            s.kept_on_clipboard = false;
+            s.test_result = None;
             s.started = None;
             s.test_mode = false;
         });
@@ -240,7 +226,6 @@ impl Shared {
             // 测试识别在开麦克风/连服务那一步就失败时走的就是这里：
             // 不复位的话快照会长期停在"测试模式"，之后按它判断的代码都会走偏。
             s.test_mode = false;
-            s.hint.clear();
             s.error = Some(message);
         });
     }
@@ -355,6 +340,10 @@ async fn run_session(
         })
         .clone();
 
+    // 上一次测试识别的结果从这一刻起就过时了：即使这次在凭据校验那一步就失败，
+    // 底部状态行也不能把旧测试结果接在新错误后面显示。
+    shared.update(|s| s.test_result = None);
+
     if !cfg.credentials_ready() {
         shared.fail("请先在设置中填写完整的服务商凭据");
         return;
@@ -393,8 +382,6 @@ async fn run_session(
             return;
         }
     };
-
-    shared.update(|s| s.hint = "请说话…".into());
 
     // 记住开始时的前台窗口：主人中途切走了，就一个字都别再往新窗口写。
     // 把它交给 typer 自己持有（而不是散在各个调用点），这样 sync/finish 每次
@@ -436,8 +423,8 @@ async fn run_session(
 
     // 会话是不是中途失败的。**失败不能直接 return** —— 那会跳过"给服务端发结束
     // 指令、松手后等最终结果的窗口、发关闭帧"三件事，而服务端很可能已经把主人
-    // 说的那句定稿了：结果取不回来，「最近识别」就停在上一次的内容，
-    // 主人手里只剩半句中间结果（报告第 1 条）。所以失败只记原因、跳出循环，
+    // 说的那句定稿了：结果取不回来，主人手里只剩半句中间结果（报告第 1 条）。
+    // 所以失败只记原因、跳出循环，
     // 收尾走**和正常路径完全相同**的那一套。
     let mut failure: Option<String> = None;
     // 推流那一步失败的标志：链路本身已经不可信，后面再发结束帧只会白等一个超时
@@ -493,7 +480,6 @@ async fn run_session(
             msg = client.recv() => match msg {
                 Some(m) => {
                     if let Some((_, text)) = client.handle(m) {
-                        shared.update(|s| s.text = text.clone());
                         // 当前窗口是必填参数：typer 自己会核对"主人有没有切走"
                         sync_live(&mut typer, shared, &text);
                     }
@@ -659,7 +645,6 @@ async fn run_session(
     shared.update(|s| {
         s.recording = false;
         s.recognizing = true;
-        s.hint = "正在识别…".into();
     });
 
     // 给服务端发结束指令 —— 失败时这一步**更要发**：服务端手里那句往往已经定稿，
@@ -713,7 +698,6 @@ async fn run_session(
             msg = tokio::time::timeout_at(deadline, client.recv()) => match msg {
                 Ok(Some(m)) => {
                     if let Some((_, text)) = client.handle(m) {
-                        shared.update(|s| s.text = text.clone());
                         // 松手后等最终结果的这段时间，主人同样可能切走窗口，
                         // 所以这里也要过一遍：漏掉它，迟到的结果就会打进别的程序。
                         sync_live(&mut typer, shared, &text);
@@ -769,11 +753,9 @@ async fn run_session(
     shared.update(|s| {
         s.recording = false;
         s.recognizing = false;
-        s.hint.clear();
-        // 中途失败时这一步格外要紧：以前失败直接 return，「最近识别」永远停在
-        // 上一次的内容上，主人以为这次白说了
-        s.last_result = text.clone();
-        s.text = text.clone();
+        // 测试识别的结果单独留在快照里给底部状态行回显（正常录音结果只打进
+        // 光标/剪贴板并写入历史记录，界面不再保留“最近识别”）。
+        s.test_result = (test && !text.is_empty()).then(|| text.clone());
         s.test_mode = false;
     });
 
@@ -809,9 +791,9 @@ async fn run_session(
     log::log(format!("识别完成（{char_count} 字）"));
 
     if test {
-        // 测试模式：结果只回显在设置窗里。既不能注入（会打进设置窗背后的程序），
-        // 也不能收起设置窗 —— 主人正盯着它看结果。
-        log::log("测试模式：结果只回显在窗口里，不输入任何字符");
+        // 测试模式：结果只回显在设置窗底部的状态行里。既不能注入（会打进设置窗
+        // 背后的程序），也不能收起设置窗 —— 主人正盯着它看结果。
+        log::log("测试模式：结果只显示在窗口里，不输入任何字符");
         discard_tail_commands(rx, shared);
         return;
     }
@@ -828,7 +810,7 @@ async fn run_session(
             Some(Ok(())) => log::log("识别结果已留在剪贴板（随时可 Ctrl+V）"),
             // 留不住要说一声（但不弹窗）：主人以为剪贴板里有、去粘却粘不出来最气人
             Some(Err(reason)) => shared.notice(format!(
-                "本次结果没能留在剪贴板（{reason}）：文字在设置窗的「最近识别」里，可手动复制"
+                "本次结果没能留在剪贴板（{reason}）：可在设置窗的「历史记录」里手动复制"
             )),
         },
         // 一个字都没输入（主人切走了窗口）：此刻把设置窗顶到最前面既打断他、
@@ -843,7 +825,7 @@ async fn run_session(
     }
     // 记账：只统计正式使用的成功识别（测试识别、Esc 取消、中途失败的会话
     // 都在前面提前返回了，走不到这里）。放在交付之后写盘：既不耽误文字立刻
-    // 打进光标处，又保证哪怕注入失败（结果已在剪贴板/「最近识别」里）也算数。
+    // 打进光标处，又保证哪怕注入失败（结果已在剪贴板里）也算数。
     shared.stats().record(recorded, char_count);
     shared
         .history()
@@ -884,9 +866,8 @@ fn finish_cancelled(
     shared.update(|s| {
         s.recording = false;
         s.recognizing = false;
-        s.hint.clear();
         s.error = None;
-        s.text.clear();
+        s.test_result = None;
         s.test_mode = false;
     });
     discard_tail_commands(rx, shared);
@@ -897,32 +878,29 @@ fn finish_cancelled(
 ///
 /// 成功与失败必须是**两句不同的话**：以前不管成没成都写"已复制到剪贴板"，
 /// 主人照着去 Ctrl+V 却什么也粘不出来 —— 这正是他报的那个 bug。
-fn hand_off_message(shared: &Shared, text: &str) -> String {
+fn hand_off_message(text: &str) -> String {
     const HEAD: &str = "录音途中切换了窗口，为避免打错地方，本次结果没有自动输入。";
-    match put_on_clipboard(shared, text) {
+    match put_on_clipboard(text) {
         None => format!("{HEAD}已复制到剪贴板，按 Ctrl+V 粘贴"),
         Some(reason) => format!("{HEAD}但没能复制到剪贴板（{reason}），可在设置窗里手动复制"),
     }
 }
 
 /// 注入失败时的后缀：只补"复制结果如何"，错误本身由调用方照原样报出来。
-fn hand_off_suffix(shared: &Shared, text: &str) -> String {
-    match put_on_clipboard(shared, text) {
+fn hand_off_suffix(text: &str) -> String {
+    match put_on_clipboard(text) {
         None => "（结果已放进剪贴板，可 Ctrl+V 粘贴）".to_string(),
         Some(reason) => format!("（结果也未能放进剪贴板：{reason}）"),
     }
 }
 
-/// 剪贴板交付的**唯一入口**：写进去、回读核对、把"到底留住了没有"如实写进快照。
+/// 剪贴板交付的**唯一入口**：写进去、回读核对，返回"到底留住了没有"的结果。
 ///
 /// 返回 `None` = 整段都写进去了且回读对得上；`Some(原因)` = 没能可靠地留在剪贴板。
 /// 为什么收成一处：留一份（收尾）与改走剪贴板（切走窗口/注入被拒）以前各写了一份
-/// 同样的三分支，结论还容易走偏；而界面现在还要靠 `kept_on_clipboard` 决定要不要
-/// 说"这份结果也留在了剪贴板"，更不该让三处各自判断。
-fn put_on_clipboard(shared: &Shared, text: &str) -> Option<String> {
+/// 同样的三分支，结论还容易走偏，不该让三处各自判断。
+fn put_on_clipboard(text: &str) -> Option<String> {
     let outcome = clipboard::write_text_verified(text);
-    let kept = matches!(outcome, Ok(true));
-    shared.update(|s| s.kept_on_clipboard = kept);
     match outcome {
         Ok(true) => None,
         Ok(false) => {
@@ -1018,7 +996,7 @@ async fn deliver_result(
     // 收起设置窗后焦点仍在本程序：同样绝不往自己的窗口打字，整段放进剪贴板。
     if foreground_is_own() {
         log::log("注入前焦点仍在本程序窗口，本次不自动输入（结果放进剪贴板）");
-        return Delivery::HandedOff(match put_on_clipboard(shared, text) {
+        return Delivery::HandedOff(match put_on_clipboard(text) {
             None => "焦点仍在本程序窗口，为避免打错地方，本次结果没有自动输入。\
                       已复制到剪贴板，按 Ctrl+V 粘贴"
                 .to_string(),
@@ -1036,7 +1014,7 @@ async fn deliver_result(
             // 那种情况客户端**根本观测不到** —— `SendInput` 只报告事件已入队，
             // 目标收下再丢掉我们看不见。所以只能保证主人手里始终有一份。
             let clipboard = cfg.options.keep_on_clipboard.then(|| {
-                match put_on_clipboard(shared, text) {
+                match put_on_clipboard(text) {
                     None => Ok(()),
                     Some(why) => Err(why),
                 }
@@ -1047,9 +1025,9 @@ async fn deliver_result(
         // 这个窗口里的内容；把整段重打到这儿同样是打错地方。所以一个字都不输入，
         // 改成"整段放进剪贴板"—— 这是此刻唯一安全的交付方式（不动别人的窗口，
         // 又把文字交到主人手上，他此刻的焦点就是他要粘的地方）。
-        Ok(false) => Delivery::HandedOff(hand_off_message(shared, text)),
+        Ok(false) => Delivery::HandedOff(hand_off_message(text)),
         // 注入失败：错误照报，但结果同时放进剪贴板 —— 否则主人只能去设置窗里手动选中复制。
-        Err(e) => Delivery::Failed(format!("{e}{}", hand_off_suffix(shared, text))),
+        Err(e) => Delivery::Failed(format!("{e}{}", hand_off_suffix(text))),
     }
 }
 
@@ -1057,8 +1035,8 @@ async fn deliver_result(
 /// "为什么失败"和"结果放在哪"合成一句话告诉主人。
 ///
 /// 旧实现在三条失败路径（麦克风异常 / 推流失败 / 推流超时）上直接 `return`：
-/// 既没去取服务端已经定稿的那句，也没把结果交付出去 ——「最近识别」停在上一次，
-/// 主人手里只剩半句中间结果（报告第 1 条）。交付动作与正常收尾共用
+/// 既没去取服务端已经定稿的那句，也没把结果交付出去，主人手里只剩半句中间结果
+/// （报告第 1 条）。交付动作与正常收尾共用
 /// [`deliver_result`]，这里只额外负责"把失败原因说清楚"。
 async fn deliver_after_failure(
     shared: &Shared,
@@ -1075,10 +1053,8 @@ async fn deliver_after_failure(
     }
     let count = text.chars().count();
     if test {
-        // 测试模式：结果只回显在设置窗里，一个字都不许往外打
-        shared.fail(format!(
-            "{reason}（已识别到的 {count} 字在窗口的「最近识别」里）"
-        ));
+        // 测试模式：结果只回显在设置窗底部的状态行里，一个字都不许往外打
+        shared.fail(format!("{reason}（已识别到的 {count} 字）"));
         return;
     }
     match deliver_result(shared, cfg, typer, text).await {
@@ -1219,24 +1195,18 @@ mod tests {
         assert!(!snap.recording, "提示不该把状态改回录音中");
     }
 
-    /// 「这份结果真的留在剪贴板里了」这个标记只由**核对通过**的写入置位：
-    /// 界面靠它决定要不要说那句话，说错了主人就会对着空的剪贴板干瞪眼。
-    ///
-    /// 这里只测标记的语义（置位/复位）—— 真去写剪贴板的那条路在 `clipboard`
-    /// 模块里由 `#[ignore]` 的手测覆盖（单测不许动主人真实的剪贴板）。
+    /// 测试识别的结果单独存在快照里，开新会话时必须清掉，
+    /// 否则下一次测试/录音还会把旧结果当成新的回显出来。
     #[test]
-    fn kept_on_clipboard_flag_is_explicit_and_cleared_per_session() {
+    fn test_result_is_cleared_per_session() {
         let shared = Shared::new(egui::Context::default());
-        assert!(
-            !shared.snapshot().kept_on_clipboard,
-            "初始状态不许声称'已经留了一份'"
-        );
-        shared.update(|s| s.kept_on_clipboard = true);
-        assert!(shared.snapshot().kept_on_clipboard);
+        assert!(shared.snapshot().test_result.is_none(), "初始不该有测试结果");
+        shared.update(|s| s.test_result = Some("你好".into()));
+        assert_eq!(shared.snapshot().test_result.as_deref(), Some("你好"));
         shared.begin_session();
         assert!(
-            !shared.snapshot().kept_on_clipboard,
-            "开新会话时上一次的'留住了'必须退场，否则界面会拿旧结论说事"
+            shared.snapshot().test_result.is_none(),
+            "开新会话时上一次的测试识别结果必须退场"
         );
     }
 
@@ -1276,9 +1246,8 @@ mod tests {
     /// 失败收尾：**已经识别到的内容一个字都不能丢**。
     ///
     /// 回归（报告第 1 条）：旧实现在会话中途失败（麦克风异常 / 推流失败 / 推流超时）
-    /// 时直接 `return` —— 跳过了取回服务端最终结果这一步，「最近识别」永远停在上
-    /// 一次的内容上，主人手里只剩半句中间结果。现在失败也要把结果交付出去，
-    /// 并把"识别到了多少字"说清楚。
+    /// 时直接 `return` —— 跳过了取回服务端最终结果这一步，主人手里只剩半句中间结果。
+    /// 现在失败也要把结果交付出去，并把"识别到了多少字"说清楚。
     ///
     /// 用 `test = true` 跑：这条路不会注入、不会碰剪贴板（测试模式对主人的承诺
     /// 就是"一个字都不往外打"），所以可以放心在单测里走。

@@ -3,6 +3,7 @@
 mod asr;
 mod audio;
 mod autostart;
+mod backup;
 mod clipboard;
 mod config;
 mod history;
@@ -14,6 +15,7 @@ mod session;
 mod sound;
 mod stats;
 mod storage;
+mod tag_input;
 mod typer;
 mod ui;
 mod update;

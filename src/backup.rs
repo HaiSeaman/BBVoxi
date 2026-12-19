@@ -1,0 +1,248 @@
+//! 配置备份：把整份配置导出成 JSON 到软件所在目录，再一键导入恢复。
+//!
+//! 只包含配置（三家 API Key / 接口地址 / 模型、快捷键、主题、悬浮条、提示音、
+//! 麦克风、个人词典、敏感词与所有开关）；不含统计和历史记录。
+//! 备份文件里 API Key 是明文，界面会提醒主人不要外传。
+
+use crate::config::Config;
+use crate::storage::atomic_write;
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+const BACKUP_FORMAT: &str = "bbvoxi-backup";
+const BACKUP_VERSION: u32 = 1;
+/// 备份固定放在 exe 同目录，文件名固定，导出覆盖、导入读它
+pub const BACKUP_FILE_NAME: &str = "bbvoxi-backup.json";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct BackupFile {
+    format: String,
+    format_version: u32,
+    exported_at: String,
+    app_version: String,
+    config: Config,
+}
+
+/// 读出来的备份（弹窗确认用）
+#[derive(Debug, Clone)]
+pub struct ImportPreview {
+    pub config: Config,
+    pub exported_at: String,
+    pub app_version: String,
+    pub path: PathBuf,
+}
+
+impl ImportPreview {
+    pub fn hotword_count(&self) -> usize {
+        crate::asr::hotword_list(&self.config.options.hotwords).len()
+    }
+    pub fn sensitive_count(&self) -> usize {
+        crate::asr::hotword_list(&self.config.options.sensitive_words).len()
+    }
+    pub fn has_any_key(&self) -> bool {
+        !self.config.qwen.api_key.trim().is_empty()
+            || !self.config.doubao.api_key.trim().is_empty()
+            || !self.config.tencent.api_key.trim().is_empty()
+    }
+}
+
+/// 默认备份文件路径：`{exe 所在目录}/bbvoxi-backup.json`
+pub fn default_path() -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("无法定位当前程序的位置")?;
+    let dir = exe
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .context("无法定位当前程序所在的文件夹")?;
+    Ok(dir.join(BACKUP_FILE_NAME))
+}
+
+/// 把当前配置导出到默认备份路径
+pub fn export(cfg: &Config) -> Result<PathBuf> {
+    let path = default_path()?;
+    write_backup(cfg, &path)?;
+    Ok(path)
+}
+
+fn write_backup(cfg: &Config, path: &Path) -> Result<()> {
+    let file = BackupFile {
+        format: BACKUP_FORMAT.to_string(),
+        format_version: BACKUP_VERSION,
+        exported_at: crate::history::now_local_timestamp(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        config: cfg.clone(),
+    };
+    let json = serde_json::to_string_pretty(&file).context("序列化配置备份失败")?;
+    atomic_write(path, json.as_bytes())
+        .with_context(|| format!("写入备份文件失败：{}", path.display()))?;
+    Ok(())
+}
+
+/// 读取默认路径的备份供确认弹窗展示
+pub fn preview_default() -> Result<ImportPreview> {
+    let path = default_path()?;
+    read_backup(&path)
+}
+
+fn read_backup(path: &Path) -> Result<ImportPreview> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            bail!("没找到备份文件：{}（请先点「导出配置」）", path.display())
+        }
+        Err(e) => return Err(e).with_context(|| format!("读取备份文件失败：{}", path.display())),
+    };
+    let raw: serde_json::Value =
+        serde_json::from_str(&text).context("备份文件不是合法的 JSON（可能已损坏）")?;
+    if raw.get("format").and_then(|v| v.as_str()) != Some(BACKUP_FORMAT) {
+        bail!("这不是 BBVoxi 的配置备份文件");
+    }
+    let file: BackupFile =
+        serde_json::from_value(raw).context("备份文件内容不完整或格式不对")?;
+    if file.format_version > BACKUP_VERSION {
+        bail!(
+            "备份文件版本较新（v{}），当前软件最高支持 v{}，请先升级软件",
+            file.format_version,
+            BACKUP_VERSION
+        );
+    }
+    if file.format_version == 0 {
+        bail!("备份文件版本无效（0）");
+    }
+    let config = crate::config::normalize_imported(file.config);
+    crate::hotkey::parse(&config.hotkey).context("备份里的快捷键格式无效，已拒绝导入")?;
+    Ok(ImportPreview {
+        config,
+        exported_at: file.exported_at,
+        app_version: file.app_version,
+        path: path.to_path_buf(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bbvoxi-backup-test-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join(BACKUP_FILE_NAME)
+    }
+
+    fn sample_cfg() -> Config {
+        Config {
+            provider: crate::config::Provider::Doubao,
+            hotkey: "ctrl+alt+space".into(),
+            qwen: crate::config::QwenConfig {
+                api_key: "sk-qwen-test".into(),
+                model: "qwen-audio-3.1-asr-flash-message".into(),
+                base_url: "wss://example.com/api".into(),
+            },
+            doubao: crate::config::DoubaoConfig {
+                api_key: "sk-doubao-test".into(),
+                resource_id: "vol.custom".into(),
+                high_accuracy: false,
+            },
+            tencent: crate::config::TencentConfig {
+                api_key: "sk-tencent-test".into(),
+                ..Default::default()
+            },
+            options: crate::config::Options {
+                hotwords: "宝可梦,张三丰".into(),
+                sensitive_words: "密码,身份证".into(),
+                hotwords_enabled: false,
+                sound_volume: 135,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn export_then_import_roundtrip_restores_every_config_field() {
+        let path = temp_path("roundtrip");
+        let cfg = sample_cfg();
+        write_backup(&cfg, &path).unwrap();
+        let preview = read_backup(&path).unwrap();
+        assert_eq!(preview.config, crate::config::normalize_imported(cfg.clone()));
+        assert_eq!(preview.hotword_count(), 2);
+        assert_eq!(preview.sensitive_count(), 2);
+        assert!(preview.has_any_key());
+        assert!(!preview.exported_at.is_empty());
+        assert_eq!(preview.app_version, env!("CARGO_PKG_VERSION"));
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("sk-qwen-test"), "导出的是可恢复的明文配置");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn rejects_wrong_format_corrupt_and_bad_hotkey() {
+        let path = temp_path("bad");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        std::fs::write(&path, "{\"format\":\"other\",\"format_version\":1}").unwrap();
+        let err = read_backup(&path).unwrap_err().to_string();
+        assert!(err.contains("不是 BBVoxi"), "{err}");
+
+        std::fs::write(&path, "这不是 JSON").unwrap();
+        let err = read_backup(&path).unwrap_err().to_string();
+        assert!(err.contains("JSON"), "{err}");
+
+        let mut cfg = sample_cfg();
+        cfg.hotkey = "只按一个键".into();
+        write_backup(&cfg, &path).unwrap();
+        let err = read_backup(&path).unwrap_err().to_string();
+        assert!(err.contains("快捷键"), "{err}");
+
+        let mut cfg = sample_cfg();
+        cfg.version = 999;
+        let file = BackupFile {
+            format: BACKUP_FORMAT.into(),
+            format_version: 2,
+            exported_at: "x".into(),
+            app_version: "9".into(),
+            config: cfg,
+        };
+        std::fs::write(&path, serde_json::to_string(&file).unwrap()).unwrap();
+        let err = read_backup(&path).unwrap_err().to_string();
+        assert!(err.contains("版本较新"), "{err}");
+
+        let missing = path.with_file_name("missing.json");
+        let err = read_backup(&missing).unwrap_err().to_string();
+        assert!(err.contains("没找到"), "{err}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn imported_old_config_is_migrated_and_trimmed() {
+        let path = temp_path("old");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let old = serde_json::json!({
+            "format": BACKUP_FORMAT,
+            "format_version": 1,
+            "exported_at": "2026-01-01 00:00:00",
+            "app_version": "1.0.0",
+            "config": {
+                "version": 2,
+                "provider": "qwen",
+                "hotkey": "ctrl+win",
+                "qwen": {"api_key":"k", "model":"qwen-audio-3.0-asr-flash-streaming", "base_url":" wss://x.test "},
+                "doubao": {},
+                "tencent": {"base_url":" https://t.test ", "model":" hy-asr-3.0 "},
+                "options": {"sound_volume": 999}
+            }
+        });
+        std::fs::write(&path, old.to_string()).unwrap();
+        let preview = read_backup(&path).unwrap();
+        assert_eq!(preview.config.version, 3, "老版本的备份也要按当前版本升级");
+        assert_eq!(preview.config.qwen.model, "qwen-audio-3.1-asr-flash-streaming");
+        assert_eq!(preview.config.qwen.base_url, "wss://x.test");
+        assert_eq!(preview.config.tencent.base_url, "https://t.test");
+        assert_eq!(preview.config.tencent.model, "hy-asr-3.0");
+        assert_eq!(preview.config.options.sound_volume, 200);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}

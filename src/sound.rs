@@ -3,6 +3,8 @@
 //! 为什么这样做：
 //! - **不依赖音频文件**：两声都是第一次用到时用正弦波合成的（基频 + 两个泛音、
 //!   2 毫秒起音、指数衰减），少一个文件就少一处「文件丢了 / 被杀毒拦掉」的故障点。
+//! - **两声一样响**：按有效值（RMS）而不是峰值归一化。「叮」频率高、衰减快，
+//!   同样峰值下能量比「咚」小约 20%，以前拉满音量时就会显得开始大声、结束小声。
 //! - **不卡线程**：用 Win32 `PlaySoundW` 直接播内存里的 WAV，`SND_ASYNC` 立刻返回，
 //!   录音与识别线程不会等它。
 //! - **缓冲区是进程级静态数据**：异步播放期间一直有效，不会播到一半变成垃圾内存。
@@ -15,8 +17,11 @@ use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFA
 
 /// 采样率（Hz）
 const SAMPLE_RATE: u32 = 44_100;
-/// 音量 100% 时的峰值（0~1）：200% 正好到 1.0 满幅、不会削波失真。
-const PEAK_AT_100: f32 = 0.5;
+/// 音量 100% 时的有效值（RMS，0~1）：两声都按它归一化，保证实际响度一致。
+///
+/// 取 0.10 而不是按「咚」原来的 0.124：峰值因数更高的「叮」在 200% 时峰值约 0.98，
+/// 正好卡在满幅以内不削波；「咚」峰值约 0.81，两声听感一样响且都不会破音。
+const RMS_AT_100: f32 = 0.10;
 /// 音量缓存的档距（百分比）：按 5% 一档近似播放。
 ///
 /// 为什么按档缓存而不是每 1% 一档：人耳听不出 5%（约 0.4dB）的差别；
@@ -135,9 +140,9 @@ fn volume_bucket(volume: u32) -> u32 {
     rounded.clamp(VOLUME_STEP, SOUND_VOLUME_MAX)
 }
 
-/// 某档音量对应的峰值（0~1）：100% = 0.5，200% = 1.0
-fn peak_for(volume: u32) -> f32 {
-    PEAK_AT_100 * volume.min(SOUND_VOLUME_MAX) as f32 / 100.0
+/// 某档音量对应的有效值（RMS，0~1）：100% = 0.10，200% = 0.20
+fn rms_for(volume: u32) -> f32 {
+    RMS_AT_100 * volume.min(SOUND_VOLUME_MAX) as f32 / 100.0
 }
 
 /// 播放内存里的一段 WAV。失败只记日志：提示音放不出来不该影响录音与识别。
@@ -159,6 +164,7 @@ fn chime_wav(kind: Kind, volume: u32) -> Vec<u8> {
     // 结尾 5 毫秒淡出，保证最后一个样本回到 0（不然会"啪"一声）
     let fade = (SAMPLE_RATE as f32 * 0.005) as usize;
     let mut samples = Vec::with_capacity(n);
+    let mut sum_sq = 0.0f32;
     for i in 0..n {
         let t = i as f32 / SAMPLE_RATE as f32;
         // 2 毫秒起音：避开爆音
@@ -169,14 +175,17 @@ fn chime_wav(kind: Kind, volume: u32) -> Vec<u8> {
             s += w.sin() * amp * attack * (-t / tau).exp();
         }
         let tail = ((n - i) as f32 / fade as f32).min(1.0);
-        samples.push(s * tail);
+        let v = s * tail;
+        sum_sq += v * v;
+        samples.push(v);
     }
-    // 先归一化到 1.0（波形形状与音量无关），再乘音量对应的峰值
-    let max = samples.iter().fold(0.0f32, |m, s| m.max(s.abs())).max(1e-6);
-    let scale = peak_for(volume) / max;
+    // 按有效值（RMS）归一化：两声的波形形状与音量无关，且同一音量下实际响度一致。
+    // 峰值由波形本身决定（「叮」峰值因数高一点），靠 RMS_AT_100 保证 200% 不削波。
+    let rms = (sum_sq / n.max(1) as f32).sqrt().max(1e-6);
+    let scale = rms_for(volume) / rms;
     let pcm: Vec<u8> = samples
         .iter()
-        .flat_map(|s| ((s * scale * 32767.0).round() as i16).to_le_bytes())
+        .flat_map(|s| ((s * scale * 32767.0).round().clamp(-32767.0, 32767.0) as i16).to_le_bytes())
         .collect();
     wav_bytes(&pcm)
 }
@@ -252,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn chimes_are_short_clean_ended_and_peak_follows_volume() {
+    fn chimes_are_short_clean_ended_and_loudness_follows_volume() {
         for kind in [Kind::Ding, Kind::Dong] {
             let (_, _, secs) = kind.spec();
             let s = samples(&chime_wav(kind, 100));
@@ -264,17 +273,39 @@ mod tests {
                 s[s.len() - 1]
             );
             assert!(s.iter().all(|x| x.is_finite()));
-            // 三档音量的峰值：50% → 0.25，100% → 0.5，200% → 1.0（满幅但不削波）
-            for (volume, expect) in [(50, 0.25), (100, PEAK_AT_100), (200, 1.0)] {
-                let p = peak(&samples(&chime_wav(kind, volume)));
+            // 三档音量的有效值：50% → 0.05，100% → 0.10，200% → 0.20，
+            // 同时任何音量下峰值都不能超过满幅（不削波破音）
+            for (volume, expect) in [(50, 0.05), (100, RMS_AT_100), (200, 0.20)] {
+                let w = samples(&chime_wav(kind, volume));
+                let r = rms(&w);
                 assert!(
-                    (p - expect).abs() < 0.02,
-                    "{kind:?} 在 {volume}% 时峰值应为 {expect}，实际 {p}"
+                    (r - expect).abs() < 0.002,
+                    "{kind:?} 在 {volume}% 时有效值应为 {expect}，实际 {r}"
                 );
+                let p = peak(&w);
+                assert!(p <= 1.0 + 1e-4, "{kind:?} 在 {volume}% 时峰值越界削波：{p}");
             }
-            // 超出上限的音量夹到 200%，不能破音（样本不越界）
-            let p = peak(&samples(&chime_wav(kind, 999)));
-            assert!((p - 1.0).abs() < 0.02, "超限音量必须夹到满幅，实际 {p}");
+            // 超出上限的音量夹到 200%，同样不越界
+            let w = samples(&chime_wav(kind, 999));
+            assert!(
+                (rms(&w) - 0.20).abs() < 0.002,
+                "超限音量必须夹到 200%"
+            );
+            assert!(peak(&w) <= 1.0 + 1e-4, "超限音量不能破音");
+        }
+    }
+
+    /// 回归（主人反馈「开始很大声、结束很小声」）：同一音量下「咚」和「叮」
+    /// 的实际响度（RMS）必须一致，不能因为音高/衰减不同而一响一轻。
+    #[test]
+    fn dong_and_ding_have_equal_loudness() {
+        for volume in [25, 50, 100, 150, 200] {
+            let dong = rms(&samples(&chime_wav(Kind::Dong, volume)));
+            let ding = rms(&samples(&chime_wav(Kind::Ding, volume)));
+            assert!(
+                (dong - ding).abs() < 0.002,
+                "{volume}% 时「咚」有效值 {dong} 与「叮」有效值 {ding} 不一致"
+            );
         }
     }
 
@@ -322,10 +353,10 @@ mod tests {
         assert_eq!(volume_bucket(100), 100);
         assert_eq!(volume_bucket(200), 200);
         assert_eq!(volume_bucket(999), 200, "超上限夹到 200%");
-        assert_eq!(peak_for(0), 0.0);
-        assert_eq!(peak_for(100), PEAK_AT_100);
-        assert_eq!(peak_for(200), 1.0);
-        assert_eq!(peak_for(999), 1.0, "超上限不能算出大于 1 的峰值");
+        assert_eq!(rms_for(0), 0.0);
+        assert_eq!(rms_for(100), RMS_AT_100);
+        assert_eq!(rms_for(200), 0.20);
+        assert_eq!(rms_for(999), 0.20, "超上限不能算出更大的响度");
         // 0% 与 100% 的波形长度相同、振幅不同（同一份波形按音量缩放）
         let zero = samples(&chime_wav(Kind::Ding, 0));
         let full = samples(&chime_wav(Kind::Ding, 100));

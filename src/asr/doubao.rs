@@ -4,7 +4,7 @@
 //! 二进制协议：4 字节头 + 4 字节 payload 长度(大端) + payload；JSON 体 gzip 压缩。
 //! 2.0 资源（volc.seedasr.sauc.duration）的 StreamMode 只能是 1 或 2。
 
-use super::{hotword_list, line_list, pcm_bytes, Kind, Parsed};
+use super::{hotword_list, pcm_bytes, Kind, Parsed};
 use crate::config::{DoubaoConfig, Options};
 use anyhow::{Context, Result};
 use flate2::read::GzDecoder;
@@ -135,7 +135,7 @@ impl Doubao {
         }
         // 敏感词：官方要求值是**序列化后的 JSON 字符串**，列表是纯字符串数组
         // （和千问的 `word_list` 对象格式不同，别抄错）。
-        let sensitive = line_list(&self.options.sensitive_words);
+        let sensitive = hotword_list(&self.options.sensitive_words);
         if !sensitive.is_empty() {
             let rule = json!({
                 "system_reserved_filter": false,
@@ -149,7 +149,12 @@ impl Doubao {
         }
         // 个人词典（热词）。注意官方格式：request.context 是**序列化后的 JSON 字符串**，
         // 不是嵌套对象（文档原例：{"hotwords":[{"word":"..."}]} 要整体当字符串传）。
-        let hotwords = hotword_list(&self.options.hotwords);
+        // 开关关闭时不传 context（官方没有独立开关参数，由本程序决定是否启用）。
+        let hotwords = if self.options.hotwords_enabled {
+            hotword_list(&self.options.hotwords)
+        } else {
+            Vec::new()
+        };
         if !hotwords.is_empty() {
             let ctx = json!({ "hotwords": hotwords.iter().map(|w| json!({ "word": w })).collect::<Vec<_>>() });
             body["request"]["context"] = json!(ctx.to_string());
@@ -531,7 +536,7 @@ mod tests {
         let body = start_body(
             &cfg(),
             &Options {
-                sensitive_words: " 密码 \n\n身份证\n".into(),
+                sensitive_words: " 密码 , 身份证， ,, ".into(),
                 ..Options::default()
             },
         );
@@ -648,6 +653,22 @@ mod tests {
         GzDecoder::new(&bytes[8..]).read_to_end(&mut out).unwrap();
         let body: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert!(body["request"]["context"].is_null(), "没填词不带 context");
+
+        // 关闭「热词增强」开关：即使填了词也不发 context
+        let off = Options {
+            hotwords: "宝可梦".into(),
+            hotwords_enabled: false,
+            ..Options::default()
+        };
+        let d = Doubao::new(&cfg(), &off);
+        let start = d.start_messages().expect("启动帧压缩不应失败");
+        let Message::Binary(bytes) = &start[0] else {
+            panic!()
+        };
+        let mut out = Vec::new();
+        GzDecoder::new(&bytes[8..]).read_to_end(&mut out).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert!(body["request"]["context"].is_null(), "开关关闭时不能发 hotwords");
     }
 
     #[test]

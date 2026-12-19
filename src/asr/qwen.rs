@@ -1,7 +1,7 @@
 //! 千问（阿里云百炼）实时语音识别：run-task → 二进制音频流 → result-generated → finish-task。
 //! 地址已核实：wss://dashscope.aliyuncs.com/api-ws/v1/inference（鉴权走 Authorization: Bearer）。
 
-use super::{hotword_list, line_list, pcm_bytes, Kind, Parsed};
+use super::{hotword_list, pcm_bytes, Kind, Parsed};
 use crate::config::{qwen_model_is_message, Options, QwenConfig};
 use serde_json::json;
 use tokio_tungstenite::tungstenite::Message;
@@ -68,7 +68,7 @@ impl Qwen {
         }
         // 敏感词：官方最多 32 个，格式是**序列化后的 JSON 字符串**，
         // 替换成等长星号的规则放在 filter_with_signed.word_list 里。
-        let all_sensitive = line_list(&self.options.sensitive_words);
+        let all_sensitive = hotword_list(&self.options.sensitive_words);
         if all_sensitive.len() > 32 {
             // 截断不能悄无声息：主人填了 40 个却只生效 32 个，日志里要留线索
             crate::log::log(format!(
@@ -88,7 +88,12 @@ impl Qwen {
         }
         // 个人词典（热词）：即时热词词表 + 上下文增强，两条都上，
         // 专有名词（人名/品牌/术语）的命中率才明显。
-        let hotwords = hotword_list(&self.options.hotwords);
+        // 开关关闭时一个热词参数都不发（官方没有独立开关参数，由本程序决定是否启用）。
+        let hotwords = if self.options.hotwords_enabled {
+            hotword_list(&self.options.hotwords)
+        } else {
+            Vec::new()
+        };
         if !hotwords.is_empty() {
             // 词 → 权重（官方范围 1~5，4 = 高优先但不过分抢占正常识别）
             let vocab: serde_json::Map<String, serde_json::Value> = hotwords
@@ -332,7 +337,7 @@ mod tests {
         let empty = start_json(&cfg, &Options::default());
         assert!(empty["payload"]["parameters"]["special_word_filter"].is_null());
 
-        let o = options_with(|o| o.sensitive_words = " 密码 \n\n身份证\n".into());
+        let o = options_with(|o| o.sensitive_words = " 密码 , 身份证， ,, ".into());
         let body = start_json(&cfg, &o);
         let raw = body["payload"]["parameters"]["special_word_filter"]
             .as_str()
@@ -343,7 +348,7 @@ mod tests {
         assert_eq!(
             parsed["filter_with_signed"]["word_list"].as_array().map(Vec::len),
             Some(2),
-            "空行必须被去掉"
+            "逗号分隔后应得到两个词，空项必须被去掉"
         );
         assert_eq!(parsed["system_reserved_filter"], false);
     }
@@ -395,6 +400,15 @@ mod tests {
             "宝可梦 张三丰 BBVoxi"
         );
         assert_eq!(body["payload"]["input"]["context"][0]["role"], "user");
+
+        // 关闭「热词增强」开关：即使词典里填了词，也不发送任何热词参数
+        let off = options_with(|o| {
+            o.hotwords = "宝可梦".into();
+            o.hotwords_enabled = false;
+        });
+        let body = start_json(&cfg, &off);
+        assert!(body["payload"]["parameters"]["vocabulary"].is_null());
+        assert!(body["payload"]["input"]["context"].is_null());
     }
 
     fn feed(raw: &str) -> Parsed {
