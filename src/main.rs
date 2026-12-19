@@ -8,6 +8,7 @@ mod config;
 mod hotkey;
 mod injector;
 mod log;
+mod overlay;
 mod session;
 mod typer;
 mod ui;
@@ -74,6 +75,10 @@ fn main() -> Result<()> {
             // 那一下会把窗口顶出来。真正的隐藏靠 App::logic 里每帧补发的
             // Visible(false)，这里配合把窗口建在屏幕外，让那一帧也看不见。
             .with_visible(start_visible)
+            // 必须给根窗口也申请透明能力：eframe/glutin 的 OpenGL 配置是整个进程共用的，
+            // 根窗口不申请 alpha 通道的话，悬浮条小视口即使写了透明色也会被画成不透明
+            // 的浅色/白色方块（实测就是这样）。根窗口内容由设置页铺满不透明底色，不影响观感。
+            .with_transparent(true)
             .with_icon(window_icon()),
         ..Default::default()
     };
@@ -274,13 +279,18 @@ fn setup_cjk_font(ctx: &egui::Context) {
     fonts
         .font_data
         .insert("cjk".to_owned(), egui::FontData::from_owned(data).into());
-    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts
-            .families
-            .entry(family)
-            .or_default()
-            .insert(0, "cjk".to_owned());
-    }
+    // 中文优先用微软雅黑；等宽族（计时数字、键帽）让自带的等宽字体排第一、
+    // 中文放最后兜底 —— 计时数字才会等宽不跳动，笔画也更清晰。
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .insert(0, "cjk".to_owned());
+    fonts
+        .families
+        .entry(egui::FontFamily::Monospace)
+        .or_default()
+        .push("cjk".to_owned());
     ctx.set_fonts(fonts);
 }
 
@@ -302,6 +312,10 @@ enum TrayMenuState {
 struct App {
     settings: ui::SettingsApp,
     shared: Arc<Shared>,
+    /// 已保存配置的共享副本：托盘/悬浮条改锁定状态或位置时读写它
+    cfg_shared: Arc<Mutex<Config>>,
+    /// 录音悬浮条：每帧注册/关闭小视口，并转发胶囊上的锁定按钮
+    overlay: overlay::OverlayBridge,
     cmd_tx: tokio::sync::mpsc::UnboundedSender<Cmd>,
     tray: Option<TrayIcon>,
     /// 上一次创建托盘失败的时刻（None = 还没失败过）。失败后要退避重试，见 `logic`：
@@ -330,6 +344,9 @@ struct App {
     wake: Option<WakeEvent>,
     open_item: MenuItem,
     record_item: MenuItem,
+    lock_item: MenuItem,
+    /// 上一次写入托盘菜单的「悬浮条已锁定」状态（None = 尚未写入过）
+    tray_lock_state: Option<bool>,
     quit_item: MenuItem,
 }
 
@@ -351,6 +368,8 @@ impl App {
         let cfg_shared = Arc::new(Mutex::new(cfg.clone()));
         let cmd_tx = session::spawn(cfg_shared.clone(), shared.clone());
         let paused = Arc::new(AtomicBool::new(false));
+        let overlay = overlay::OverlayBridge::new(shared.clone(), cfg_shared.clone());
+        let locked = cfg.options.overlay_locked;
 
         let hotkey = match hotkey::parse(&cfg.hotkey) {
             Ok(hk) => hk,
@@ -366,7 +385,12 @@ impl App {
                 fallback
             }
         };
-        if let Err(e) = hotkey::spawn(hotkey, cmd_tx.clone(), paused.clone()) {
+        if let Err(e) = hotkey::spawn(
+            hotkey,
+            cmd_tx.clone(),
+            paused.clone(),
+            shared.recording_flag(),
+        ) {
             log::log(format!("启动全局快捷键失败：{e:#}"));
         }
 
@@ -381,8 +405,11 @@ impl App {
         Self {
             settings,
             shared,
+            cfg_shared,
+            overlay,
             cmd_tx,
             tray: None,
+            tray_lock_state: Some(locked),
             tray_failed_at: None,
             tray_state: TrayState::Idle,
             tray_menu_state: None,
@@ -395,6 +422,11 @@ impl App {
             wake,
             open_item: MenuItem::new("打开设置", true, None),
             record_item: MenuItem::new("开始录音", true, None),
+            lock_item: MenuItem::new(
+                if locked { "解锁悬浮条位置" } else { "锁定悬浮条位置" },
+                true,
+                None,
+            ),
             quit_item: MenuItem::new("退出", true, None),
         }
     }
@@ -403,6 +435,7 @@ impl App {
         let menu = Menu::new();
         menu.append(&self.open_item)?;
         menu.append(&self.record_item)?;
+        menu.append(&self.lock_item)?;
         menu.append(&self.quit_item)?;
         Ok(TrayIconBuilder::new()
             .with_menu(Box::new(menu))
@@ -485,6 +518,18 @@ impl App {
                 TrayMenuState::Idle => "开始录音",
             });
             self.tray_menu_state = Some(menu_state);
+        }
+        // 悬浮条锁定状态改变时，同步托盘菜单文字（锁定时点它解锁）
+        let locked = self
+            .cfg_shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .options
+            .overlay_locked;
+        if self.tray_lock_state != Some(locked) {
+            self.lock_item
+                .set_text(if locked { "解锁悬浮条位置" } else { "锁定悬浮条位置" });
+            self.tray_lock_state = Some(locked);
         }
         // 没有悬浮条了，托盘提示文字就是唯一的状态反馈。
         // 提示语优先于错误：它说的正是"刚这次结果在哪、该干什么"。
@@ -620,6 +665,19 @@ impl eframe::App for App {
                         .cmd_tx
                         .send(if recording { Cmd::Stop } else { Cmd::Start });
                 }
+            } else if event.id == self.lock_item.id() {
+                let locked = self
+                    .cfg_shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .options
+                    .overlay_locked;
+                self.settings.set_overlay_locked(!locked);
+                log::log(if locked {
+                    "托盘：解锁悬浮条位置"
+                } else {
+                    "托盘：锁定悬浮条位置（鼠标点击穿透）"
+                });
             } else if event.id == self.quit_item.id() {
                 // 设置里改了东西还没保存时，直接退出会把改动静默丢掉；
                 // 亮出设置窗并说明原因，让主人自己决定是保存还是放弃。
@@ -640,6 +698,19 @@ impl eframe::App for App {
             }
         }
 
+        // 悬浮条拖动后写进配置的新位置要同步进设置窗口的工作副本，
+        // 否则下次点「保存」会拿旧位置把拖动结果覆盖回去。
+        let shared_pos = self
+            .cfg_shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .options
+            .overlay_pos;
+        self.settings.sync_overlay_pos(shared_pos);
+
+        // 录音/识别中注册悬浮条视口，空闲时让 egui 自动关闭它（不占资源）
+        self.overlay.frame(ctx);
+
         // ponytail: 隐藏窗口时也要轮询托盘事件，10Hz 轮询代价可忽略
         ctx.request_repaint_after(Duration::from_millis(100));
     }
@@ -647,6 +718,16 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // 版面由设置界面自己安排（底部面板 + 中央面板），这里不要再套一层
         self.settings.ui(ui);
+    }
+
+    /// 清屏颜色：主窗口不透明（设置页自己铺满底色），悬浮条视口透明（只画胶囊）。
+    /// 默认的 clear_color 带透明度，会让透明视口的四角蒙上一层灰，所以这里显式给 0 透明度。
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        if visuals.dark_mode {
+            [13.0 / 255.0, 16.0 / 255.0, 23.0 / 255.0, 0.0]
+        } else {
+            [242.0 / 255.0, 245.0 / 255.0, 250.0 / 255.0, 0.0]
+        }
     }
 }
 

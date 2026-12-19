@@ -1,16 +1,18 @@
 //! 设置窗口。
 //!
-//! 设计基调取自应用图标本身（靛蓝→青绿的渐变），克制使用一个强调色：
-//! 顶部品牌栏 + 四页签分区 + 卡片行布局 + 底部固定操作条；所有颜色来自
+//! 设计基调取自应用 Logo 的彩虹渐变（蓝紫麦克风 → 青绿声波 → 珊瑚粉暖色），
+//! 主题叫「极光青春」：蓝紫主色 + 青绿辅色 + 珊瑚粉点缀，背景压低饱和度保证不刺眼；
+//! 顶部品牌栏 + 五页签分区 + 卡片行布局 + 底部固定操作条；所有颜色来自
 //! `Palette`，支持「跟随系统 / 浅色 / 深色」三选一（见 `ThemeMode`）。
 
 use crate::audio;
 use crate::autostart;
 use crate::config::{
-    qwen_model_is_message, CommonFeature, Config, Provider, ThemeMode, ZhVariant, LANGUAGES,
-    QWEN_MODELS,
+    qwen_model_is_message, CommonFeature, Config, OverlaySize, Provider, ThemeMode, ZhVariant,
+    LANGUAGES, QWEN_MODELS,
 };
 use crate::hotkey::{self, Hotkey};
+use crate::overlay;
 use crate::session::{Cmd, Shared, Snapshot};
 use crate::update::{self, Release};
 use eframe::egui;
@@ -40,6 +42,8 @@ struct Palette {
     on_accent: Color32,
     /// 与 accent 搭配的次强调色（取自应用图标的青绿渐变），只做装饰，不做正文配色
     teal: Color32,
+    /// 取自 Logo 暖色一侧的珊瑚粉，只用于渐变装饰（页签下划线 / 悬浮条波形）
+    coral: Color32,
     ok: Color32,
     warn: Color32,
     danger: Color32,
@@ -48,39 +52,43 @@ struct Palette {
 impl Palette {
     fn of(dark: bool) -> Self {
         if dark {
+            // 深色主题「极光青春」：底色从纯黑改成带一点蓝紫的深夜色，卡片/输入框逐层变亮；
+            // 主色取 Logo 麦克风机身的蓝紫（#7C8CFF），辅色取右侧声波的青绿（#35E0CC），
+            // 点缀色取 Logo 左侧的珊瑚粉（#FF8AA8）。整体更青春，但背景压低饱和度不刺眼。
             Self {
-                bg: Color32::from_rgb(0x0D, 0x10, 0x17),
-                card: Color32::from_rgb(0x15, 0x1A, 0x23),
-                field: Color32::from_rgb(0x1C, 0x22, 0x2E),
-                border: Color32::from_rgb(0x2B, 0x34, 0x43),
-                text: Color32::from_rgb(0xEE, 0xF2, 0xF8),
-                muted: Color32::from_rgb(0x9A, 0xA6, 0xB8),
-                accent: Color32::from_rgb(0x8B, 0x94, 0xFF),
-                on_accent: Color32::from_rgb(0x0B, 0x0E, 0x15),
-                teal: Color32::from_rgb(0x2D, 0xD4, 0xBF),
-                ok: Color32::from_rgb(0x3D, 0xD6, 0x8C),
-                warn: Color32::from_rgb(0xF5, 0xB5, 0x44),
-                danger: Color32::from_rgb(0xF9, 0x70, 0x66),
+                bg: Color32::from_rgb(0x0E, 0x11, 0x22),
+                card: Color32::from_rgb(0x17, 0x1B, 0x34),
+                field: Color32::from_rgb(0x20, 0x25, 0x44),
+                border: Color32::from_rgb(0x33, 0x3A, 0x63),
+                text: Color32::from_rgb(0xF5, 0xF3, 0xFF),
+                muted: Color32::from_rgb(0xAA, 0xB3, 0xDA),
+                accent: Color32::from_rgb(0x7C, 0x8C, 0xFF),
+                on_accent: Color32::from_rgb(0x0C, 0x0F, 0x20),
+                teal: Color32::from_rgb(0x35, 0xE0, 0xCC),
+                coral: Color32::from_rgb(0xFF, 0x8A, 0xA8),
+                ok: Color32::from_rgb(0x4F, 0xE3, 0xA1),
+                warn: Color32::from_rgb(0xFF, 0xC9, 0x78),
+                danger: Color32::from_rgb(0xFF, 0x8A, 0x94),
             }
         } else {
+            // 浅色主题「晨雾极光」：页面底色带一点薰衣草冷调，白卡片保持干净；
+            // 主色用更鲜亮的蓝紫（#545DE6），状态色比旧版稍深以保证白底与胶囊上都读得清。
             Self {
-                bg: Color32::from_rgb(0xF2, 0xF5, 0xFA),
+                bg: Color32::from_rgb(0xF4, 0xF5, 0xFD),
                 card: Color32::WHITE,
-                field: Color32::from_rgb(0xF4, 0xF7, 0xFC),
-                border: Color32::from_rgb(0xDD, 0xE3, 0xEE),
-                text: Color32::from_rgb(0x10, 0x16, 0x22),
-                muted: Color32::from_rgb(0x5B, 0x68, 0x7D),
-                accent: Color32::from_rgb(0x4E, 0x52, 0xE0),
+                field: Color32::from_rgb(0xF0, 0xF2, 0xFC),
+                border: Color32::from_rgb(0xD9, 0xDF, 0xF4),
+                text: Color32::from_rgb(0x16, 0x1A, 0x32),
+                muted: Color32::from_rgb(0x5D, 0x68, 0x90),
+                accent: Color32::from_rgb(0x4C, 0x55, 0xDD),
                 on_accent: Color32::WHITE,
-                teal: Color32::from_rgb(0x0E, 0x93, 0x84),
-                // 浅色主题的三个状态色**必须比深色主题深**：它们要印在白卡片上，
-                // 还要印在"自己 × 12% 透明度"的胶囊底上。旧值（#12A150 / #C77A00）
-                // 实测只有 3.37 / 3.38:1，胶囊上更是 2.88 —— 12px 的字基本读不出来
-                // （报告里点名的两条）。这三个值是按 WCAG 公式挑的，实测
-                // 白卡片上 6.2+、胶囊上 5.0+。
-                ok: Color32::from_rgb(0x0A, 0x70, 0x38),
-                warn: Color32::from_rgb(0x8A, 0x52, 0x00),
-                danger: Color32::from_rgb(0xB7, 0x22, 0x0F),
+                teal: Color32::from_rgb(0x0E, 0x9E, 0x94),
+                coral: Color32::from_rgb(0xE6, 0x5B, 0x8A),
+                // 浅色主题的状态色**必须足够深**：它们既要印在白卡片上，还要印在
+                // 「自己 × 12% 透明度」的胶囊底上（WCAG 正文 ≥ 4.5:1）。
+                ok: Color32::from_rgb(0x08, 0x6B, 0x3F),
+                warn: Color32::from_rgb(0x83, 0x51, 0x00),
+                danger: Color32::from_rgb(0xAC, 0x26, 0x43),
             }
         }
     }
@@ -308,7 +316,7 @@ fn pill_state(
     }
 }
 
-/// 设置窗口的四个页签。
+/// 设置窗口的五个页签。
 ///
 /// 为什么用顶部页签而不是侧边栏：设置的分组只有 4 个，
 /// 窄窗口（580px）里侧边栏要吃掉三分之一宽度；顶部页签让每个分组
@@ -323,16 +331,25 @@ enum Tab {
     Advanced,
     /// 快捷键 / 开机自启 / 界面主题
     General,
+    /// 录音悬浮条（音量波形胶囊）的显示、大小、锁定与位置
+    Overlay,
 }
 
 impl Tab {
-    const ALL: [Tab; 4] = [Tab::Service, Tab::Options, Tab::Advanced, Tab::General];
+    const ALL: [Tab; 5] = [
+        Tab::Service,
+        Tab::Options,
+        Tab::Advanced,
+        Tab::General,
+        Tab::Overlay,
+    ];
     fn label(self) -> &'static str {
         match self {
             Tab::Service => "语音服务",
             Tab::Options => "识别选项",
             Tab::Advanced => "高级",
             Tab::General => "通用",
+            Tab::Overlay => "悬浮条",
         }
     }
 
@@ -343,6 +360,7 @@ impl Tab {
             Tab::Options => "日常最常用的识别开关",
             Tab::Advanced => "当前服务商的模型专属开关",
             Tab::General => "快捷键、麦克风、开机自启与界面主题",
+            Tab::Overlay => "录音时屏幕底部的圆角音量悬浮条：显示、大小与锁定位置",
         }
     }
 }
@@ -775,6 +793,7 @@ impl SettingsApp {
                             Tab::Options => self.options_page(ui, &p),
                             Tab::Advanced => self.advanced_page(ui, &p),
                             Tab::General => self.general_page(ui, &p),
+                            Tab::Overlay => self.overlay_page(ui, &p),
                         });
                         ui.add_space(6.0);
                     });
@@ -867,7 +886,7 @@ impl SettingsApp {
 
     // —— 页签栏 ——
 
-    /// 四个页签做成一条「导航轨」：底轨是浅凹槽，选中项浮起成白卡片 + 字色 accent，
+    /// 五个页签做成一条「导航轨」：底轨是浅凹槽，选中项浮起成白卡片 + 字色 accent，
     /// 底下压一小段 accent 线；未选中项无底色，悬停才出现很淡的 accent 底。
     /// 比原来"四个大按钮平铺"安静得多，也不会和卡片的操作按钮抢视线。
     fn tabs_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -925,20 +944,13 @@ impl SettingsApp {
                             .inner
                         };
                         if selected {
-                            // 选中项底部一小段靛蓝 → 青绿的渐变短线，呼应应用图标
+                            // 选中项底部一小段蓝紫 → 青绿 → 珊瑚粉的极光渐变线，呼应 Logo
                             let r = response.rect;
                             let line = egui::Rect::from_center_size(
                                 egui::pos2(r.center().x, r.bottom() - 5.0),
-                                egui::vec2(22.0, 2.0),
+                                egui::vec2(28.0, 2.5),
                             );
-                            let mut mesh = egui::Mesh::default();
-                            mesh.colored_vertex(line.left_top(), p.accent);
-                            mesh.colored_vertex(line.left_bottom(), p.accent);
-                            mesh.colored_vertex(line.right_top(), p.teal);
-                            mesh.colored_vertex(line.right_bottom(), p.teal);
-                            mesh.add_triangle(0, 1, 2);
-                            mesh.add_triangle(2, 1, 3);
-                            ui.painter().add(egui::Shape::mesh(mesh));
+                            aurora_rule(ui.painter(), line, p);
                         }
                         let response = response.on_hover_text(item.hint());
                         if response.clicked() {
@@ -950,7 +962,7 @@ impl SettingsApp {
         self.tab = tab;
     }
 
-    // —— 四个页签的内容 ——
+    // —— 五个页签的内容 ——
 
     /// 语音服务页：服务商选择 + 凭据 + 个人词典（一次性配置，配好就不动）。
     /// 词典放这页而不是「识别选项」：它是"教当前服务商认词"——千问/豆包生效、
@@ -1132,7 +1144,8 @@ impl SettingsApp {
     /// 豆包 [300,5000] 的交集里，用户不可能填出一个被服务端拒绝的值。
     fn silence_row(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let tip = "停顿超过这个时长就认为一句话说完（官方默认 800 毫秒）。\
-                   调短出字更快，但句子容易被切两半；调长更完整，但收尾要等更久。";
+                   调短出字更快，但句子容易被切两半、停顿处多出句号；\
+                   调长更完整（2000/2500 适合说话中间爱思考停顿），松开快捷键即结束，不必等满这个时间。";
         labeled_row(ui, "停顿断句", p, |ui| {
             let selected = silence_label(self.edit.options.sentence_silence_ms);
             egui::ComboBox::from_id_salt("sentence_silence")
@@ -1277,6 +1290,128 @@ impl SettingsApp {
             sep(ui, p);
             self.theme_row(ui, p);
         });
+    }
+
+    /// 悬浮条页：显示开关、大小三档、锁定（鼠标穿透）、恢复默认位置。
+    fn overlay_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        card(p, ui, |ui, p| {
+            setting_row(
+                ui,
+                p,
+                "录音悬浮条",
+                "录音时在屏幕底部显示圆角彩虹音量条与大号计时（可拖动，不抢焦点）",
+                &mut self.edit.options.show_recording_pill,
+                true,
+            );
+            sep(ui, p);
+            ui.label(body("悬浮条大小").strong().color(p.text));
+            ui.label(small("小 / 中 / 大，默认中号；圆角与波形比例同步放大").color(p.muted));
+            ui.add_space(4.0);
+            let sizes = [OverlaySize::Small, OverlaySize::Medium, OverlaySize::Large];
+            segmented(
+                ui,
+                p,
+                p.card,
+                &mut self.edit.options.overlay_size,
+                &sizes,
+                overlay::size_label,
+                true,
+            );
+            sep(ui, p);
+            setting_row(
+                ui,
+                p,
+                "固定悬浮条位置",
+                "锁定后位置不变、鼠标点击直接穿透悬浮条；解锁可在这里或托盘菜单关闭",
+                &mut self.edit.options.overlay_locked,
+                true,
+            );
+            sep(ui, p);
+            ui.horizontal(|ui| {
+                let avail = ui.available_width();
+                ui.vertical(|ui| {
+                    ui.set_min_width((avail - 112.0).max(110.0));
+                    ui.label(body("悬浮条位置").strong().color(p.text));
+                    ui.label(
+                        small(overlay::saved_position_text(self.edit.options.overlay_pos))
+                            .color(p.muted),
+                    );
+                });
+                if ghost_button(ui, p, "恢复默认位置").clicked() {
+                    self.reset_overlay_pos_now();
+                }
+            });
+            ui.add_space(2.0);
+            ui.label(
+                small("提示：录音中按 Esc 可取消本次输入；未锁定时拖动悬浮条，松手会自动记住位置。")
+                    .color(p.muted),
+            );
+        });
+    }
+
+    /// 悬浮条位置同步：悬浮条拖动后写进共享配置，这里把设置窗口的工作副本
+    /// （edit / saved）一起对齐，避免下次点「保存」把拖动结果盖回去。
+    pub fn sync_overlay_pos(&mut self, pos: Option<[i32; 2]>) {
+        if self.edit.options.overlay_pos != pos {
+            self.edit.options.overlay_pos = pos;
+        }
+        if self.saved.options.overlay_pos != pos {
+            self.saved.options.overlay_pos = pos;
+        }
+    }
+
+    /// 立即落盘悬浮条锁定状态（托盘菜单 / 悬浮条上的锁按钮共用）。
+    /// 只改锁定这一项：主人在设置里没保存的其他改动不会被顺手写进文件。
+    pub fn set_overlay_locked(&mut self, locked: bool) {
+        if self.saved.options.overlay_locked == locked {
+            self.edit.options.overlay_locked = locked;
+            return;
+        }
+        let mut disk = self.saved.clone();
+        disk.options.overlay_locked = locked;
+        match disk.save() {
+            Ok(()) => {
+                self.saved = disk.clone();
+                self.edit.options.overlay_locked = locked;
+                if let Ok(mut guard) = self.shared_cfg.lock() {
+                    *guard = disk;
+                }
+                self.set_status(
+                    true,
+                    if locked {
+                        "悬浮条已锁定（鼠标点击穿透）"
+                    } else {
+                        "悬浮条已解锁（可拖动）"
+                    },
+                );
+            }
+            Err(e) => {
+                let msg = format!("保存悬浮条锁定状态失败：{e:#}");
+                crate::log::log(&msg);
+                self.set_status(false, msg);
+            }
+        }
+    }
+
+    /// 立即把悬浮条位置恢复成默认（屏幕底部居中）并落盘。
+    fn reset_overlay_pos_now(&mut self) {
+        let mut disk = self.saved.clone();
+        disk.options.overlay_pos = None;
+        match disk.save() {
+            Ok(()) => {
+                self.saved = disk.clone();
+                self.edit.options.overlay_pos = None;
+                if let Ok(mut guard) = self.shared_cfg.lock() {
+                    *guard = disk;
+                }
+                self.set_status(true, "悬浮条位置已恢复默认（屏幕底部居中）");
+            }
+            Err(e) => {
+                let msg = format!("恢复悬浮条位置失败：{e:#}");
+                crate::log::log(&msg);
+                self.set_status(false, msg);
+            }
+        }
     }
 
     /// 麦克风行：下拉栏列出本机所有能录音的设备。
@@ -2186,6 +2321,26 @@ impl SettingsApp {
     }
 }
 
+/// 一条取自 Logo 配色的极光渐变短线（蓝紫 → 青绿 → 珊瑚粉），只做装饰：
+/// 页签选中下划线用它，让整页的色彩和 Logo 的彩虹渐变呼应起来。
+fn aurora_rule(painter: &egui::Painter, rect: egui::Rect, p: &Palette) {
+    let mut mesh = egui::Mesh::default();
+    let mid = rect.center().x;
+    for (x, color) in [
+        (rect.left(), p.accent),
+        (mid, p.teal),
+        (rect.right(), p.coral),
+    ] {
+        mesh.colored_vertex(egui::pos2(x, rect.top()), color);
+        mesh.colored_vertex(egui::pos2(x, rect.bottom()), color);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(2, 1, 3);
+    mesh.add_triangle(2, 3, 4);
+    mesh.add_triangle(4, 3, 5);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 // —— 无状态小部件 ——
 
 /// 卡片：一层浮在冷雾底色上的白纸，靠细边框和很淡的投影区分层级
@@ -2261,7 +2416,9 @@ const EYE_W: f32 = 48.0;
 ///
 /// 只给这几个安全值：天然落在千问 [200,6000] 与豆包 [300,5000] 的交集里，
 /// 用户不可能选出一个被服务端拒绝的数。
-const SILENCE_CHOICES: [u32; 5] = [0, 500, 800, 1000, 1500];
+/// 2000/2500 是长停顿档：说话中间思考一两秒也不会被切成两句（千问标点固定开启，
+/// 切句就会在停顿处多一个句号）。
+const SILENCE_CHOICES: [u32; 7] = [0, 500, 800, 1000, 1500, 2000, 2500];
 
 /// 停顿档位的人话说明。手改配置写出怪值时如实显示，不冒充"官方默认"。
 fn silence_label(ms: u32) -> String {
@@ -2271,6 +2428,8 @@ fn silence_label(ms: u32) -> String {
         800 => "800 毫秒".to_string(),
         1000 => "1000 毫秒（更完整）".to_string(),
         1500 => "1500 毫秒（最完整）".to_string(),
+        2000 => "2000 毫秒（长停顿）".to_string(),
+        2500 => "2500 毫秒（超长停顿）".to_string(),
         other => format!("{other} 毫秒（自定义）"),
     }
 }
@@ -3116,6 +3275,12 @@ mod tests {
     fn silence_label_is_honest_for_every_value() {
         assert!(silence_label(0).contains("800"), "官方默认要写清是 800ms");
         assert!(silence_label(1500).contains("1500"));
+        // 长停顿档位：给句中思考留足时间，避免停顿处被提前加句号
+        for ms in [2000, 2500] {
+            assert!(SILENCE_CHOICES.contains(&ms), "下拉里必须有 {ms} 毫秒档");
+            let label = silence_label(ms);
+            assert!(label.contains(&ms.to_string()), "档位文字要写清毫秒数：{label}");
+        }
         let custom = silence_label(1234);
         assert!(custom.contains("1234"), "怪值要如实显示：{custom}");
         assert!(!custom.contains("默认"), "怪值不能冒充官方默认");
@@ -4092,6 +4257,28 @@ mod layout {
                 "{provider:?} 的识别选项页内容总高 {h}px，超了一屏预算"
             );
         }
+    }
+
+    /// 悬浮条页要有全部控制项：开关、三档大小、锁定、恢复默认位置。
+    #[test]
+    fn overlay_page_exposes_all_controls() {
+        let snap = probe_tab(Config::default(), 580.0, 1500.0, |_| {}, Tab::Overlay);
+        for text in [
+            "录音悬浮条",
+            "悬浮条大小",
+            "小",
+            "中",
+            "大",
+            "固定悬浮条位置",
+            "悬浮条位置",
+            "恢复默认位置",
+        ] {
+            assert!(snap.text_y(text).is_some(), "悬浮条页缺少「{text}」");
+        }
+        assert!(
+            snap.texts.iter().any(|t| t.s.contains("Esc")),
+            "悬浮条页要说明 Esc 可以取消本次输入"
+        );
     }
 
     /// 通用页要有「麦克风」选择（需求：设置 → 通用里能选录音用哪台麦克风）。

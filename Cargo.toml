@@ -1,9 +1,9 @@
 [package]
 name = "bbvoxi"
-# Cargo 要求 version 为 SemVer 三段式（1.5.2）；界面上以 v1.5.2 原样显示，
+# Cargo 要求 version 为 SemVer 三段式（1.6.0）；界面上以 v1.6.0 原样显示，
 # 主人靠它分辨"我测的到底是不是新版"，**自动更新也是拿它跟 GitHub 上的最新版本比**。
 # 发新版时务必改这里（只改发布产物名不行），详见 README「发布新版本」一节。
-version = "1.5.2"
+version = "1.6.0"
 edition = "2021"
 description = "BBVoxi - Windows 语音输入法：按住快捷键说话，松开即自动输入到光标处"
 rust-version = "1.80"
@@ -45,6 +45,7 @@ windows = { version = "0.62.2", features = [
     "Win32_System_DataExchange",      # 剪贴板读写（兜底粘贴用）
     "Win32_System_Memory",            # GlobalAlloc：剪贴板内存必须内核托管
     "Win32_System_Ole",               # CF_UNICODETEXT 常量
+    "Win32_Graphics_Gdi",             # SetWindowRgn/CreateRoundRectRgn：悬浮条圆角窗口
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",                 # ShellExecuteW：用系统浏览器打开项目地址
     "Win32_UI_WindowsAndMessaging",

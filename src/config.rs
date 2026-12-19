@@ -129,6 +129,16 @@ impl ZhVariant {
     }
 }
 
+/// 录音悬浮条的三档大小（界面里选，配置里存小写英文，一眼能看懂）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlaySize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
 /// 三家理论都有、但官方支持程度不同的三个开关（标点 / 顺滑 / 数字）。
 ///
 /// 只有这三项需要"按服务商判断能不能拨"：其余都是服务商专属，
@@ -256,7 +266,7 @@ pub struct Options {
     pub itn: bool,
     /// 停顿多久判一句话说完（毫秒）。**0 = 用官方默认（800ms）**。
     /// 千问 `max_sentence_silence` [200,6000]；豆包 `end_window_size` [300,5000]。
-    /// 界面只给 500/800/1000/1500 四档，天然落在两家范围内。
+    /// 界面只给 0/500/800/1000/1500/2000/2500 这些安全档位，天然落在两家范围内。
     pub sentence_silence_ms: u32,
     /// 保留方言说法（千问 `keep_dialect`）。默认 false = 方言转普通话。
     pub keep_dialect: bool,
@@ -267,6 +277,16 @@ pub struct Options {
     pub sensitive_words: String,
     /// 首字加速（豆包 `enable_accelerate_text` + `accelerate_score`）。
     pub first_word_accel: bool,
+
+    // —— 录音悬浮条（音量波形胶囊）——
+    /// 录音时是否显示悬浮条（默认开）。
+    pub show_recording_pill: bool,
+    /// 是否锁定悬浮条位置（锁定后鼠标点击穿透，不能再拖动）。
+    pub overlay_locked: bool,
+    /// 悬浮条大小：小 / 中 / 大。
+    pub overlay_size: OverlaySize,
+    /// 拖动后的位置（逻辑像素坐标）；None = 每次用默认的屏幕底部居中。
+    pub overlay_pos: Option<[i32; 2]>,
 }
 
 impl Default for Options {
@@ -303,6 +323,11 @@ impl Default for Options {
             // 空词表 = 不传过滤参数
             sensitive_words: String::new(),
             first_word_accel: false,
+            // 悬浮条默认显示、可拖动、中号、底部居中
+            show_recording_pill: true,
+            overlay_locked: false,
+            overlay_size: OverlaySize::Medium,
+            overlay_pos: None,
         }
     }
 }
@@ -887,6 +912,58 @@ mod tests {
         let back: Config = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(back, cfg);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 录音悬浮条的配置对老文件必须是纯增量：没有这些字段时默认「显示、未锁定、
+    /// 中号、默认底部居中」，不会因为升级丢配置或把老用户卡在奇怪状态。
+    #[test]
+    fn overlay_fields_default_for_old_configs() {
+        let old: Config = serde_json::from_str(
+            "{\"version\":3,\"provider\":\"qwen\",\"hotkey\":\"ctrl+win\",\
+             \"qwen\":{},\"doubao\":{},\"tencent\":{},\"options\":{},\"theme\":\"system\"}",
+        )
+        .expect("老配置文件必须能读进来");
+        assert!(old.options.show_recording_pill, "悬浮条默认显示");
+        assert!(!old.options.overlay_locked, "默认未锁定（可拖动）");
+        assert_eq!(old.options.overlay_size, OverlaySize::Medium, "默认中号");
+        assert_eq!(old.options.overlay_pos, None, "默认位置由界面按底部居中算");
+        assert_eq!(Options::default().overlay_size, OverlaySize::Medium);
+        // 新装用户与老用户（缺省字段）拿到的默认值必须完全一致
+        assert_eq!(old.options, Options::default());
+    }
+
+    /// 悬浮条的显示/锁定/大小/拖动位置必须能存下来、读回来还是同一个值。
+    #[test]
+    fn overlay_fields_survive_a_save_and_reload() {
+        let dir = std::env::temp_dir().join(format!("bbvoxi_overlay_{}", uuid::Uuid::new_v4()));
+        let path = dir.join("config.json");
+        let cfg = Config {
+            options: Options {
+                show_recording_pill: false,
+                overlay_locked: true,
+                overlay_size: OverlaySize::Large,
+                overlay_pos: Some([123, 456]),
+                ..Options::default()
+            },
+            ..Config::default()
+        };
+        cfg.save_to(&path).unwrap();
+        let back: Config = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back, cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 悬浮条大小写进配置要是一眼看懂的小写字符串，不是数字。
+    #[test]
+    fn overlay_size_serializes_readable_names() {
+        for (v, s) in [
+            (OverlaySize::Small, "\"small\""),
+            (OverlaySize::Medium, "\"medium\""),
+            (OverlaySize::Large, "\"large\""),
+        ] {
+            assert_eq!(serde_json::to_string(&v).unwrap(), s);
+            assert_eq!(serde_json::from_str::<OverlaySize>(s).unwrap(), v);
+        }
     }
 
     /// 「这个开关对当前服务商能不能拨」必须说实话：

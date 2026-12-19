@@ -334,7 +334,12 @@ fn is_function_key(vk: u32) -> bool {
 }
 
 struct HookCtx {
-    tx: UnboundedSender<Cmd>,    paused: Arc<AtomicBool>,
+    tx: UnboundedSender<Cmd>,
+    paused: Arc<AtomicBool>,
+    /// 是否正在录音（会话维护的原子镜像）：录音中按 Esc 才取消，平时 Esc 照常放行
+    recording: Arc<AtomicBool>,
+    /// Esc 的按下被我们吞掉过：对应的松开也要吞，避免前台只收到半个按键
+    esc_swallowed: AtomicBool,
     ctrl: AtomicBool,
     alt: AtomicBool,
     shift: AtomicBool,
@@ -419,6 +424,31 @@ pub fn current() -> Hotkey {
 /// 钩子在 `paused`（捕捉）期间照样维护修饰键状态，所以这里读得到。
 pub fn current_mods() -> Mods {
     CTX.get().map(read_mods).unwrap_or_default()
+}
+
+/// 录音中按 Esc 该怎么处理（纯函数，便于单测）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscAction {
+    /// 原样放行给前台程序
+    Pass,
+    /// 吞掉这次按键（配合按下时的取消：松开也要吞）
+    Swallow,
+    /// 取消本次录音并吞掉这次按下
+    Cancel,
+}
+
+fn esc_action(down: bool, recording: bool, was_swallowed: bool) -> EscAction {
+    if down {
+        if recording {
+            EscAction::Cancel
+        } else {
+            EscAction::Pass
+        }
+    } else if was_swallowed {
+        EscAction::Swallow
+    } else {
+        EscAction::Pass
+    }
 }
 
 /// 修饰键位打包（`CURRENT_MODS` 的编码）。与 [`unpack_mods`] 成对 ——
@@ -532,12 +562,19 @@ fn spawn_replay_worker() {
 }
 
 /// 启动钩子线程。`paused` 为 true 时钩子完全不起作用（供设置界面捕捉快捷键用）。
-pub fn spawn(hk: Hotkey, tx: UnboundedSender<Cmd>, paused: Arc<AtomicBool>) -> Result<()> {
+pub fn spawn(
+    hk: Hotkey,
+    tx: UnboundedSender<Cmd>,
+    paused: Arc<AtomicBool>,
+    recording: Arc<AtomicBool>,
+) -> Result<()> {
     set_current(hk);
     crate::log::log(format!("注册全局快捷键：{}", hk.display()));
     CTX.set(HookCtx {
         tx: tx.clone(),
         paused,
+        recording,
+        esc_swallowed: AtomicBool::new(false),
         ctrl: AtomicBool::new(false),
         alt: AtomicBool::new(false),
         shift: AtomicBool::new(false),
@@ -693,6 +730,33 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             }
         }
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
+
+    // 录音中按 Esc = 取消本次录音（不输出文字、不留剪贴板）。
+    // 只在正在录音时拦截，平时 Esc 原样放行给前台程序；按下和松开一起吞，
+    // 避免前台只收到一个孤零零的松开事件。
+    const VK_ESCAPE: u32 = 0x1B;
+    if vk == VK_ESCAPE {
+        let recording = ctx.recording.load(Ordering::Relaxed);
+        let was_swallowed = ctx.esc_swallowed.load(Ordering::Relaxed);
+        match esc_action(down, recording, was_swallowed) {
+            EscAction::Cancel => {
+                ctx.esc_swallowed.store(true, Ordering::Relaxed);
+                let _ = ctx.tx.send(Cmd::Cancel);
+                return LRESULT(1);
+            }
+            EscAction::Swallow => {
+                ctx.esc_swallowed.store(false, Ordering::Relaxed);
+                return LRESULT(1);
+            }
+            EscAction::Pass => {
+                if down {
+                    // 上一次 Esc 的松开丢了（锁屏/切桌面）时清掉欠账，
+                    // 免得这次正常的 Esc 松开被误吞
+                    ctx.esc_swallowed.store(false, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     {
@@ -1116,6 +1180,25 @@ pub fn decide(hk: Hotkey, mods: Mods, vk: u32, down: bool, hold: Hold) -> Decisi
 mod tests {
     use super::*;
 
+    /// 录音中按 Esc 才取消；平时 Esc 原样放行；取消时的按下和松开都要吞。
+    #[test]
+    fn esc_cancels_only_while_recording_and_swallows_its_keyup() {
+        assert_eq!(esc_action(true, true, false), EscAction::Cancel);
+        assert_eq!(
+            esc_action(false, true, true),
+            EscAction::Swallow,
+            "取消录音时按下的 Esc，松开也必须吞掉，否则前台只收到半个按键"
+        );
+        assert_eq!(
+            esc_action(true, false, false),
+            EscAction::Pass,
+            "没在录音时 Esc 必须原样放行（关闭弹窗等操作还要用）"
+        );
+        assert_eq!(esc_action(false, false, false), EscAction::Pass);
+        // 松开事件丢了之后，下次正常 Esc 按下会清掉欠账并放行
+        assert_eq!(esc_action(true, false, true), EscAction::Pass);
+    }
+
     /// 回归（录音途中改键/保存 → 麦克风停不下来）：`set_current` 会清掉"按住中"
     /// 的记账，而会话只认"松开" —— 不补一个 Stop，麦克风与推流会一直开着
     /// （普通录音没有时长上限），只剩托盘菜单能停。
@@ -1125,6 +1208,8 @@ mod tests {
         let ctx = HookCtx {
             tx,
             paused: Arc::new(AtomicBool::new(false)),
+            recording: Arc::new(AtomicBool::new(false)),
+            esc_swallowed: AtomicBool::new(false),
             ctrl: AtomicBool::new(true),
             alt: AtomicBool::new(false),
             shift: AtomicBool::new(false),
@@ -1154,6 +1239,8 @@ mod tests {
         let ctx = HookCtx {
             tx,
             paused: Arc::new(AtomicBool::new(false)),
+            recording: Arc::new(AtomicBool::new(false)),
+            esc_swallowed: AtomicBool::new(false),
             ctrl: AtomicBool::new(false),
             alt: AtomicBool::new(false),
             shift: AtomicBool::new(false),

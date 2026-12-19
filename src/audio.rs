@@ -5,7 +5,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
@@ -119,6 +119,8 @@ pub struct Capture {
     stopped: Arc<AtomicBool>,
     /// 停止后"残留尾帧已经补发完了"（由采集回调置位，见 `Feed::push`）
     tail_flushed: Arc<AtomicBool>,
+    /// 实时音量（RMS，存 f32 位），悬浮条波形读取；停止/丢弃时清回 0
+    level: Arc<AtomicU32>,
 }
 
 impl Capture {
@@ -134,6 +136,7 @@ impl Capture {
     /// 还能读完，不会把尾巴（往往正是主人松手前的那几个字）一起丢掉。
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
+        self.level.store(0f32.to_bits(), Ordering::Relaxed);
     }
 
     /// 残留尾帧补发完了吗（见 `Feed::push` 开头）。
@@ -158,6 +161,7 @@ impl Drop for Capture {
     /// 这一行把"忘了 stop"这条路整个收掉。
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Relaxed);
+        self.level.store(0f32.to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -167,7 +171,7 @@ impl Drop for Capture {
 const DEVICE_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 开始采集。`wanted` 是设置里选中的麦克风编号（空串 = 跟随系统默认设备）。
-pub fn start(wanted: &str) -> Result<Capture> {
+pub fn start(wanted: &str, level: Arc<AtomicU32>) -> Result<Capture> {
     // 100 帧 = 10 秒，够覆盖连接建立的耗时
     let (tx, rx) = channel::<Vec<i16>>(100);
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -186,6 +190,7 @@ pub fn start(wanted: &str) -> Result<Capture> {
     let thread_tail_lost = tail_lost.clone();
     // 采集线程要用这个值，先把借来的 &str 变成自己的一份
     let wanted = wanted.to_string();
+    let thread_level = level.clone();
 
     std::thread::Builder::new()
         .name("bbvoxi-audio".into())
@@ -197,6 +202,7 @@ pub fn start(wanted: &str) -> Result<Capture> {
                 tail_flushed: thread_tail.clone(),
                 frame_dropped: thread_dropped.clone(),
                 tail_lost: thread_tail_lost.clone(),
+                level: thread_level,
             };
             let stream = match build_stream(handles, &wanted) {
                 Ok(s) => s,
@@ -235,6 +241,7 @@ pub fn start(wanted: &str) -> Result<Capture> {
             error,
             stopped,
             tail_flushed,
+            level,
         }),
         Ok(Err(e)) => Err(anyhow!(e)),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -267,6 +274,8 @@ struct CaptureHandles {
     frame_dropped: Arc<AtomicBool>,
     /// 尾帧没能送出去（同上：回调只置位）
     tail_lost: Arc<AtomicBool>,
+    /// 实时音量（RMS）发布位置
+    level: Arc<AtomicU32>,
 }
 
 /// 把音频回调里记下的两件事写进日志 —— **在采集线程里写，绝不在回调里写**。
@@ -404,6 +413,8 @@ where
         counted: 0,
         dropped: false,
         flushed: false,
+        // 约每 33ms 发布一次音量：悬浮条 30fps 刷新足够用，回调里只做一次平方累加
+        meter: LevelMeter::new(((in_rate / 30).max(1)) as usize, handles.level),
     };
     device
         .build_input_stream(config, move |data: &[T], _| feed.push(data), on_err, None)
@@ -427,6 +438,41 @@ struct Feed {
     dropped: bool,
     /// 停止后是否已经把残留尾帧补发过了（见 `push` 的开头，避免重复发）
     flushed: bool,
+    /// 音量表：把原始单声道样本的 RMS 通过原子值发布给悬浮条
+    meter: LevelMeter,
+}
+
+/// 极便宜的实时音量表：按固定样本数算 RMS（均方根），用原子值发布。
+///
+/// 为什么放采集回调里：回调本来就在逐个样本跑，顺手加一次乘加几乎零成本；
+/// 另开线程/通道反而多一份调度与内存。发布周期约 30Hz，不分配内存、不加锁。
+struct LevelMeter {
+    sum_sq: f32,
+    count: usize,
+    need: usize,
+    out: Arc<AtomicU32>,
+}
+
+impl LevelMeter {
+    fn new(need: usize, out: Arc<AtomicU32>) -> Self {
+        Self {
+            sum_sq: 0.0,
+            count: 0,
+            need: need.max(1),
+            out,
+        }
+    }
+
+    fn push(&mut self, sample: f32) {
+        self.sum_sq += sample * sample;
+        self.count += 1;
+        if self.count >= self.need {
+            let rms = (self.sum_sq / self.count as f32).sqrt();
+            self.out.store(rms.to_bits(), Ordering::Relaxed);
+            self.sum_sq = 0.0;
+            self.count = 0;
+        }
+    }
 }
 
 impl Feed {
@@ -447,6 +493,7 @@ impl Feed {
             let mono = self.sum / self.channels as f32;
             self.sum = 0.0;
             self.counted = 0;
+            self.meter.push(mono);
             self.resampler.push(mono);
             while let Some(sample) = self.resampler.pop() {
                 self.frame.push(sample);
@@ -838,6 +885,31 @@ mod tests {
         assert_eq!(out, vec![0, 32767, -32767, 16383]);
     }
 
+    /// 音量表：按小批样本发布 RMS，供悬浮条波形使用；静音为 0、满幅为 1。
+    #[test]
+    fn level_meter_publishes_rms_in_small_batches() {
+        use std::sync::atomic::AtomicU32;
+        let out = Arc::new(AtomicU32::new(0));
+        let mut meter = LevelMeter::new(32, out.clone());
+        let read = || f32::from_bits(out.load(Ordering::Relaxed));
+        for _ in 0..31 {
+            meter.push(0.25);
+        }
+        assert_eq!(read(), 0.0, "还没攒满一批时不能发布半截结果");
+        meter.push(0.25);
+        assert!((read() - 0.25).abs() < 1e-4, "满一批后发布 RMS，实际 {}", read());
+
+        for _ in 0..32 {
+            meter.push(0.0);
+        }
+        assert_eq!(read(), 0.0, "静音时 RMS 必须是 0");
+
+        for _ in 0..32 {
+            meter.push(-1.0);
+        }
+        assert!((read() - 1.0).abs() < 1e-4, "满幅（负极值）RMS 应为 1，实际 {}", read());
+    }
+
     #[test]
     fn frame_size_is_100ms() {
         assert_eq!(FRAME_SAMPLES, 1600);
@@ -903,6 +975,7 @@ mod tests {
             counted: 0,
             dropped: false,
             flushed: false,
+            meter: LevelMeter::new(FRAME_SAMPLES, Arc::new(AtomicU32::new(0))),
         };
         assert!(
             !tail_flushed.load(Ordering::Relaxed),
@@ -958,6 +1031,7 @@ mod tests {
             counted: 0,
             dropped: false,
             flushed: false,
+            meter: LevelMeter::new(FRAME_SAMPLES, Arc::new(AtomicU32::new(0))),
         };
 
         stopped.store(true, Ordering::Relaxed);
@@ -989,6 +1063,7 @@ mod tests {
             counted: 0,
             dropped: false,
             flushed: false,
+            meter: LevelMeter::new(FRAME_SAMPLES, Arc::new(AtomicU32::new(0))),
         };
 
         // 先正常采一小段（不足一帧，攒在 frame 里），再把接收端丢掉、置位停止：
@@ -1059,7 +1134,8 @@ mod tests {
 
     /// 开一次麦克风、录约 0.6 秒，返回收到的帧数（真机验证用）
     fn capture_for_a_moment(wanted: &str) -> usize {
-        let mut capture = start(wanted).expect("打开麦克风");
+        let mut capture =
+            start(wanted, Arc::new(AtomicU32::new(0))).expect("打开麦克风");
         let deadline = std::time::Instant::now() + Duration::from_millis(600);
         let mut frames = 0;
         while std::time::Instant::now() < deadline {

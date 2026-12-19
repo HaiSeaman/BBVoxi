@@ -249,6 +249,26 @@ impl LiveTyper {
         }
     }
 
+    /// 取消本次录音：把已经实时打进去的字退格删掉，并清空记账。
+    ///
+    /// 测试模式、中途切走了窗口、之前注入失败过这三种情况**不做退格**：
+    /// 前两者不能碰（测试模式承诺永不外打、切走窗口时退格会删到别人家的内容），
+    /// 失败过则已没在往目标窗口写。清掉 `sent` 即可，避免下次会话对旧内容做差分。
+    pub fn cancel(&mut self, now: Option<isize>) {
+        self.guard(now);
+        let units: usize = self.sent.chars().map(key_units).sum();
+        if self.muted || self.away || self.failure.is_some() {
+            self.sent.clear();
+            return;
+        }
+        if units > 0 {
+            if let Err(e) = injector::backspace(units) {
+                crate::log::log(format!("取消录音时删除已输入文字失败：{e}"));
+            }
+        }
+        self.sent.clear();
+    }
+
     fn execute(&mut self, planned: Diff, desired: &str) -> Result<()> {
         let started = std::time::Instant::now();
         if planned.backspaces > 0 {
@@ -654,6 +674,23 @@ mod tests {
             !t.finish("你好", Some(200)).unwrap(),
             "切走窗口时必须返回 false（放弃输入），由调用方改用剪贴板"
         );
+    }
+
+    /// 取消录音：静音（测试模式）或已经切走窗口时只清记账、绝不真退格；
+    /// 否则会删到别的窗口或违背「测试永不外打」的承诺。
+    #[test]
+    fn cancel_clears_sent_without_injecting_when_muted_or_away() {
+        let mut t = LiveTyper::muted();
+        t.sent = "你好".into();
+        t.cancel(Some(100));
+        assert!(t.sent.is_empty(), "测试模式取消只清记账，不能注入退格");
+
+        // 切走窗口：同样只清记账（模拟，不真的碰注入）
+        let mut t = LiveTyper::new(true, Some(100));
+        t.sent = "预览".into();
+        t.guard(Some(200));
+        t.cancel(Some(200));
+        assert!(t.sent.is_empty(), "切走窗口取消时不能退格，记账要清掉");
     }
 
     /// 测试模式的收尾必须返回 `Ok(true)`：它表示"文本已由我们处理妥当、

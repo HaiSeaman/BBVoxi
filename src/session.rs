@@ -2,6 +2,7 @@
 //! 独立线程跑 tokio 运行时，UI 线程通过 Shared 快照读取状态。
 
 use eframe::egui;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -18,12 +19,30 @@ pub enum Cmd {
     Stop,
     /// 设置页的连通性测试
     Test,
+    /// 取消本次录音：丢弃识别结果，并撤销已经实时打进去的预览文字。
+    /// 录音中按 Esc 或点悬浮条的取消按钮会发这个指令。
+    Cancel,
     /// 启动阶段的子系统失败（目前是全局键盘钩子没装上）。
     ///
     /// 为什么走这条通道：键盘钩子那边不碰界面状态，而会话线程正好拿着 `Shared`，
     /// 由它统一写进快照 —— 托盘图标、状态胶囊、设置窗里的那行字就会一起亮起来，
     /// 而不是"看起来一切正常、按键全都没反应"（报告第 8 条）。
     StartupFailure(String),
+}
+
+/// 悬浮条用的轻量活动状态（不包含文字，避免每帧克隆）
+#[derive(Clone, Copy, Default)]
+pub struct Activity {
+    pub recording: bool,
+    pub recognizing: bool,
+    pub test_mode: bool,
+    pub started: Option<Instant>,
+}
+
+impl Activity {
+    pub fn elapsed(&self) -> Duration {
+        self.started.map(|t| t.elapsed()).unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Default)]
@@ -47,6 +66,8 @@ pub struct Snapshot {
     pub kept_on_clipboard: bool,
     pub last_result: String,
     pub started: Option<Instant>,
+    /// 这是设置页的「测试识别」而不是正常录音：悬浮条不显示，结果也不外打
+    pub test_mode: bool,
 }
 
 impl Snapshot {
@@ -58,6 +79,10 @@ impl Snapshot {
 pub struct Shared {
     inner: Mutex<Snapshot>,
     ctx: egui::Context,
+    /// 实时音量（RMS，存 f32 位）：音频回调写、悬浮条读
+    level: Arc<AtomicU32>,
+    /// 是否正在录音的原子镜像：给键盘钩子判断「按 Esc 要不要取消」用（钩子里不能抢锁）
+    recording_flag: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -65,7 +90,40 @@ impl Shared {
         Self {
             inner: Mutex::new(Snapshot::default()),
             ctx,
+            level: Arc::new(AtomicU32::new(0f32.to_bits())),
+            recording_flag: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// 实时音量发布位置（交给 `audio::start` 写）
+    pub fn level_arc(&self) -> Arc<AtomicU32> {
+        self.level.clone()
+    }
+
+    pub fn reset_level(&self) {
+        self.level.store(0f32.to_bits(), Ordering::Relaxed);
+    }
+
+    /// 最近一次发布的音量 RMS（0~1）
+    pub fn level_now(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed))
+    }
+
+    /// 悬浮条每帧要读的轻量状态：一次加锁只抄几个 Copy 字段，不克隆整条文本/提示，
+    /// 避免 30fps 动画每帧产生内存分配。
+    pub fn activity(&self) -> Activity {
+        let s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Activity {
+            recording: s.recording,
+            recognizing: s.recognizing,
+            test_mode: s.test_mode,
+            started: s.started,
+        }
+    }
+
+    /// 是否正在录音的原子镜像（给键盘钩子读）
+    pub fn recording_flag(&self) -> Arc<AtomicBool> {
+        self.recording_flag.clone()
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -88,6 +146,8 @@ impl Shared {
             e.into_inner()
         });
         f(&mut guard);
+        self.recording_flag
+            .store(guard.recording, Ordering::Relaxed);
         self.ctx.request_repaint();
     }
 
@@ -120,6 +180,7 @@ impl Shared {
     /// （见 `run_session` 里把 started 与 test_limit 对齐的说明），在会话开头
     /// 就算时间会把连接耗时吃进那 5 秒测试时限里。
     pub fn begin_session(&self) {
+        self.reset_level();
         self.update(|s| {
             s.recording = true;
             s.recognizing = false;
@@ -131,6 +192,7 @@ impl Shared {
             s.notice = None;
             s.kept_on_clipboard = false;
             s.started = None;
+            s.test_mode = false;
         });
     }
 
@@ -223,6 +285,7 @@ async fn worker(cfg: Arc<Mutex<Config>>, shared: Arc<Shared>, mut rx: UnboundedR
                 // 空闲时收到 Stop 忽略即可（录音中的 Stop 由 run_session 自己的
                 // 循环收走，不会落到这里）
                 Cmd::Stop => log::log("结束录音指令（当前没在录音，已忽略）"),
+                Cmd::Cancel => log::log("取消录音指令（当前没在录音，已忽略）"),
                 // 启动阶段的子系统失败（比如全局键盘钩子没装上）：写进界面状态 ——
                 // 托盘图标、状态胶囊、设置窗里的那行字会一起亮起来，主人不用猜
                 // "为什么按快捷键没反应"（报告第 8 条）。上报方已经记过日志，这里不重复记。
@@ -266,10 +329,13 @@ async fn run_session(
     }
 
     shared.begin_session();
+    // 测试识别的标志要立刻置上：它决定悬浮条显不显示，等到连上服务再置的话
+    // 测试模式连接期间悬浮条会闪一下
+    shared.update(|s| s.test_mode = test);
 
     // 设置里选的那台麦克风（空 = 跟随系统默认设备）；选的那台不在时，
     // `audio` 会回退系统默认并留下日志，不会让这次录音直接失败。
-    let mut capture = match audio::start(&cfg.options.mic_device) {
+    let mut capture = match audio::start(&cfg.options.mic_device, shared.level_arc()) {
         Ok(c) => c,
         Err(e) => {
             // `{e:#}` 打出整条因果链：麦克风起不来时真正的原因（被独占、被拔掉、
@@ -334,6 +400,8 @@ async fn run_session(
     let mut failure: Option<String> = None;
     // 推流那一步失败的标志：链路本身已经不可信，后面再发结束帧只会白等一个超时
     let mut link_broken = false;
+    // 用户按 Esc / 点悬浮条取消：丢弃这次结果，并撤销已实时打进去的预览文字
+    let mut cancelled = false;
 
     loop {
         tokio::select! {
@@ -344,6 +412,12 @@ async fn run_session(
                     break;
                 }
                 None => break,
+                // 取消本次录音：Esc 或悬浮条取消按钮
+                Some(Cmd::Cancel) => {
+                    log::log("取消本次录音（不发结束指令、丢弃识别结果）");
+                    cancelled = true;
+                    break;
+                }
                 // 已经在录音，重复的启动指令忽略
                 Some(Cmd::Start) | Some(Cmd::Test) => {}
                 // 启动阶段的子系统失败随时可能到（正常是刚开机那会儿）：
@@ -407,6 +481,25 @@ async fn run_session(
                 }
             } => break,
         }
+    }
+
+    // 用户取消：立刻收工，不进正常收尾（不取结果、不写剪贴板、不报错）。
+    // 已经实时打进去的预览文字要退格删掉，否则屏幕上会留下半句话。
+    if cancelled {
+        capture.stop();
+        drop(capture);
+        typer.cancel(foreground_window());
+        drop(client);
+        shared.update(|s| {
+            s.recording = false;
+            s.recognizing = false;
+            s.hint.clear();
+            s.error = None;
+            s.text.clear();
+            s.test_mode = false;
+        });
+        log::log("已取消本次录音（音频与结果已丢弃，连接直接释放）");
+        return;
     }
 
     // 收尾：先把麦克风停掉，再收干残留音频，最后发结束指令。
@@ -515,7 +608,7 @@ async fn run_session(
     // 还会把刚拿到的结果从界面上顶掉。
     while let Ok(cmd) = rx.try_recv() {
         match cmd {
-            Cmd::Start | Cmd::Stop => {
+            Cmd::Start | Cmd::Stop | Cmd::Cancel => {
                 log::log("收尾期间的按键已忽略（此时麦克风已释放，录不到内容）");
             }
             Cmd::Test => {
@@ -533,7 +626,7 @@ async fn run_session(
             // 等本次会话结束后启动一个录到 0 音频的"幽灵会话"，报一句
             // "没有识别到内容"，并且会把刚显示出来的这一句结果从界面上顶掉。
             cmd = rx.recv() => match cmd {
-                Some(Cmd::Start) | Some(Cmd::Stop) => {
+                Some(Cmd::Start) | Some(Cmd::Stop) | Some(Cmd::Cancel) => {
                     log::log("收尾期间的按键已忽略（此时麦克风已释放，录不到内容）");
                 }
                 Some(Cmd::Test) => {
@@ -608,6 +701,7 @@ async fn run_session(
         // 上一次的内容上，主人以为这次白说了
         s.last_result = text.clone();
         s.text = text.clone();
+        s.test_mode = false;
     });
 
     if let Some(e) = &asr_error {
@@ -998,6 +1092,22 @@ mod tests {
         assert!(
             !shared.snapshot().kept_on_clipboard,
             "开新会话时上一次的'留住了'必须退场，否则界面会拿旧结论说事"
+        );
+    }
+
+    /// 录音状态必须同步到一个无锁原子镜像：键盘钩子靠它判断「按 Esc 要不要取消」，
+    /// 钩子回调里绝不能抢 Mutex 锁。
+    #[test]
+    fn recording_flag_mirrors_state_for_the_hotkey_hook() {
+        let shared = Shared::new(egui::Context::default());
+        let flag = shared.recording_flag();
+        assert!(!flag.load(Ordering::Relaxed), "初始不该显示为正在录音");
+        shared.begin_session();
+        assert!(flag.load(Ordering::Relaxed), "开始会话后 Esc 才应该能取消");
+        shared.update(|s| s.recording = false);
+        assert!(
+            !flag.load(Ordering::Relaxed),
+            "录音结束后 Esc 必须恢复成普通按键放行"
         );
     }
 
