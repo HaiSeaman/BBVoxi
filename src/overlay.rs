@@ -5,14 +5,18 @@
 //! - **固定区域、绝不抖动**：宽高与各段尺寸按档位写死（左留白 18 → 波形 80~84
 //!   → 间距 14 → 时间 52~54 → 右留白 18）；音量只改变波形点的高度/亮度，
 //!   不改变容器宽度，也不会推动右侧时间。
-//! - **全圆角胶囊 + 粉彩霓虹**：窗口比可见胶囊四周多留 `glow` 像素，用 egui 原生
-//!   Mesh 画粉彩彩虹细边框与两层紧贴的柔光；Win32 `SetWindowRgn` 按「胶囊 + 光晕」
-//!   外轮廓裁成全圆角，四角不会露出直角方块。
+//! - **全圆角胶囊 + 粉彩霓虹**：窗口尺寸就等于可见胶囊，Win32 `SetWindowRgn` 按胶囊
+//!   圆角裁切外形，窗口里不存在胶囊以外的任何区域（以前为「光晕」多留一圈边距，
+//!   那一圈会露出主题底色，浅色主题下就是一圈白边）；粉彩彩虹细边框直接画在
+//!   胶囊内侧，不再画向外的光晕层。
 //! - **高清对齐**：文字与圆点坐标吸附到物理像素，等宽粉彩渐变时间数字加 1 物理像素
 //!   半粗；Per-Monitor V2 DPI 由 winit/eframe 在创建窗口前开启，整条 HUD 始终按
 //!   当前 DPI 以矢量/字形实时绘制，不做整条位图缩放。
 //! - **只有波形和时间**：没有状态文字、关闭按钮、麦克风图标或额外装饰；连接中/
-//!   识别中波形切为柔和粉彩呼吸，完成短暂提亮 0.25 秒，Esc 取消 0.18 秒快速淡出。
+//!   识别中波形切为柔和粉彩呼吸，识别完成直接隐藏（不做白色提亮/闪白），Esc 取消
+//!   0.18 秒快速淡出（只淡前景，不淡底色）。
+//! - **收尾帧不留空**：视口窗口要等主窗口注销后才会销毁（最多 100ms），这期间继续画
+//!   上一帧；空画面会被窗口清屏色（浅色主题下是纯白）铺满整个胶囊形状，造成退出闪白。
 //! - **音量来自音频回调**：`audio::start` 在原有回调里顺手算 RMS 写进原子值，
 //!   这里只做取值、平滑和绘制，不加锁、不做 FFT、不改音频采集链路；13 个圆点在
 //!   真实音量上叠加固定平滑包络与低幅相位波动，静音时压暗并收成小圆点。
@@ -26,7 +30,7 @@ use crate::session::Shared;
 use eframe::egui;
 use egui::epaint::{Mesh, Vertex};
 use egui::text::{LayoutJob, TextFormat};
-use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Sense, Vec2};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -48,12 +52,10 @@ fn viewport_id() -> egui::ViewportId {
 /// 总宽 `w` 严格等于这几项之和，录音过程中绝不随音量变化。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Metrics {
-    /// 可见胶囊主体宽度
+    /// 可见胶囊主体宽度（同时就是悬浮窗宽度）
     pub w: f32,
-    /// 可见胶囊主体高度（40~42，圆角半径 = 高度的一半）
+    /// 可见胶囊主体高度（40~42，同时就是悬浮窗高度；圆角半径 = 高度的一半）
     pub h: f32,
-    /// 窗口四周为霓虹光晕多留的边距
-    pub glow: f32,
     /// 左右内边距（两侧相等，18）
     pub pad: f32,
     /// 中间波形容器固定宽度（80~84）
@@ -72,25 +74,13 @@ pub struct Metrics {
     pub radius: f32,
 }
 
-impl Metrics {
-    /// 悬浮窗总宽度（胶囊 + 两侧光晕边距）
-    pub fn window_w(&self) -> f32 {
-        self.w + 2.0 * self.glow
-    }
-
-    /// 悬浮窗总高度（胶囊 + 上下光晕边距）
-    pub fn window_h(&self) -> f32 {
-        self.h + 2.0 * self.glow
-    }
-}
-
 pub fn metrics(size: OverlaySize) -> Metrics {
     // 三档都落在主人给的紧凑区间内：总宽 180~190、高 40~42。
     // 宽度 = 18 + wave_w + 14 + timer_w + 18；高度取整数避免整窗半像素发虚。
-    let (h, glow, wave_w, timer_w, font) = match size {
-        OverlaySize::Small => (40.0, 5.0, 80.0, 52.0, 16.0),
-        OverlaySize::Medium => (41.0, 6.0, 82.0, 53.0, 16.5),
-        OverlaySize::Large => (42.0, 7.0, 84.0, 54.0, 17.0),
+    let (h, wave_w, timer_w, font) = match size {
+        OverlaySize::Small => (40.0, 80.0, 52.0, 16.0),
+        OverlaySize::Medium => (41.0, 82.0, 53.0, 16.5),
+        OverlaySize::Large => (42.0, 84.0, 54.0, 17.0),
     };
     let pad = 18.0;
     let gap = 14.0;
@@ -98,7 +88,6 @@ pub fn metrics(size: OverlaySize) -> Metrics {
     Metrics {
         w,
         h,
-        glow,
         pad,
         wave_w,
         gap,
@@ -113,7 +102,7 @@ pub fn metrics(size: OverlaySize) -> Metrics {
 /// 两个视觉元素的几何坐标。全部从窗口矩形推导，左右内边距天然相等。
 #[derive(Debug, Clone, Copy)]
 struct Layout {
-    /// 可见胶囊主体矩形（窗口矩形四周内缩 glow）
+    /// 可见胶囊主体矩形（与窗口矩形完全重合，窗口不留额外边距）
     capsule: Rect,
     /// 两个元素共用的水平中线 y
     cy: f32,
@@ -124,8 +113,7 @@ struct Layout {
 }
 
 fn layout(m: &Metrics) -> Layout {
-    let win = Rect::from_min_size(Pos2::ZERO, Vec2::new(m.window_w(), m.window_h()));
-    let capsule = win.shrink(m.glow);
+    let capsule = Rect::from_min_size(Pos2::ZERO, Vec2::new(m.w, m.h));
     let cy = capsule.center().y;
     let wave_left = capsule.left() + m.pad;
     let timer_left = wave_left + m.wave_w + m.gap;
@@ -145,9 +133,6 @@ const DOT_D: f32 = 3.8;
 
 /// 圆点间距（按圆心距算 6px，满足 5~6px；13 个点总宽 3.8+12×6=75.8 ≤ 80）
 const DOT_PITCH: f32 = 6.0;
-
-/// 识别完成后短暂提亮的时长（秒）
-const FLASH_SECS: f32 = 0.25;
 
 /// Esc 取消后快速淡出的时长（秒）
 const FADE_SECS: f32 = 0.18;
@@ -177,7 +162,7 @@ fn wave_env(u: f32) -> f32 {
 
 /// 第 `i` 个波形点的高度（静音时收成圆点，最小高度 = 点径）。
 /// - 录音中：由真实麦克风音量 `level` 驱动，叠加上固定包络和低幅相位波动
-/// - 连接中/识别中/完成/淡出：切换为柔和的循环粉彩呼吸波
+/// - 连接中/识别中/淡出：切换为柔和的循环粉彩呼吸波
 fn wave_height(g: &WaveGeom, i: usize, level: f32, view: View, phase: f32) -> f32 {
     let u = i as f32 / (BAR_COUNT - 1) as f32;
     let env = wave_env(u);
@@ -187,10 +172,7 @@ fn wave_height(g: &WaveGeom, i: usize, level: f32, view: View, phase: f32) -> f3
             let wobble = 0.82 + 0.18 * (phase * 5.5 + i as f32 * 0.55).sin();
             g.max_h * base_amp * env * wobble
         }
-        View::Connecting
-        | View::Recognizing { .. }
-        | View::Done { .. }
-        | View::Fading { .. } => {
+        View::Connecting | View::Recognizing { .. } | View::Fading { .. } => {
             let env_wave = 0.50 + 0.50 * env;
             let travel = 0.5 + 0.5 * (i as f32 * 0.50 - phase * 3.0).sin();
             let amp = 0.18 + 0.42 * env_wave * travel;
@@ -198,28 +180,6 @@ fn wave_height(g: &WaveGeom, i: usize, level: f32, view: View, phase: f32) -> f3
         }
     };
     h.max(g.dot_d)
-}
-
-/// 七色彩虹色带（主人指定配色）：红 → 橙 → 黄 → 绿 → 青 → 蓝 → 紫
-const RAINBOW: [(u8, u8, u8); 7] = [
-    (0xFF, 0x3B, 0x72),
-    (0xFF, 0x96, 0x3D),
-    (0xFF, 0xE4, 0x4D),
-    (0x43, 0xEC, 0x8A),
-    (0x21, 0xE5, 0xE9),
-    (0x39, 0x8A, 0xFF),
-    (0xA5, 0x4E, 0xFF),
-];
-
-/// 完整彩虹渐变：`t = 0` 红，`t = 1` 紫，中间按相邻两色线性过渡。
-pub fn rainbow(t: f32) -> Color32 {
-    let last = (RAINBOW.len() - 1) as f32;
-    let t = t.clamp(0.0, 1.0) * last;
-    let i = (t.floor() as usize).min(RAINBOW.len() - 2);
-    let f = t - i as f32;
-    let (a, b) = (RAINBOW[i], RAINBOW[i + 1]);
-    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * f).round() as u8;
-    Color32::from_rgb(mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
 }
 
 /// HUD 粉彩霓虹彩虹（主人指定）：粉 → 杏 → 薄荷 → 青 → 蓝紫 → 淡紫
@@ -243,7 +203,7 @@ fn pastel(t: f32) -> Color32 {
     Color32::from_rgb(mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
 }
 
-/// 颜色向白色提亮（完成闪光 / 高亮时用），保持原透明度。
+/// 颜色向白色提亮（计时数字的粉彩微调），保持原透明度。
 fn brighten(c: Color32, amount: f32) -> Color32 {
     let k = amount.clamp(0.0, 1.0);
     if k <= 0.0 {
@@ -511,12 +471,12 @@ struct OverlayUi {
     frozen_elapsed: Option<Duration>,
     /// 最近一次录音/识别时的计时（Esc 取消快速淡出时保持最后的数字）
     last_elapsed: Duration,
-    /// 上一次采样时是否处于识别中（用来判断「识别完成」并播放短暂提亮）
+    /// 上一次采样时是否处于识别中（用来区分「识别完成」和「Esc 取消」）
     saw_recognizing: bool,
     /// 上一次采样时是否处于录音/连接中（用来判断 Esc 取消并快速淡出）
     saw_recording: bool,
-    /// 识别完成后开始提亮的时刻
-    finishing: Option<Instant>,
+    /// 上一次真正画出来的画面：视口注销前的收尾帧沿用这一帧，绝不画空画面露出清屏白
+    last: Option<Resolved>,
     /// Esc 取消后开始淡出的时刻
     fading: Option<Instant>,
 }
@@ -551,7 +511,7 @@ impl OverlayBridge {
                 last_elapsed: Duration::ZERO,
                 saw_recognizing: false,
                 saw_recording: false,
-                finishing: None,
+                last: None,
                 fading: None,
             })),
         }
@@ -617,10 +577,10 @@ impl OverlayBridge {
             }
         }
         // 圆角窗口区域：物理像素尺寸随 DPI/档位变化，变了才重设。
-        // 胶囊圆角 = 半高，窗口外轮廓（含光晕边距）也是同样的半高圆角。
+        // 窗口外形就是胶囊本身（圆角 = 半高），窗口里没有胶囊以外的区域。
         let pw = (w * ppp).round().max(1.0) as i32;
-        let ph = (m.window_h() * ppp).round().max(1.0) as i32;
-        let pr = ((m.radius + m.glow) * ppp).round().max(1.0) as i32;
+        let ph = (m.h * ppp).round().max(1.0) as i32;
+        let pr = (m.radius * ppp).round().max(1.0) as i32;
         let want_region = (pw, ph, pr);
         let need_region = self
             .ui
@@ -663,10 +623,10 @@ impl OverlayBridge {
 
     /// 当前这一帧应该画什么（`None` = 不显示悬浮条）。
     ///
-    /// 这里统一推进「冻结计时 / 识别完成后短暂提亮 / Esc 取消快速淡出」的状态：
+    /// 这里统一推进「冻结计时 / Esc 取消快速淡出」的状态：
     /// - 录音中：计时实时走；
     /// - 识别中：进入那一刻的计时被冻结保存（显示不跳数）；
-    /// - 识别完成（从识别中变为非活跃）：继续显示 `FLASH_SECS` 秒并逐渐变淡提亮；
+    /// - 识别完成（从识别中变为非活跃）：直接隐藏，不做任何白色提亮/闪光；
     /// - Esc 取消（录音直接变非活跃，没经过识别中）：`FADE_SECS` 秒内快速淡出后隐藏。
     fn resolve(&self) -> Option<Resolved> {
         let act = self.shared.activity();
@@ -674,7 +634,6 @@ impl OverlayBridge {
         let mut st = self.ui.lock().unwrap_or_else(|e| e.into_inner());
         let live = show && !act.test_mode && (act.recording || act.recognizing);
         if live {
-            st.finishing = None;
             st.fading = None;
             if act.recording {
                 st.frozen_elapsed = None;
@@ -704,7 +663,6 @@ impl OverlayBridge {
                 locked,
                 size,
                 view,
-                flash: 0.0,
                 fade: 1.0,
             });
         }
@@ -712,29 +670,12 @@ impl OverlayBridge {
         if act.test_mode || !show {
             st.saw_recognizing = false;
             st.saw_recording = false;
-            st.finishing = None;
             st.fading = None;
             return None;
         }
-        // 1) 识别完成：短暂提亮后隐藏
+        // 1) 识别完成：直接隐藏（不再有「完成闪光」阶段，避免退出时闪白）
         if st.saw_recognizing {
             st.saw_recognizing = false;
-            st.finishing = Some(Instant::now());
-        }
-        if let Some(t0) = st.finishing {
-            let t = t0.elapsed().as_secs_f32();
-            if t < FLASH_SECS {
-                return Some(Resolved {
-                    locked,
-                    size,
-                    view: View::Done {
-                        elapsed: st.last_elapsed,
-                    },
-                    flash: (1.0 - t / FLASH_SECS).clamp(0.0, 1.0),
-                    fade: 1.0,
-                });
-            }
-            st.finishing = None;
         }
         // 2) 录音/连接中直接被取消（Esc）：快速淡出，不闪亮
         if st.saw_recording {
@@ -750,7 +691,6 @@ impl OverlayBridge {
                     view: View::Fading {
                         elapsed: st.last_elapsed,
                     },
-                    flash: 0.0,
                     fade: (1.0 - t / FADE_SECS).clamp(0.0, 1.0),
                 });
             }
@@ -759,7 +699,7 @@ impl OverlayBridge {
         None
     }
 
-    /// 主程序每帧调用：录音/识别/完成反馈时注册悬浮视口，空闲时让 egui 自动关闭它。
+    /// 主程序每帧调用：录音/识别时注册悬浮视口，空闲时让 egui 自动关闭它。
     pub fn frame(&self, ctx: &egui::Context) {
         let saved_pos = self.config_parts().3;
         let Some(res) = self.resolve() else {
@@ -778,7 +718,7 @@ impl OverlayBridge {
                 st.last_elapsed = Duration::ZERO;
                 st.saw_recognizing = false;
                 st.saw_recording = false;
-                st.finishing = None;
+                st.last = None;
                 st.fading = None;
                 (was_dragging, pos)
             };
@@ -792,7 +732,7 @@ impl OverlayBridge {
         };
 
         let m = metrics(res.size);
-        let window_size = [m.window_w(), m.window_h()];
+        let window_size = [m.w, m.h];
         let ppp = ctx.pixels_per_point().max(0.5);
         let work = work_area(ppp);
         let mut st = self.ui.lock().unwrap_or_else(|e| e.into_inner());
@@ -810,11 +750,12 @@ impl OverlayBridge {
             None => default_position(window_size, work),
         };
         st.pos = Some(pos);
+        st.last = Some(res);
         drop(st);
 
         // 注意：这里固定不设置 with_mouse_passthrough —— 穿透状态由
         // `sync_window_style` 自己改 Win32 扩展样式维护（原因见那里）。
-        // 识别中/完成反馈不需要任何鼠标交互，也一并设成穿透，避免挡住底下窗口的点击。
+        // 识别中/淡出不需要任何鼠标交互，也一并设成穿透，避免挡住底下窗口的点击。
         let builder = egui::ViewportBuilder::default()
             .with_title(OVERLAY_TITLE)
             .with_decorations(false)
@@ -836,24 +777,46 @@ impl OverlayBridge {
     }
 
     /// 视口回调：画胶囊、处理拖动。
+    ///
+    /// 视口注销前的收尾帧（`resolve()` 返回 `None`）绝不能什么都不画：空的窗口帧会被
+    /// 清屏色铺满整个胶囊形状——浅色主题下清屏色是纯白，退出瞬间就会闪一下白块。
+    /// 这时沿用上一帧 `last` 继续画；等主窗口下一次 `frame()`（最多 100ms）注销视口，
+    /// 窗口自然销毁。
     fn paint(&self, ui: &mut egui::Ui) {
-        let Some(res) = self.resolve() else {
-            return;
+        let live = self.resolve();
+        let closing = live.is_none();
+        let res = match live {
+            Some(res) => {
+                self.ui.lock().unwrap_or_else(|e| e.into_inner()).last = Some(res);
+                res
+            }
+            None => {
+                let last = self.ui.lock().unwrap_or_else(|e| e.into_inner()).last;
+                match last {
+                    Some(last) => last,
+                    None => {
+                        // 理论上到不了这里（视口存在就说明画过）；保险起见铺满深色底，绝不露白
+                        let (_, _, size, _) = self.config_parts();
+                        let m = metrics(size);
+                        let win = Rect::from_min_size(Pos2::ZERO, Vec2::new(m.w, m.h));
+                        ui.painter()
+                            .with_clip_rect(win)
+                            .rect_filled(win.expand(2.0), CornerRadius::ZERO, BG_COLOR);
+                        return;
+                    }
+                }
+            }
         };
         let m = metrics(res.size);
         // 首个绘制帧窗口已经存在，立刻接管扩展样式与圆角区域
         self.sync_window_style(
             res.passthrough(),
-            m.window_w(),
+            m.w,
             &m,
             ui.ctx().pixels_per_point().max(0.5),
         );
-        let win_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(m.window_w(), m.window_h()));
-        let mut painter = ui.painter().with_clip_rect(win_rect);
-        // Esc 取消后的快速淡出：整条 HUD 一起淡出，不改变布局尺寸
-        if res.fade < 1.0 {
-            painter.set_opacity(res.fade.clamp(0.0, 1.0));
-        }
+        let win_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(m.w, m.h));
+        let painter = ui.painter().with_clip_rect(win_rect);
 
         // —— 音量平滑与动画相位 ——
         let now = Instant::now();
@@ -880,11 +843,11 @@ impl OverlayBridge {
             st.last_tick = Some(now);
         }
 
-        // 画面只取决于尺寸、音量、相位和当前状态（见 `draw_pill`）
-        draw_pill(&painter, &m, level, phase, res.view, res.flash);
+        // 画面只取决于尺寸、音量、相位、当前状态和淡出系数（见 `draw_pill`）
+        draw_pill(&painter, &m, level, phase, res.view, res.fade);
 
-        // —— 拖动（未锁定且非识别中/完成反馈时整条胶囊都能拖）——
-        if !res.passthrough() {
+        // —— 拖动（未锁定且非识别中/淡出时整条胶囊都能拖）——
+        if !closing && !res.passthrough() {
             let pill = win_rect;
             let hover = ui.input(|i| i.pointer.hover_pos());
             let drag_resp = ui.interact(pill, ui.id().with("overlay_drag"), Sense::hover());
@@ -925,7 +888,7 @@ impl OverlayBridge {
                         let old = st.pos.unwrap_or(viewport_pos);
                         let new = clamp_position(
                             [old[0] + dx, old[1] + dy],
-                            [m.window_w(), m.window_h()],
+                            [m.w, m.h],
                             work,
                         );
                         st.pos = Some(new);
@@ -942,8 +905,11 @@ impl OverlayBridge {
             }
         }
 
-        // 约 30fps 重绘：只在悬浮条存活期间（录音/识别/完成反馈）才有这个开销
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        // 约 30fps 重绘：只在悬浮条存活期间（录音/识别/淡出）才有这个开销；
+        // 收尾帧不主动请求重绘，等主窗口下一帧注销视口
+        if !closing {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        }
     }
 }
 
@@ -953,20 +919,15 @@ struct Resolved {
     locked: bool,
     size: OverlaySize,
     view: View,
-    /// 完成反馈的提亮强度（1 = 最亮，0 = 无）
-    flash: f32,
     /// 整体透明度（1 = 正常显示；Esc 取消后从 1 快速降到 0）
     fade: f32,
 }
 
 impl Resolved {
-    /// 识别中/完成反馈/淡出时鼠标穿透；录音/连接中未锁定时可拖动
+    /// 识别中/淡出时鼠标穿透；录音/连接中未锁定时可拖动
     fn passthrough(&self) -> bool {
         self.locked
-            || matches!(
-                self.view,
-                View::Recognizing { .. } | View::Done { .. } | View::Fading { .. }
-            )
+            || matches!(self.view, View::Recognizing { .. } | View::Fading { .. })
     }
 }
 
@@ -979,8 +940,6 @@ enum View {
     Recording { elapsed: Duration },
     /// 松手等识别结果：计时冻结 + 柔和呼吸波
     Recognizing { elapsed: Duration },
-    /// 识别完成后的短暂提亮反馈
-    Done { elapsed: Duration },
     /// Esc 取消后的快速淡出
     Fading { elapsed: Duration },
 }
@@ -991,7 +950,6 @@ impl View {
             View::Connecting => Duration::ZERO,
             View::Recording { elapsed }
             | View::Recognizing { elapsed }
-            | View::Done { elapsed }
             | View::Fading { elapsed } => elapsed,
         }
     }
@@ -1144,48 +1102,31 @@ fn capsule_outline(rect: Rect, radius: f32, arc_segs: usize, line_segs: usize) -
     out
 }
 
-/// 画胶囊外边框：多层低透明光晕 + 粉彩彩虹渐变细边框
-fn draw_capsule_border(
-    painter: &egui::Painter,
-    capsule: Rect,
-    m: &Metrics,
-    phase: f32,
-    flash: f32,
-) {
-    // 采样点加密一点，曲线边缘更顺滑；光晕层收窄、边框加亮，避免“糊一圈”
-    let outline = capsule_outline(capsule, m.radius, 30, 14);
-    let stroke_w = (m.h * 0.030).clamp(1.6, 2.0);
-    let pulse = 0.90 + 0.10 * (phase * 2.2).sin();
-    let glow_k = pulse * (0.75 + 0.55 * flash);
+/// 粉彩边框的线宽（逻辑像素）
+fn border_stroke_w(m: &Metrics) -> f32 {
+    (m.h * 0.030).clamp(1.6, 2.0)
+}
 
-    // 两层紧贴边框的柔光（越宽越淡），不再用大片低透明把边缘糊掉
-    for (extra, k) in [(m.glow * 0.9, 0.14), (m.glow * 0.4, 0.22)] {
-        let w = (stroke_w + extra).max(1.0);
-        let pts: Vec<(Pos2, Color32)> = outline
-            .iter()
-            .map(|(p, t)| (*p, border_rgba(*t, k * glow_k)))
-            .collect();
-        gradient_stroke(painter, &pts, w, true);
-    }
-    // 彩虹渐变细边框本体（高透明度、颜色更饱和）
+/// 粉彩边框往胶囊内侧缩进的量：保证整条描边（含边缘半像素）都落在窗口圆角区域里，
+/// 不会被 Win32 区域裁掉一半，也不会露出区域外的清屏底色。
+fn border_inset(m: &Metrics) -> f32 {
+    border_stroke_w(m) * 0.5 + 0.75
+}
+
+/// 画胶囊彩色边框：单层粉彩彩虹渐变细边框，整条画在胶囊内侧。
+/// 不再画向外的光晕/柔光层，也不留顶部白色高光线——窗口之外没有任何边距可画。
+fn draw_capsule_border(painter: &egui::Painter, capsule: Rect, m: &Metrics, phase: f32) {
+    let stroke_w = border_stroke_w(m);
+    let inset = border_inset(m);
+    let rect = capsule.shrink(inset);
+    // 采样点加密一点，曲线边缘更顺滑
+    let outline = capsule_outline(rect, (m.radius - inset).max(0.0), 30, 14);
+    let pulse = 0.90 + 0.10 * (phase * 2.2).sin();
     let pts: Vec<(Pos2, Color32)> = outline
         .iter()
         .map(|(p, t)| (*p, border_rgba(*t, (0.96 + 0.04 * pulse).min(1.0))))
         .collect();
     gradient_stroke(painter, &pts, stroke_w, true);
-
-    // 顶部一条细高光，做出玻璃边缘的锐利质感
-    let hx0 = capsule.left() + m.radius * 0.65;
-    let hx1 = capsule.right() - m.radius * 0.65;
-    if hx1 > hx0 {
-        painter.line_segment(
-            [
-                Pos2::new(hx0, capsule.top() + 1.2),
-                Pos2::new(hx1, capsule.top() + 1.2),
-            ],
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
-        );
-    }
 }
 
 /// 中间粉彩音频波形：固定宽度容器内 13 个圆点/圆角短柱。
@@ -1197,12 +1138,10 @@ fn draw_wave(
     level: f32,
     phase: f32,
     view: View,
-    flash: f32,
 ) {
     let g = wave_geom(m, l);
     let ppp = painter.pixels_per_point().max(0.5);
     let snap = |v: f32| (v * ppp).round() / ppp;
-    let glow_k = 1.0 + flash * 1.2;
     let quiet = if matches!(view, View::Recording { .. }) {
         1.0 - (level / 0.12).clamp(0.0, 1.0)
     } else {
@@ -1217,8 +1156,7 @@ fn draw_wave(
         let w = snap(g.dot_d).max(2.0 / ppp);
         let hh = snap(h.max(g.dot_d)).max(w);
         let center = Pos2::new(snap(cx), snap(l.cy));
-        let c = brighten(pastel(u), flash * 0.40);
-        let [r, gr, b, _] = c.to_srgba_unmultiplied();
+        let [r, gr, b, _] = pastel(u).to_srgba_unmultiplied();
         let radius_u8 = (w * 0.5).round().clamp(1.0, 255.0) as u8;
 
         // 发光只垫在底层、alpha 低、半径小，不盖住圆点本体
@@ -1230,7 +1168,7 @@ fn draw_wave(
                 r,
                 gr,
                 b,
-                (18.0 * glow_k * dim).round().clamp(0.0, 255.0) as u8,
+                (18.0 * dim).round().clamp(0.0, 255.0) as u8,
             ),
         );
         let core = Rect::from_center_size(center, Vec2::new(w, hh));
@@ -1248,13 +1186,7 @@ fn draw_wave(
 }
 
 /// 时间文字的粉彩微渐变排版：数字明亮，冒号略降透明度；带 0.5px 字距。
-fn timer_job(
-    text: &str,
-    font: &FontId,
-    tracking: f32,
-    alpha_scale: f32,
-    flash: f32,
-) -> LayoutJob {
+fn timer_job(text: &str, font: &FontId, tracking: f32, alpha_scale: f32) -> LayoutJob {
     let n = text.chars().count();
     let mut job = LayoutJob::default();
     for (i, ch) in text.chars().enumerate() {
@@ -1264,7 +1196,7 @@ fn timer_job(
         } else {
             0.5
         };
-        let base = brighten(pastel(t), 0.14 + flash * 0.35);
+        let base = brighten(pastel(t), 0.14);
         let [r, g, b, _] = base.to_srgba_unmultiplied();
         let a = if ch == ':' { 0.68 } else { 1.0 } * alpha_scale;
         job.append(
@@ -1293,13 +1225,12 @@ fn draw_timer(
     m: &Metrics,
     center: Pos2,
     elapsed: Duration,
-    flash: f32,
     quiet: f32,
 ) {
     let text = format_clock(elapsed.as_secs());
     let font = FontId::monospace(m.font);
     let alpha_scale = (1.0 - 0.38 * quiet).clamp(0.0, 1.0);
-    let galley = painter.layout_job(timer_job(&text, &font, m.tracking, alpha_scale, flash));
+    let galley = painter.layout_job(timer_job(&text, &font, m.tracking, alpha_scale));
     let ppp = painter.pixels_per_point().max(0.5);
     let snap = |v: f32| (v * ppp).round() / ppp;
     // 半粗：向右叠 1 个物理像素（保持锐利，不用亚像素叠画）
@@ -1312,25 +1243,24 @@ fn draw_timer(
     painter.galley(pos + Vec2::new(bold_px, 0.0), galley, Color32::WHITE);
 }
 
-/// 画整条悬浮条的画面。只依赖尺寸、音量、相位和当前画面，不碰窗口、配置与会话，
+/// 画整条悬浮条的画面。只依赖尺寸、音量、相位、当前画面和淡出系数，不碰窗口、配置与会话，
 /// 所以摆位与配色可以单独验证。
-fn draw_pill(painter: &egui::Painter, m: &Metrics, level: f32, phase: f32, view: View, flash: f32) {
+fn draw_pill(painter: &egui::Painter, m: &Metrics, level: f32, phase: f32, view: View, fade: f32) {
     let l = layout(m);
     let capsule = l.capsule;
-    let radius = CornerRadius::same(m.radius.round().clamp(1.0, 255.0) as u8);
 
-    // 深蓝黑胶囊主体
-    painter.rect_filled(capsule, radius, BG_COLOR);
-    // 粉彩彩虹细边框 + 轻微外发光（发光只在边框底层）
-    draw_capsule_border(painter, capsule, m, phase, flash);
-    // 完成瞬间的整体柔光
-    if flash > 0.0 {
-        painter.rect_filled(
-            capsule,
-            radius,
-            Color32::from_rgba_unmultiplied(255, 255, 255, (flash * 22.0).round() as u8),
-        );
-    }
+    // 深蓝黑胶囊主体：把整个窗口铺满并向外多画 2px，由 painter 的窗口裁剪切回，
+    // 避免贴边抗锯齿像素和清屏底色（浅色主题下是白色）混出一条浅边。
+    painter.rect_filled(capsule.expand(2.0), CornerRadius::ZERO, BG_COLOR);
+
+    // 前景（边框/波形/时间）统一走一份淡出系数：Esc 取消时只淡内容、不淡底色。
+    // 窗口实际并不透明（清屏底色就是主题底色），连底色一起降透明度会在浅色主题下
+    // 越淡越白，看起来像闪了一下白光。
+    let mut fg = painter.clone();
+    fg.set_opacity(fade.clamp(0.0, 1.0));
+
+    // 粉彩彩虹细边框（整条画在胶囊内侧）
+    draw_capsule_border(&fg, capsule, m, phase);
 
     // 静音/音量过小：波形压暗、时间变淡（只调亮度和透明度，不改任何布局尺寸）
     let quiet = if matches!(view, View::Recording { .. }) {
@@ -1340,8 +1270,8 @@ fn draw_pill(painter: &egui::Painter, m: &Metrics, level: f32, phase: f32, view:
     };
 
     // 两个视觉元素：左侧粉彩波形（固定宽 80~84）+ 右侧粉彩时间（固定宽 52~54）
-    draw_wave(painter, m, &l, level, phase, view, flash);
-    draw_timer(painter, m, l.timer_center, view.elapsed(), flash, quiet);
+    draw_wave(&fg, m, &l, level, phase, view);
+    draw_timer(&fg, m, l.timer_center, view.elapsed(), quiet);
 }
 
 /// 设置页用的三档文字
@@ -1401,7 +1331,6 @@ mod tests {
                 "总宽必须等于各固定区域之和"
             );
             assert!(x.bar_max_h <= x.h - 14.0, "波形顶到最高时上下都有留白");
-            assert!(x.window_w() > x.w && x.window_h() > x.h, "窗口要多留光晕边距");
         }
         assert!(s.w < m.w && m.w < l.w);
         assert!(s.h < m.h && m.h < l.h);
@@ -1428,11 +1357,13 @@ mod tests {
             let m = metrics(size);
             let l = layout(&m);
             let eps = 1e-3;
-            // 胶囊外轮廓四周光晕边距一致
-            assert!((l.capsule.left() - m.glow).abs() < eps);
-            assert!((l.capsule.top() - m.glow).abs() < eps);
-            assert!((m.window_w() - l.capsule.right() - m.glow).abs() < eps);
-            assert!((m.window_h() - l.capsule.bottom() - m.glow).abs() < eps);
+            // 窗口尺寸就等于胶囊：窗口里没有任何胶囊以外的区域（不再留光晕边距）
+            assert!(l.capsule.left().abs() < eps);
+            assert!(l.capsule.top().abs() < eps);
+            assert!((l.capsule.right() - m.w).abs() < eps);
+            assert!((l.capsule.bottom() - m.h).abs() < eps);
+            assert!((l.capsule.width() - m.w).abs() < eps);
+            assert!((l.capsule.height() - m.h).abs() < eps);
             // 左内边距 18、波形容器宽度固定、间距 14、时间容器宽度固定、右内边距 18
             let wave_left = l.capsule.left() + m.pad;
             let timer_left = wave_left + m.wave_w + m.gap;
@@ -1442,7 +1373,34 @@ mod tests {
             // 两个区域中心都在同一条水平中线上，上下留白相等
             assert!((l.timer_center.y - l.cy).abs() < eps);
             assert!((l.cy - l.capsule.center().y).abs() < eps);
-            assert!((l.capsule.top() - m.glow).abs() < eps);
+        }
+    }
+
+    /// 彩色边框必须整条落在胶囊内侧：既不能被窗口圆角区域裁掉，也不能越出窗口
+    #[test]
+    fn border_stays_fully_inside_capsule() {
+        for size in all_sizes() {
+            let m = metrics(size);
+            let w = border_stroke_w(&m);
+            let inset = border_inset(&m);
+            assert!(
+                inset - w * 0.5 >= 0.5,
+                "{size:?} 边框外沿离窗口边缘至少留 0.5px 余量"
+            );
+            assert!(
+                inset + w * 0.5 < m.radius,
+                "{size:?} 边框内沿不能越过半高圆角的圆心"
+            );
+            let capsule = layout(&m).capsule;
+            let rect = capsule.shrink(inset);
+            let outline = capsule_outline(rect, (m.radius - inset).max(0.0), 30, 14);
+            let half = w * 0.5;
+            for (p, _) in &outline {
+                assert!(p.x - half >= capsule.left() - 1e-3, "{size:?} 边框越出左侧");
+                assert!(p.x + half <= capsule.right() + 1e-3, "{size:?} 边框越出右侧");
+                assert!(p.y - half >= capsule.top() - 1e-3, "{size:?} 边框越出上侧");
+                assert!(p.y + half <= capsule.bottom() + 1e-3, "{size:?} 边框越出下侧");
+            }
         }
     }
 
@@ -1535,28 +1493,10 @@ mod tests {
         assert_eq!(pastel(7.0), pastel(1.0));
     }
 
-    /// 主界面仍在用的七色彩虹色带不能被 HUD 的粉彩改动影响
-    #[test]
-    fn rainbow_keeps_the_seven_stops_for_main_ui() {
-        let expected = [
-            (0xFF, 0x3B, 0x72),
-            (0xFF, 0x96, 0x3D),
-            (0xFF, 0xE4, 0x4D),
-            (0x43, 0xEC, 0x8A),
-            (0x21, 0xE5, 0xE9),
-            (0x39, 0x8A, 0xFF),
-            (0xA5, 0x4E, 0xFF),
-        ];
-        for (i, (r, g, b)) in expected.iter().enumerate() {
-            let t = i as f32 / (expected.len() - 1) as f32;
-            assert_eq!(rainbow(t), Color32::from_rgb(*r, *g, *b));
-        }
-    }
-
     /// 时间文字：粉彩微渐变（非纯白）、冒号更透明、五位计时放得进固定宽容器
     #[test]
     fn timer_text_is_pastel_and_fits_fixed_container() {
-        let job = timer_job("00:00", &FontId::monospace(16.0), 0.5, 1.0, 0.0);
+        let job = timer_job("00:00", &FontId::monospace(16.0), 0.5, 1.0);
         let colors: Vec<Color32> = job.sections.iter().map(|s| s.format.color).collect();
         assert_eq!(colors.len(), 5);
         assert_ne!(
@@ -1583,7 +1523,7 @@ mod tests {
             let m = metrics(size);
             let font = FontId::monospace(m.font);
             let width = ctx.fonts_mut(|f| {
-                f.layout_job(timer_job("00:00", &font, m.tracking, 1.0, 0.0))
+                f.layout_job(timer_job("00:00", &font, m.tracking, 1.0))
                     .size()
                     .x
             });
@@ -1628,9 +1568,9 @@ mod tests {
         }
     }
 
-    /// 所有档位、所有状态、带/不带完成闪光都实际绘制一遍，不能 panic
+    /// 所有档位、所有状态、带/不带淡出都实际绘制一遍，不能 panic
     #[test]
-    fn draw_pill_runs_for_every_size_view_and_flash() {
+    fn draw_pill_runs_for_every_size_view_and_fade() {
         let ctx = egui::Context::default();
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 200.0))),
@@ -1640,39 +1580,91 @@ mod tests {
             let painter = ui.painter();
             for size in all_sizes() {
                 let m = metrics(size);
-                for (view, flash) in [
-                    (View::Connecting, 0.0),
-                    (
-                        View::Recording {
-                            elapsed: Duration::from_secs(65),
-                        },
-                        0.0,
-                    ),
-                    (
-                        View::Recognizing {
-                            elapsed: Duration::from_secs(5),
-                        },
-                        0.0,
-                    ),
-                    (
-                        View::Done {
-                            elapsed: Duration::from_secs(5),
-                        },
-                        0.5,
-                    ),
-                    (
-                        View::Fading {
-                            elapsed: Duration::from_secs(5),
-                        },
-                        0.0,
-                    ),
+                for view in [
+                    View::Connecting,
+                    View::Recording {
+                        elapsed: Duration::from_secs(65),
+                    },
+                    View::Recognizing {
+                        elapsed: Duration::from_secs(5),
+                    },
+                    View::Fading {
+                        elapsed: Duration::from_secs(5),
+                    },
                 ] {
-                    draw_pill(painter, &m, 0.6, 1.3, view, flash);
-                    draw_pill(painter, &m, 0.0, 1.3, view, flash);
+                    draw_pill(painter, &m, 0.6, 1.3, view, 1.0);
+                    draw_pill(painter, &m, 0.0, 1.3, view, 0.4);
                 }
             }
         });
         assert!(!output.shapes.is_empty(), "应该画出胶囊、边框、波形与时间");
+    }
+
+    /// 识别完成：直接隐藏，不再有白色「完成提亮/闪光」阶段
+    #[test]
+    fn recognition_completion_hides_without_white_flash_phase() {
+        let ctx = egui::Context::default();
+        let shared = Arc::new(Shared::new(ctx));
+        let cfg = Arc::new(Mutex::new(Config::default()));
+        let bridge = OverlayBridge::new(shared.clone(), cfg);
+
+        shared.update(|s| {
+            s.recording = false;
+            s.recognizing = true;
+            s.started = Some(Instant::now());
+        });
+        let r = bridge.resolve().expect("识别中应显示");
+        assert!(matches!(r.view, View::Recognizing { .. }));
+
+        shared.update(|s| s.recognizing = false);
+        assert!(
+            bridge.resolve().is_none(),
+            "识别结束应立即隐藏，不能再有白色的完成提亮阶段"
+        );
+    }
+
+    /// 收尾帧（resolve 已返回 None、主窗口尚未注销视口的这段窗口期）不能画空画面：
+    /// 空帧会被窗口清屏色（浅色主题下是纯白）铺满整个胶囊形状，退出瞬间闪白。
+    #[test]
+    fn closing_frame_never_leaves_blank_white_canvas() {
+        let ctx = egui::Context::default();
+        let shared = Arc::new(Shared::new(ctx.clone()));
+        let cfg = Arc::new(Mutex::new(Config::default()));
+        let bridge = OverlayBridge::new(shared.clone(), cfg);
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 100.0))),
+            ..Default::default()
+        };
+        let has_dark_backdrop = |out: &egui::FullOutput| -> bool {
+            out.shapes.iter().any(|cs| match &cs.shape {
+                egui::Shape::Rect(r) => {
+                    r.fill == BG_COLOR && r.rect.width() >= 180.0 && r.rect.height() >= 40.0
+                }
+                _ => false,
+            })
+        };
+
+        // 第一帧：识别中，正常画出胶囊（paint 内部会记下最后一帧）
+        shared.update(|s| {
+            s.recognizing = true;
+            s.started = Some(Instant::now());
+        });
+        let first = ctx.run_ui(input(), |ui| bridge.paint(ui));
+        assert!(has_dark_backdrop(&first), "识别中应铺出深色胶囊底");
+
+        // 第二帧：识别已结束（resolve 返回 None），但视口还没被主窗口注销：
+        // 这一帧必须继续画上一帧，绝不能空画面露出清屏白
+        shared.update(|s| s.recognizing = false);
+        let closing = ctx.run_ui(input(), |ui| bridge.paint(ui));
+        assert!(
+            has_dark_backdrop(&closing),
+            "收尾帧必须仍铺满深色胶囊底，不能是会被清屏白填满的空帧"
+        );
+
+        // 连上一帧都没有的极端情况（窗口刚建好就要求隐藏）：也要铺深色底兜底
+        let bare = OverlayBridge::new(shared.clone(), Arc::new(Mutex::new(Config::default())));
+        let empty = ctx.run_ui(input(), |ui| bare.paint(ui));
+        assert!(has_dark_backdrop(&empty), "没有上一帧时也要铺深色底兜底");
     }
 
     /// Esc 取消（录音直接变非活跃）：先快速淡出再隐藏，而不是硬切消失

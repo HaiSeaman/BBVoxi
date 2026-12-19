@@ -598,21 +598,30 @@ fn backup_unreadable(file: &std::path::Path, why: &str) {
 pub(crate) fn normalize_imported(mut cfg: Config) -> Config {
     let _ = clamp_sound_volume(&mut cfg);
     let _ = migrate(&mut cfg);
-    for field in [
-        &mut cfg.qwen.base_url,
-        &mut cfg.tencent.base_url,
-        &mut cfg.tencent.model,
-        &mut cfg.doubao.resource_id,
-    ] {
-        let trimmed = field.trim();
-        if trimmed.len() != field.len() {
-            *field = trimmed.to_string();
-        }
-    }
+    cfg.trim_text_fields();
     cfg
 }
 
 impl Config {
+    /// 去掉接口地址 / 模型名 / 资源 ID 的首尾空白。
+    ///
+    /// 粘贴进来的这些字段常带空格或换行：校验时会被忽略（照样放行），实际建连却用原串
+    /// → 报"非法接口地址"或 404。界面点保存和导入备份都走这一处，口径保持一致。
+    pub fn trim_text_fields(&mut self) {
+        for field in [
+            &mut self.qwen.base_url,
+            &mut self.qwen.model,
+            &mut self.tencent.base_url,
+            &mut self.tencent.model,
+            &mut self.doubao.resource_id,
+        ] {
+            let trimmed = field.trim();
+            if trimmed.len() != field.len() {
+                *field = trimmed.to_string();
+            }
+        }
+    }
+
     pub fn save(&self) -> Result<()> {
         self.save_to(&dir()?.join("config.json"))
     }
@@ -705,6 +714,24 @@ mod tests {
         assert_eq!(cfg.tencent.model, TENCENT_MODEL);
         assert_eq!(cfg.tencent.base_url, TENCENT_URL);
         assert_eq!(TENCENT_MODEL, "hy-asr-3.0");
+    }
+
+    /// 粘贴进来的地址/模型名常带首尾空白：保存与导入备份都要去掉（含千问模型名，
+    /// 以前列表里漏了它，导入备份时千问模型名带着空格落盘）。
+    #[test]
+    fn trim_text_fields_trims_endpoints_models_and_resource_id() {
+        let mut cfg = Config::default();
+        cfg.qwen.base_url = " wss://dash.example/ws \n".into();
+        cfg.qwen.model = "  qwen-audio-3.1-asr-flash-message ".into();
+        cfg.tencent.base_url = " https://tc.example/api ".into();
+        cfg.tencent.model = " hy-asr-3.0 ".into();
+        cfg.doubao.resource_id = " vol.seedasr.sauc.duration ".into();
+        let normalized = normalize_imported(cfg);
+        assert_eq!(normalized.qwen.base_url, "wss://dash.example/ws");
+        assert_eq!(normalized.qwen.model, "qwen-audio-3.1-asr-flash-message");
+        assert_eq!(normalized.tencent.base_url, "https://tc.example/api");
+        assert_eq!(normalized.tencent.model, "hy-asr-3.0");
+        assert_eq!(normalized.doubao.resource_id, "vol.seedasr.sauc.duration");
     }
 
     /// 主题字段对老配置文件必须是纯增量：文件里没有这一项就落回「跟随系统」，

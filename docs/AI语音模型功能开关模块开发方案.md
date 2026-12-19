@@ -840,3 +840,26 @@ HMAC-SHA1 签名；而 **腾讯云 TokenHub 大模型服务平台**的语音识�
 - `cargo clippy --all-targets` 零警告；`cargo build --release` 成功（rustc 1.97.1 / cargo 1.97.1）。
 - 发布产物：`dist\BBVoxi-1.6.2.exe`，9,049,600 字节，SHA-256 `6CFF06E17B0FCE518AD87FE93039ADE54300929C5A268145542DB06AC237DA2A`。
 - 详见 [统计与历史记录实现报告-v1.6.2.md](./统计与历史记录实现报告-v1.6.2.md) 与 [RELEASE_v1.6.2.md](./RELEASE_v1.6.2.md)。
+
+---
+
+## 十五、v1.6.5 补充：界面精修、悬浮条去白边/去闪白与未保存提醒（2026-12-20，当前实现）
+
+### 15.1 模型相关结论：无任何 ASR 参数变化
+
+- 千问 / 豆包 / 腾讯 TokenHub 的请求参数、鉴权方式、端点、模型开关与默认模型均保持 1.6.0～1.6.4 现状；`src/asr/` 本版无任何改动。
+- 配置结构未改（配置版本仍为 `3`）；唯一涉及配置文本的处理是保存与导入备份统一 `Config::trim_text_fields()` 去掉接口地址、模型名（含此前漏掉的 `qwen.model`）、资源 ID 的首尾空白，不改变参数语义。
+
+### 15.2 本版改动摘要
+
+- **悬浮条**（`src/overlay.rs`）：窗口尺寸改为可见胶囊本身（去掉外发光留边与外部光效，只留单层内缩粉彩边框，修复浅色主题白色半透明围边）；删除完成提亮阶段（`Done`/`FLASH_SECS`/`flash`），识别完成直接隐藏；`last: Option<Resolved>` 收尾帧沿用上一帧/深色底兜底，修复退出闪白；Esc 取消 0.18s 淡出只淡前景内容。
+- **主界面视觉与对齐**（`src/ui.rs`）：主按钮与开启开关由彩虹渐变改回深紫色（`Palette.primary` 浅色 `#5B21B6` / 深色 `#7A50EE`）；提示音音量条改回原生 `Slider`（浅色轨道 + 主色实心进度 + 描边手柄）+ 固定宽 48px 右对齐百分比文字；删除整套彩虹纹理与 `overlay::rainbow`；删除全部 ⓘ 提示图标、`TIP_*` 与右侧提示列，`form_row` 改为「标签列 56 + 控件列铺满到卡片右边」，API Key 的「显示/隐藏」按钮内嵌输入框内部右侧，全部控件右边缘对齐卡片内容区。
+- **未保存提醒**：状态胶囊 `pill_state` 新增 `unsaved` 参数（优先级：录音中/识别中/出错了 → 改键中 → 未配置 → 未保存 → 有提示 → 就绪）；`has_unsaved_changes` 计入标签输入框未提交的半截文字（`DictionaryTagInput::has_pending()`，`src/tag_input.rs`）。
+- **审查修复**：`dismiss_transient_dialogs()` 补充清理 `confirm_close` / `restart_block`；`Config::trim_text_fields()` 统一保存与导入去空白（`src/config.rs`）；删除未使用的 `Palette.on_accent` 并修正过时注释（`src/main.rs` 等）。
+
+### 15.3 测试与产物（v1.6.5）
+
+- 单元测试 **354 通过 / 0 失败 / 8 ignored**（较 1.6.4 的 349 条净增 5 条：悬浮条收尾帧/完成直接隐藏、深紫+正常滑条、无 ⓘ 且全页对齐、内嵌显示按钮 headless 点击、未保存胶囊 580/520 宽等）。
+- `cargo clippy --all-targets -- -D warnings` 零警告；`cargo build --release` 成功（rustc 1.97.1）。
+- 发布产物：`dist\BBVoxi-1.6.5.exe`，9,130,496 字节，SHA-256 `56E935653C0FE5A27EAA597A451CF8E5DD89912D19D009A2F9ED047B3AA6A7DA`。
+- 详见 [RELEASE_v1.6.5.md](./RELEASE_v1.6.5.md) 与 [界面优化与悬浮条闪白修复实现报告-v1.6.5.md](./界面优化与悬浮条闪白修复实现报告-v1.6.5.md)。

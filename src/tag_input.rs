@@ -114,6 +114,15 @@ impl DictionaryTagInput {
         self.push_words(&cur)
     }
 
+    /// 输入框里是否还有没按逗号/回车提交的待定文字。
+    ///
+    /// 设置界面判断「有改动还没保存」时要算上它：只打了半截词（还没失焦提交）
+    /// 时 `edit.options` 还没变，不算进来的话右上角不会亮「未保存」，托盘退出
+    /// 也不会拦，半截词就这么悄悄没了。
+    pub fn has_pending(&self) -> bool {
+        !self.input.trim().is_empty()
+    }
+
     /// TextEdit 使用的稳定控件 Id（测试和点击删除后恢复焦点都用它）。
     pub fn widget_id(ui: &egui::Ui, id_salt: &str) -> egui::Id {
         ui.make_persistent_id(("dictionary_tag_input", id_salt))
