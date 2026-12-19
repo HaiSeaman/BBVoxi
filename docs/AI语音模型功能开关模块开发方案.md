@@ -1,0 +1,712 @@
+# AI 语音模型「功能开关」模块开发方案
+
+> 目标：把三家语音识别服务**官方真实支持**的可调功能，做成软件里看得见、拨得动、拨了真生效的开关；
+> 同时把现在那些「拨了也不接线」的假开关修掉。
+>
+> 核对时间：2026-12-15。官方文档随时会变，所有结论都标了来源链接（见文末）。
+>
+> **状态：已实施，随 v1.5.0（2026-12-15）发布。** 实施结果与偏差记录见 §5.4 与 §7 的说明；
+> 实际测试为 258 条通过 / 0 失败 / 8 条标 `ignore` 的手动用例。
+> **v1.5.1（2026-12-17）补充**：千问模型栏改为「两个官方模型下拉 + 自定义输入」，
+> 按官方文档区分 `qwen-audio-3.1-asr-flash-streaming` 与 `qwen-audio-3.1-asr-flash-message`
+> 的参数差异（见文末 §十一）；测试增至 **265 条通过 / 0 失败**。
+>
+> **v1.5.2（2026-12-19）重要变更（当前实现以此为准）**：腾讯云已从「实时 WebSocket + 三元组签名」切换为
+> **TokenHub Hy ASR 3.0 同步 HTTP 接口**（仅需 API Key，Bearer 鉴权）；个人词典改为英文逗号分隔；
+> 设置界面全面重排。因此本文 §一、§二、§三、§五、§六、§七中关于「腾讯实时接口 / `filter_modal` /
+> `convert_num_mode` / `filter_punc` / 语言引擎 / 控制台热词表」的内容均为 **v1.5.0 历史设计**，
+> 现行实现、能力矩阵、配置字段与界面行为见文末 **§十二**；测试为 **273 条通过 / 0 失败**。
+
+---
+
+## 一、结论先说（先看这三条，省得翻全文）
+
+> ⚠️ **以下三条是 v1.5.0 当时对腾讯实时接口的核对结论**；v1.5.2 起腾讯已改为 TokenHub 同步接口
+> （官方参数表不再提供标点 / 语气词 / 数字转换 / 语言 / 热词参数，相关开关统一灰显禁用），
+> 现行腾讯行为以 §十二为准。
+
+1. **「自动添加标点」不是三家都能关（v1.5.0 实时接口结论）。**
+   - 豆包：`enable_punc` 可以真正开关。
+   - 千问：`qwen-audio-3.1-asr-flash-streaming` 官方明确「标点固定开启、不支持修改」。
+   - 腾讯（v1.5.0 实时接口）：只有 `filter_punc`＝「过滤句末的句号」（0/1，限中文普通话引擎），关不掉整段标点；
+     **v1.5.2 起 TokenHub 同步接口没有此参数，腾讯下「自动添加标点」直接禁用并写明原因。**
+   所以这个开关以后要按服务商显示真实状态，不能再给一个"看起来能拨"的假开关。
+
+2. **「语音整理（口语顺滑 / 去语气词）」三家差别最大（v1.5.0 实时接口结论）。**
+   - 豆包：`enable_ddc`，可开关，默认关（我们软件默认开）。
+   - 腾讯（v1.5.0 实时接口）：`filter_modal`，不是开关而是**三档**（0 不过滤 / 1 部分过滤 / 2 严格过滤）；
+     **v1.5.2 起 TokenHub 同步接口没有语气词参数，腾讯下「口语顺滑」禁用并写明原因。**
+   - 千问：**流式模型没有这个参数**。官方只在 `qwen-audio-3.1-asr-flash-message`（短语音版）文档里有 `disfluency_removal_enabled`。
+     我们现在的代码给流式模型发了这个参数，属于「官方没定义、靠运气被忽略」。
+
+3. **现在代码里给千问发的 3 个参数，官方流式文档里一个都没有**：
+   `semantic_punctuation_enabled`、`disfluency_removal_enabled`、`intermediate_result_enabled`。
+   其中 `semantic_punctuation_enabled` 在官方文档里是 **Paraformer 的"语义断句"参数**（控制断句方式，不是加不加标点），
+   我们把它当成"自动添加标点"在用，是理解错位。
+
+> 一句话建议：**先修 3 个假开关（不动配置结构），再加 8 个官方确实支持的开关（默认值全部等于现在的行为）。**
+
+---
+
+## 二、软件现状：代码与可调功能盘点
+
+### 2.1 软件整体模块（16 个源文件，一句话一个）
+
+| 模块 | 文件 | 一句话职责 |
+|---|---|---|
+| 程序入口 | `main.rs` | 加载配置、开托盘、建设置窗、接收快捷键事件、拉起会话 |
+| 录音会话 | `session.rs` | 一次"按住说话"的完整流程：开麦 → 连服务 → 边发边收 → 收尾打字/对账 |
+| 麦克风 | `audio.rs` | 枚举设备、按选定设备采集 16k/16bit 单声道 PCM |
+| 识别统一层 | `asr/mod.rs` | 识别抽象与结果累积（定稿/中间结果/去重）；千问/豆包走 WebSocket 实时流，腾讯走 TokenHub 同步 HTTP |
+| 千问 | `asr/qwen.rs` | 千问 `run-task` 帧与结果解析 |
+| 豆包 | `asr/doubao.rs` | 豆包二进制协议、gzip、整段快照解析 |
+| 腾讯 | `asr/tencent.rs` | **v1.5.2 起**：TokenHub 同步接口（API Key Bearer、本地 WAV 打包、≤55 秒分段、错误与结果解析）|
+| 实时打字 | `typer.rs` | 边识别边写、被修正时回退重打、失败改走粘贴 |
+| 文字注入 | `injector.rs` | 用 `SendInput` 往目标窗口发按键（含中文 Unicode 注入）|
+| 剪贴板 | `clipboard.rs` | 读写剪贴板、粘贴兜底、留一份结果 |
+| 全局快捷键 | `hotkey.rs` | 低级键盘钩子、按住/松开识别、改键捕捉 |
+| 设置界面 | `ui.rs` | 四个页签（语音服务 / 识别选项 / 高级 / 通用）、所有开关、键帽式快捷键、状态条、"测试识别" |
+| 配置 | `config.rs` | 配置结构、默认值、版本迁移、原子写盘 |
+| 开机自启 | `autostart.rs` | 注册表自启项 |
+| 自动更新 | `update.rs` | 查 GitHub 最新版、下载、校验、替换自身 |
+| 日志 | `log.rs` | 写本地日志文件（排障唯一的窗口）|
+
+一眼看懂的数据流：
+**热键按下 → `audio` 采集 → `asr` 边发边收 → `typer`/`injector`/`clipboard` 把字送进目标程序**
+——本次要动的开关，全部集中在「`config`（存）→ `ui`（拨）→ `asr` 三家（用）」这一段。
+
+### 2.1.1 本次方案会碰到的模块（精确位置）
+
+> 下表行号是 v1.5.0 规划时的快照；v1.5.2 当前实现与位置说明见 §十二。
+
+| 模块 | 文件 | 职责 | 关键位置 |
+|---|---|---|---|
+| 配置模型 | [config.rs](file:///d:/AI/Github/BBVoxi/BBVoxi/src/config.rs#L141-L193) | `Config` / `Options` / 三家各自的凭据与地址 | `Options` 在 141~193 行；默认值 167 行；版本迁移 274 行 |
+| ASR 统一层 | [asr/mod.rs](file:///d:/AI/Github/BBVoxi/BBVoxi/src/asr/mod.rs#L126-L173) | 三家统一抽象、结果累积、连接与收发 | `Backend` 126 行、`build_backend` 515 行、`request_spec` 535 行 |
+| 千问 | [asr/qwen.rs](file:///d:/AI/Github/BBVoxi/BBVoxi/src/asr/qwen.rs#L26-L69) | 组装 `run-task` 启动帧 | `start_messages` 26~69 行 |
+| 豆包 | [asr/doubao.rs](file:///d:/AI/Github/BBVoxi/BBVoxi/src/asr/doubao.rs#L103-L137) | 组装 `full client request`（gzip） | `start_messages` 103~137 行 |
+| 腾讯 | [asr/tencent.rs](file:///d:/AI/Github/BBVoxi/BBVoxi/src/asr/tencent.rs#L150-L200) | 拼带签名的 URL | `signed_url_at` 150~200 行 |
+| 设置界面 | [ui.rs](file:///d:/AI/Github/BBVoxi/BBVoxi/src/ui.rs#L840-L912) | 三个页签、各种开关控件 | `options_page` 840~912 行；`setting_row` 2055 行；`segmented` 2350 行 |
+| 会话 | [session.rs](file:///d:/AI/Github/BBVoxi/BBVoxi/src/session.rs#L236-L283) | 每次录音开始时克隆一份配置 | 244~250 行；`AsrClient::connect` 277 行 |
+
+**关键机制**：每次按快捷键录音，`run_session` 都会把配置**重新克隆一份**（session.rs 244~250 行）。
+所以开关保存后**下一次说话就生效，不用重启**——这一点新模块直接继承，不需要额外做。
+
+### 2.2 现在能调的功能（现有 `Options` 字段 + 服务商专属项）
+
+| 界面开关 | 配置字段 | 千问落到哪 | 豆包落到哪 | 腾讯落到哪 |
+|---|---|---|---|---|
+| 实时输入 | `live_typing` | 纯客户端行为（`typer.rs`），与模型无关 | 同左 | **不支持**（TokenHub 同步接口松手后一次返回，界面禁用） |
+| 剪贴板粘贴兜底 | `clipboard_fallback` | 纯客户端 | 同左 | 纯客户端 |
+| 结果总留一份 | `keep_on_clipboard` | 纯客户端 | 同左 | 纯客户端 |
+| 自动添加标点 | `auto_punctuation` | `semantic_punctuation_enabled`（**参数用错**，1.5.0 已停发） | `enable_punc` ✅ | TokenHub 无此参数（界面禁用） |
+| 口语顺滑 | `smooth` | `disfluency_removal_enabled`（**流式不支持**） | `enable_ddc` ✅ | TokenHub 无此参数（界面禁用） |
+| 识别语言 | `language` | **完全没传**（选了也没用） | `language` + 强制整句端点 ✅ | 模型自动识别中英及方言，无参数（界面固定「自动」禁用） |
+| 个人词典 | `hotwords` | `vocabulary` + `context` ✅ | `context.hotwords` ✅ | TokenHub 无热词参数（界面注明不生效） |
+| 高精度模式（豆包专属） | `doubao.high_accuracy` | — | 切 `bigmodel_nostream` + `StreamMode=1` ✅ | — |
+| 麦克风 / 主题 / 快捷键 / 开机自启 | 其余字段 | 与模型无关 | — | — |
+
+**写死在代码里、界面没有的**（本次要评估是否放出来）：
+豆包 `enable_itn=true`、`end_window_size=800`、`result_type=full`、`show_utterances=true`；
+腾讯 v1.5.0 实时接口曾有 `convert_num_mode=1`、`filter_dirty=0`、`needvad=1`，**v1.5.2 起 TokenHub 同步接口只需 `model` / `source_type` / `data_len` / `data` / `voice_encode_format`**。
+
+---
+
+## 三、官方能力核对（能不能开关，官方说了算）
+
+### 3.1 千问 `qwen-audio-3.1-asr-flash-streaming`
+
+官方参考文档：客户端事件（2026-12-10 更新）与 Python SDK 参数表。
+
+| 官方参数 | 作用（人话） | 默认 | 范围/限制 | 能不能做开关 |
+|---|---|---|---|---|
+| `format` / `sample_rate` | 音频格式与采样率 | — | 必填 | 不是开关 |
+| `keep_dialect` | **保留方言说法**；关=方言转成普通话 | `false` | 仅 3.1 流式/短语音 | ✅ 能做 |
+| `vad_model` | 断句用的 VAD 模型：近场/远场 | `far_field_meeting_16k` | 仅 3.1 | ✅ 已有（写死近场，别人不用调）|
+| `max_sentence_silence` | **停顿多久算一句话说完**（毫秒） | `800` | 200~6000 | ✅ 能做 |
+| `multi_threshold_mode_enabled` | 防断句切得太长 | `false` | — | ⏸ 进阶，先不做 |
+| `speech_noise_threshold` | 人声/噪音判定灵敏度 | 不传 | -1.0~1.0 | ⏸ 进阶，先不做 |
+| `vocabulary` | 即时热词（词 → 权重） | — | 权重 1~5，或 50=超级热词（≤50 个） | 已有（权重写死 4）|
+| `vocabulary_id` | 预编译热词表 ID | — | 需要在控制台/接口预建 | ⏸ 进阶 |
+| `language_hints` | **语种提示**（最多 4 个） | 不传=自动识别 | 部分语种不返回中间结果 | ⏸ 有坑，见下 |
+| `heartbeat` | 静音时保活连接 | `false` | — | 已有（写死 true）|
+| `special_word_filter` | **敏感词**：替换成等长 `*` 或删除 | 不传=不过滤 | 最多 32 个词；值是 JSON 字符串 | ✅ 能做 |
+| `input.context` | 上下文增强（前几轮对话/术语） | — | 每类最多 5 条、每轮 ≤400 字 | 已有（只放热词）|
+| `continue-task` | 说话途中更新上下文 | — | 仅 3.1 流式 | ⏸ 不需要（输入法没有"多轮对话"）|
+| （不存在）自动标点开关 | — | **固定开启** | Python SDK 原话：`punctuation_prediction_enabled` = True，"不支持修改" | ❌ 做不了 |
+| （不存在）润色/去语气词 | — | — | 只在 `qwen-audio-3.1-asr-flash-message` 文档里有 `disfluency_removal_enabled` | ❌ 流式做不了 |
+| （不存在）中间结果开关 | — | 流式天生就返回中间结果 | 官方指南：流式模型"返回中间结果和最终结果" | ❌ 不需要 |
+
+**两个坑要记住：**
+
+- **`semantic_punctuation_enabled` 不是标点开关。** 官方文档里它是 **Paraformer** 的"语义断句 vs VAD 断句"开关：
+  开 = 关 VAD、用语义断句（更准、首字更慢）；关 = 用 VAD 断句（更快）。和"加不加逗号句号"没关系。
+- **`language_hints` 有副作用**：官方说明部分语种（法语、德语等）**不返回中间结果**。
+  我们的软件默认开「实时输入」（边说话边打字），一选这些语言，实时预览就没了。所以这一项先不做，或在界面上写清代价。
+
+### 3.2 豆包 `volc.seedasr.sauc.duration`（大模型流式识别 2.0）
+
+官方参考文档：实时语音识别（2.0）接口参数。
+
+| 官方参数 | 作用（人话） | 默认 | 范围/限制 | 能不能做开关 |
+|---|---|---|---|---|
+| `enable_punc` | **自动加标点** | `true` | — | ✅ 已有 |
+| `enable_ddc` | **语义顺滑**（删停顿词、语气词、重复词） | `false` | — | ✅ 已有 |
+| `enable_itn` | **数字/日期/金额转书面格式**（"一九七零年"→"1970年"） | `true` | — | ✅ 能做（现在写死 true）|
+| `enable_nonstream` | 二遍识别（一句说完再重认一遍，更准） | `false` | 仅双向流式优化版 | ✅ 已有（"高精度模式"间接控制）|
+| `end_window_size` | **静音判停阈值**（毫秒） | `800` | 300~5000（推荐 800~1000） | ✅ 能做（现在写死 800）|
+| `output_zh_variant` | **输出繁体** | 不传=简体 | `traditional` / `tw` / `hk` | ✅ 能做 |
+| `enable_accelerate_text` + `accelerate_score` | **首字加速**（代价：首字准确率可能降） | `false` / 0 | score 0~20 | ✅ 能做 |
+| `sensitive_words_filter` | **敏感词**：系统词库 / 替换为空 / 替换为 `*` | 不传=不过滤 | 值是 JSON 字符串 | ✅ 能做 |
+| `show_utterances` | 输出分句信息（我们的定稿逻辑依赖它） | `false` | — | ⚠️ 必须保持 true |
+| `result_type` | `full`=全量返回；`single`=只返回增量 | `full` | — | ⚠️ 必须保持 full（见风险）|
+| `language` | 指定语种 | 不传=自动 | **仅整句端点（nostream）生效** | ✅ 已有（选语言自动切端点）|
+| `enable_auto_lang` | 语种自动识别（25 种） | `false` | 仅整句端点 | ⏸ 进阶 |
+| `corpus.context` | 热词 + 对话上下文 | — | 热词+上下文合计 ≤100 tokens | 已有（只放热词）|
+| `corpus.boosting_table_id` / `correct_table_*` | 控制台热词表 / 替换词表 | — | 需在控制台建表 | ⏸ 进阶 |
+| `show_speech_rate` / `show_volume` | 语速 / 音量 | `false` | — | ❌ 输入法用不上 |
+| `enable_lid` | 语种检测标签 | `false` | — | ❌ 用不上 |
+| `enable_emotion_detection` / `enable_gender_detection` / `enable_age_detection` | 情绪 / 性别 / 年龄 | `false` | 会顺带开启 VAD 分句 | ❌ 用不上 |
+| `enable_speaker_info` + `ssd_version` | 说话人分离 | `false` | 需配 `show_utterances` | ❌ 用不上（一个人说话）|
+| `enable_poi_fc` / `enable_music_fc` | 地图/音乐领域词辅助 | `false` | 需开 `enable_nonstream` | ❌ 用不上 |
+| `vad_segment_duration` / `force_to_speech_time` | 语义分句静音上限 / 起始强制有声 | 3000 / 0 | 配 `end_window_size` 后前者失效 | ⏸ 进阶 |
+
+### 3.3 腾讯实时语音识别（WebSocket，v1.5.0 历史对照；v1.5.2 已改为 TokenHub 同步接口，见 §十二）
+
+> 下表记录的是 v1.5.0 时旧腾讯实时接口的核对结果，**不再代表当前实现**；
+> 1.5.2 起腾讯改用 TokenHub Hy ASR 3.0 同步接口，官方参数表没有 `filter_modal` / `convert_num_mode` /
+> `filter_punc` / `hotword_id` 等参数，相关开关已在界面禁用。
+
+| 官方参数 | 作用 | 默认 | 范围 | 现状 |
+|---|---|---|---|---|
+| `filter_modal` | **语气词过滤** | 0 | 0 不过滤 / 1 部分过滤 / **2 严格过滤** | 只用了 0/1，漏了 2 档 |
+| `convert_num_mode` | **数字智能转换** | 1 | 0 不转 / 1 智能 / 3 数学相关 | 写死 1 |
+| `filter_dirty` | 脏词过滤 | 0 | 0 / 1 过滤 / 2 替换为 `*` | 写死 0 |
+| `needvad` | 人声检测切分 | 0 | 0/1 | 写死 1 |
+| `hotword_id` | 控制台热词表 | 自动生效默认词表 | — | 未接（界面已说明需控制台预建）|
+| `noise_threshold` | 噪音阈值 | 0 | -2~2（**慎用**） | 未接 |
+| `filter_punc` | **过滤句末的句号**（不是整体关标点） | 0 | 0 不过滤 / 1 过滤；限中文普通话引擎 | 未接（界面现在写"暂不支持"，不够准确）|
+| `vad_silence_time` | 断句静音阈值 | 1000 | 500~2000ms，需配合 `needvad=1`；**仅部分引擎**支持 | 未接（默认引擎 `Hy-ASR-3.0-preview` 是否支持需实测）|
+
+> **注意**：腾讯官方给 `filter_modal` / `convert_num_mode` / `filter_punc` / `filter_dirty` 都标了"目前支持中文普通话引擎"。
+> 我们软件默认引擎是 `Hy-ASR-3.0-preview`（大模型引擎），这些参数在它上面**是否真的生效还没验证过**。
+> 所以这三项在界面上必须写清"限中文普通话引擎"，不能承诺所有人都有用。
+
+### 3.4 三家能力矩阵（v1.5.0 历史表；腾讯列自 v1.5.2 起按 TokenHub 同步接口为准，见 §十二）
+
+| 功能 | 千问 3.1 流式 | 豆包 2.0 | 腾讯 V2 |
+|---|---|---|---|
+| 自动标点 | ❌ 固定开，不可关 | ✅ 可关 | △ 只能关"句末句号"（限普通话引擎）|
+| 口语顺滑 / 去语气词 | ❌ 流式无（仅短语音版） | ✅ 可关 | ✅ 三档（限普通话引擎）|
+| 数字书面化（ITN） | ❌ 无参数 | ✅ 可关 | ✅ 三档（0/1/3，限普通话引擎）|
+| 停顿断句时长 | ✅ 200~6000ms | ✅ 300~5000ms | △ `vad_silence_time` 500~2000ms，仅部分引擎 |
+| 保留方言说法 | ✅ | ❌ | ❌ |
+| 繁体输出 | ❌ | ✅ 4 种 | ❌ |
+| 首字加速 | ❌ | ✅ 0~20 | ❌ |
+| 敏感词替换 | ✅ ≤32 个，换 `*` 或删 | ✅ 系统库 / 空 / `*` | ❌ 只有脏词 |
+| 热词 | ✅ 即时词表 + 上下文 | ✅ 直传 + 控制台词表 | ✅ 控制台词表 ID |
+| 上下文增强 | ✅ 5 条 / 400 字 | ✅ dialog_ctx | ❌ |
+
+---
+
+## 四、现状与官方的差距（本次要修的问题）
+
+| # | 问题 | 位置 | 影响 | 建议 |
+|---|---|---|---|---|
+| 1 | 千问「自动添加标点」拨了没用：标点固定开，且所发参数 `semantic_punctuation_enabled` 实为 Paraformer 语义断句开关 | [qwen.rs#L37-L39](file:///d:/AI/Github/BBVoxi/BBVoxi/src/asr/qwen.rs#L37-L39) | 用户以为关了标点，实际照旧；还可能把断句方式改了 | 停发该参数；界面禁用并写明"官方固定开启" |
+| 2 | 千问「口语顺滑」对流式模型无效（官方仅短语音版有该参数） | [qwen.rs#L40-L41](file:///d:/AI/Github/BBVoxi/BBVoxi/src/asr/qwen.rs#L40-L41) | 假开关；用户得不到"去语气词"效果 | 先保留参数待实测，界面改"官方未提供"，实测后再定去留 |
+| 3 | 千问 `intermediate_result_enabled` 在 3.1 流式文档中不存在 | [qwen.rs#L42-L43](file:///d:/AI/Github/BBVoxi/BBVoxi/src/asr/qwen.rs#L42-L43) | 无效参数，增加排障干扰 | 停发（流式天生返回中间结果）|
+| 4 | 千问「识别语言」选了不生效（从未传 `language_hints`） | [qwen.rs#L26-L69](file:///d:/AI/Github/BBVoxi/BBVoxi/src/asr/qwen.rs#L26-L69) | 界面上一个能选、实际无效的项 | 二期再评估（有"不出中间结果"的坑）|
+| 5 | 豆包 `enable_itn` 写死 true、`end_window_size` 写死 800 | [doubao.rs#L109-L116](file:///d:/AI/Github/BBVoxi/BBVoxi/src/asr/doubao.rs#L109-L116) | 用户无法关数字转换、无法调断句快慢 | 放成开关（默认值不变）|
+| 6 | 豆包繁体输出、首字加速、敏感词、控制台热词表都没接 | [doubao.rs#L103-L137](file:///d:/AI/Github/BBVoxi/BBVoxi/src/asr/doubao.rs#L103-L137) | 少了一批官方真实能力 | 前三个放成开关；热词表列进阶 |
+| 7 | 腾讯语气词只用到 2 档里的 1 档（漏了"严格过滤"）；数字转换写死；`filter_punc` 完全没用 | [tencent.rs#L180-L185](file:///d:/AI/Github/BBVoxi/BBVoxi/src/asr/tencent.rs#L180-L185) | 少一个档位、少一个"去掉句末句号"的开关 | 补三档 + 数字开关 + 句末句号开关（说明写清限普通话引擎）|
+| 8 | 千问模型说明文案还写着"默认 3.0" | [ui.rs#L1956-L1957](file:///d:/AI/Github/BBVoxi/BBVoxi/src/ui.rs#L1956-L1957) | 与代码默认值（3.1）矛盾 | 顺手改 |
+
+---
+
+## 五、方案设计：新增「模型功能开关」模块
+
+### 5.1 四条设计原则（先定规矩，避免越做越乱）
+
+1. **只做官方文档写明的参数。** 文档没有的，一律不做开关；做完还要在界面上写清"官方固定/不支持"，绝不装样子。
+2. **默认值 = 现在的行为。** 老用户升级后，一句话的识别结果不许有任何变化；也因此**不需要加配置版本号**。
+3. **按服务商显示，不搞大一统。** 某家不支持的行，要么不显示（服务商专属项，照现有"豆包高精度"的做法），要么禁用并写明原因（三家共有的项）。
+4. **扁平字段，不做抽象层。** 沿用现有 `Options` 平铺风格，一个开关一个字段；不引入 trait、不说"以后好扩展"。
+
+### 5.2 数据结构改动（`src/config.rs`）
+
+在 `Options`（141~193 行）里**新增 8 个字段**，`Default`（167 行起）里填"等于现状"的值：
+
+```rust
+/// 豆包「繁体输出」对应官方的 output_zh_variant
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ZhVariant {
+    #[default]
+    #[serde(rename = "simplified")]
+    Simplified,
+    #[serde(rename = "traditional")]
+    Traditional,
+    #[serde(rename = "tw")]
+    Taiwan,
+    #[serde(rename = "hk")]
+    HongKong,
+}
+
+pub struct Options {
+    // …现有字段（实时输入/剪贴板/标点/顺滑/热词/语言/麦克风等）一个都不动…
+
+    /// 数字/日期转书面格式（ITN）。
+    /// 豆包：enable_itn；腾讯：convert_num_mode；千问官方无此开关（界面禁用）。
+    /// 默认 true = 与现在写死的值一致。
+    pub itn: bool,
+    /// 停顿多久判一句结束（毫秒）。0 = 用官方默认（豆包/千问都是 800ms）。
+    /// 千问：max_sentence_silence [200,6000]；豆包：end_window_size [300,5000]。
+    /// 界面只给 500 / 800 / 1000 / 1500 四档，天然落在两家范围内，代码里不用再校验。
+    pub sentence_silence_ms: u32,
+    /// 保留方言说法。千问 keep_dialect；默认 false = 转成普通话（与现在一致）。
+    pub keep_dialect: bool,
+    /// 繁体输出。仅豆包；默认简体（= 现在不传该参数）。
+    pub zh_variant: ZhVariant,
+    /// 敏感词（一行一个），命中后替换成等长星号。
+    /// 千问 special_word_filter / 豆包 sensitive_words_filter；默认空 = 不传。
+    pub sensitive_words: String,
+    /// 首字加速。仅豆包（enable_accelerate_text + accelerate_score）。
+    pub first_word_accel: bool,
+    /// 腾讯语气词过滤档位：0 不过滤 / 1 部分过滤 / 2 严格过滤。
+    /// 只有 smooth = true 时才用得上（smooth=false 一律发 0）。
+    pub tencent_modal_level: u8,
+    /// 腾讯「去掉句末句号」（官方 filter_punc=1）。
+    /// 官方标注仅中文普通话引擎支持；默认 false = 不过滤（与现在一致）。
+    pub tencent_filter_period: bool,
+}
+```
+
+**为什么不用加 `version` 迁移**：
+`Config` 与 `Options` 都带 `#[serde(default)]`，老配置文件里没有这些键 → 落到 `Default` 值；
+而每个默认值都精确等于现在代码里写死的值。
+（现有 `CURRENT_VERSION = 3` 保持不动，更不用动 `migrate`。）
+
+### 5.3 能力判定：只给三家共有的 3 行用
+
+新增一个小函数（放在 `config.rs` 的 `impl Config` 里），只回答"这一行对当前服务商能不能拨"：
+
+```rust
+/// 三家共有的开关里，哪些是"拨了也没用"的（返回原因）；None = 可以拨。
+pub fn disabled_reason(&self, f: CommonFeature) -> Option<&'static str> {
+    match (self.provider, f) {
+        (Provider::Qwen, CommonFeature::Punctuation) =>
+            Some("千问流式模型固定添加标点，官方未提供关闭参数"),
+        (Provider::Tencent, CommonFeature::Punctuation) =>
+            Some("腾讯只能设置「过滤句末句号」（限中文普通话引擎），无法整体关闭标点"),
+        (Provider::Qwen, CommonFeature::Smooth) =>
+            Some("千问流式模型未提供润色参数（仅短语音版支持），此开关对它不生效"),
+        (Provider::Qwen, CommonFeature::Itn) =>
+            Some("千问模型自带数字书面化，官方未提供开关"),
+        _ => None,
+    }
+}
+```
+
+`CommonFeature` 只需三个值：`Punctuation` / `Smooth` / `Itn`。
+服务商专属的项（保留方言、繁体、首字加速、敏感词、断句时长、腾讯语气词档位、腾讯句末句号）**不放进矩阵**，按现有"豆包高精度"的做法——哪家支持就在哪家显示。
+
+### 5.4 界面改动（`src/ui.rs` 的 `options_page`，840~912 行）
+
+**实际布局（v1.5.0 实施时按布局测试调整过；v1.5.2 起腾讯已换 TokenHub 同步接口，腾讯专属行已移除，见 §十二）：**
+
+```
+「识别选项」页（保持原高度，不塞新行）
+    自动添加标点    [开关]   ← 千问/腾讯禁用并写原因；豆包可拨
+    口语顺滑        [开关]   ← 千问禁用；豆包/腾讯可拨
+    识别语言        [下拉]
+    （豆包的高精度模式也已移到「高级」页）
+
+「高级」页（新增第 4 个页签，按服务商显示）
+    数字转书面格式  [开关]                                          ← 千问禁用；豆包/腾讯可拨
+    停顿断句        [下拉：官方默认 / 500 / 800 / 1000 / 1500 毫秒]   ← 千问、豆包
+    保留方言说法    [开关]                                          ← 仅千问
+    输出繁体        [下拉：简体 / 繁体（大陆）/ 台湾正体 / 香港繁体]  ← 仅豆包
+    高精度模式      [开关]                                          ← 仅豆包（从识别选项页移来）
+    首字加速        [开关]                                          ← 仅豆包
+    敏感词替换      [输入框，一行一个词]                             ← 千问、豆包
+    语气词过滤力度  [分段：部分过滤 / 严格过滤]                      ← 仅腾讯，且顺滑开着时
+    去掉句末句号    [开关]                                          ← 仅腾讯（限中文普通话引擎）
+```
+
+> **实施偏差说明**：原方案是在「识别选项」页加一个折叠组。实测该页再加内容会到 744px，
+> 超过项目布局测试卡死的一屏 600px 预算（`ui::layout::content_is_compact`），
+> 会把最常用的开关挤到要滚动的第二屏。所以改成**新增第 4 个页签「高级」**：
+> 识别选项页高度不变，模型专属开关单独一页；`advanced_page_fits_for_every_provider`
+> 这条测试会按三家分别量高度和宽度。
+
+- 全部复用现有控件：`setting_row`（开关，自带"禁用时说明换成原因"的能力）、`segmented`（分段选择）、`labeled_row` + `ComboBox`（下拉）、`sep`（分隔线）。
+- 新开关全部走 `self.edit`，保存/未保存检测（`has_unsaved_changes` 比整份 `Config`）**自动生效**，不用额外代码。
+
+**每个开关的"为什么 / 有什么好处 / 有什么风险"：**
+
+| 开关 | ① 为什么加 | ② 好处 | ③ 风险 / 代价 |
+|---|---|---|---|
+| 数字转书面格式 | 豆包/腾讯本来就有这能力，我们写死了开 | 想保留"一九七零年"这种原话的用户能关 | 关掉后长数字更难读；千问无此参数，必须禁用而不是装样子 |
+| 停顿断句时长 | 说话爱停顿的人会被切成碎句；说长句的人又嫌出字慢 | 一句说完的等待时间可调，实时输入更跟手 | 调太短会把一句话切两半（后半句被当成新句）；只给安全档位 |
+| 保留方言说法 | 千问 3.1 官方支持，粤语/四川话用户常需要原文 | 方言用户拿到原话而不是"翻译腔" | 只对千问有效；其他两家不显示该行 |
+| 输出繁体 | 豆包官方 4 种输出，繁体用户刚需 | 少一道自己转换的工序 | 简体用户不受影响（默认不传）；只在豆包显示 |
+| 首字加速 | 豆包官方有，代价是准确率 | 首字更快上屏，实时输入更爽 | 可能首字识别错；默认关，说明里写明代价 |
+| 敏感词替换 | 两家都支持，输入法用户会念到密码/人名 | 结果里自动打码，避免误粘贴泄露 | 千问最多 32 个词；词太长/太多会被服务端截断；默认空 |
+| 语气词过滤力度 | 腾讯官方比我们多一档"严格过滤" | 口播稿/会议记录可以更干净 | 严格过滤可能把正常词也删了；默认保持"部分过滤" |
+| 去掉句末句号 | 腾讯官方有 `filter_punc`，我们完全没用 | 每句末尾不再拖一个句号，适合要拼成一整段的场景 | 只去句末句号、不是关掉所有标点；官方标注限中文普通话引擎，其他引擎可能不生效 |
+
+### 5.5 三家请求映射（代码怎么改）
+
+**千问**（`asr/qwen.rs` 的 `start_messages`）：
+
+```rust
+// 只留官方 3.1 流式文档写明的参数（P0/P1 改完后的目标形态）
+let mut params = json!({
+    "format": "pcm",
+    "sample_rate": 16_000,
+    "vad_model": "near_meeting_16k",
+    "heartbeat": true,
+});
+if self.options.sentence_silence_ms > 0 {
+    params["max_sentence_silence"] = json!(self.options.sentence_silence_ms);
+}
+// keep_dialect 只有 3.1 流式支持：模型名不含 3.1 时不传，避免给老模型塞不认识的参数
+if self.options.keep_dialect && self.model.contains("3.1") {
+    params["keep_dialect"] = json!(true);          // false 是默认值，不传更干净
+}
+let words = crate::asr::hotword_list(&self.options.sensitive_words);
+if !words.is_empty() {
+    // 官方格式：值是 JSON 字符串，key 叫 word_list
+    params["special_word_filter"] = json!(json!({
+        "filter_with_signed": { "word_list": words },
+        "system_reserved_filter": false
+    }).to_string());
+}
+// 删除：semantic_punctuation_enabled / intermediate_result_enabled（官方流式文档里没有）
+// disfluency_removal_enabled 先保留，等 P0 的真实探测用例跑完再决定去留（见下）
+```
+
+> 关于「口语顺滑」：**第一步先不动它**（保留 `disfluency_removal_enabled`），只把界面上千问那一行改成禁用并写"官方流式未提供"，
+> 同时加一条 `#[ignore]` 的真实探测用例（见 7.2）对比开/关的输出。实测确认无效后再删参数——这样不会把可能存在的效果误删。
+
+**豆包**（`asr/doubao.rs` 的 `start_messages`）：
+
+```rust
+"enable_itn": self.options.itn,                    // 原来是写死的 true
+"enable_punc": self.options.auto_punctuation,      // 不变
+"enable_ddc": self.options.smooth,                 // 不变
+"end_window_size": if self.options.sentence_silence_ms > 0 {
+    self.options.sentence_silence_ms                // 用户选的档位
+} else {
+    800                                             // 官方默认，保持现状
+},
+// 以下是新增，条件满足才写进 request
+if self.options.zh_variant != ZhVariant::Simplified { request["output_zh_variant"] = …; }
+if self.options.first_word_accel {
+    request["enable_accelerate_text"] = json!(true);
+    request["accelerate_score"] = json!(10);        // 官方 0~20，取中间值
+}
+if !sensitive.is_empty() {
+    // 官方格式：值是 JSON 字符串，列表是纯字符串数组
+    request["sensitive_words_filter"] = json!(json!({
+        "system_reserved_filter": false,
+        "filter_with_signed": sensitive
+    }).to_string());
+}
+```
+
+**腾讯**（`asr/tencent.rs` 的 `signed_url_at`）：
+
+```rust
+let level = if smooth { cfg_level.min(2) } else { 0 };
+params.insert("filter_modal", level.to_string());          // 0/1/2
+params.insert("convert_num_mode", if itn { "1" } else { "0" }.into());
+// 官方原话：是否过滤句末的句号（0 不过滤 / 1 过滤），目前支持中文普通话引擎
+params.insert("filter_punc", if filter_period { "1" } else { "0" }.into());
+```
+
+URL 里会多出 `filter_punc`，签名原文跟着变；现有"参数必须字典序"的测试会兜住。
+
+### 5.6 参数边界（在代码里卡死，不靠用户自觉）
+
+| 参数 | 限制 | 做法 |
+|---|---|---|
+| `sentence_silence_ms` | 千问 200~6000；豆包 300~5000 | 界面只给 500/800/1000/1500，天然合法 |
+| `keep_dialect` | 仅 3.1 流式 | 仅千问且仅当模型名含 `3.1` 时传；老模型不传（不猜服务端行为） |
+| `zh_variant` | 4 个枚举值 | 用枚举，序列化字符串，配置文件可读 |
+| `sensitive_words` | 千问 ≤32 个 | 界面上限 32 个：超过时保留前 32 个并提示 |
+| 热词 | 豆包"热词+上下文 ≤100 tokens" | 保持现状，不在本次改 |
+| `tencent_modal_level` | 0/1/2 | `min(2)` 兜底，防止手改配置文件写 9 |
+| `filter_punc` | 0/1，仅中文普通话引擎 | 做成开关；说明里写明引擎限制，不承诺对所有引擎生效 |
+
+### 5.7 兼容性与不改的东西（防止手滑改坏）
+
+- **不改**：`StreamMode`（豆包 2.0 要求 1/2）、`show_utterances=true`、`result_type=full`。
+  后两个是 `doubao.rs` 里"整段快照 + 同号替换"逻辑的地基，一改就回到"多打一份字/后半段丢失"的老 bug。
+- **不改**：`options.language` 对豆包的"选语言强制整句端点"联动（`request_spec` 535 行与 `Doubao::new` 89 行两处判定必须继续一致）。
+- **不改**：`CURRENT_VERSION` 与 `migrate`（本次默认值全部等于现状，不需要迁移）。
+- **不改**：三家 `parse` 的幂等逻辑。
+
+---
+
+## 六、实施步骤（分 3 批，先小后大）
+
+### 第 1 批（P0）：修假开关，不动配置结构
+
+| 步骤 | 文件 | 具体动作 | 验收 |
+|---|---|---|---|
+| 1.1 | `asr/qwen.rs` | 删除 `intermediate_result_enabled`；保留其他两个待实测 | `cargo test` 通过；`start_json` 断言该字段为空 |
+| 1.2 | `ui.rs` | 「自动添加标点」对千问也禁用，说明写"千问流式模型固定添加标点，官方未提供关闭参数" | 千问下开关灰掉且原因可见 |
+| 1.3 | `ui.rs` | 「口语顺滑」对千问禁用，说明写"千问流式模型未提供润色参数（仅短语音版支持）" | 同上 |
+| 1.4 | `ui.rs` | 顺手修正 `TIP_MODEL_QWEN` 里"默认 3.0"的旧文案 | 文案与 `QWEN_MODEL` 一致 |
+| 1.5 | `qwen.rs` 测试 | 把 `punctuation_toggle_reaches_request` 改成"断言不再发送语义断句参数"；新增 `intermediate_result_not_sent` | 测试与代码行为一致 |
+
+> 这一批**不碰配置文件格式**，升级零风险，当天可发版。
+
+### 第 2 批（P1）：新增 8 个开关（含腾讯档位）
+
+| 步骤 | 文件 | 具体动作 | 依赖 |
+|---|---|---|---|
+| 2.1 | `config.rs` | 加 `ZhVariant` + `Options` 8 个字段 + `Default` | 无 |
+| 2.2 | `config.rs` | 加 `CommonFeature` + `disabled_reason` | 2.1 |
+| 2.3 | `asr/qwen.rs` | `max_sentence_silence` / `keep_dialect` / `special_word_filter` | 2.1 |
+| 2.4 | `asr/doubao.rs` | `enable_itn` / `end_window_size` / `output_zh_variant` / `enable_accelerate_text` / `sensitive_words_filter` | 2.1 |
+| 2.5 | `asr/tencent.rs` | `filter_modal` 三档 + `convert_num_mode` + `filter_punc` | 2.1 |
+| 2.6 | `ui.rs` | 常驻行改用 `disabled_reason`；新增「高级」页签与 8 个模型开关（数字转换在页首，其余按服务商显示）| 2.1~2.2 |
+| 2.7 | 测试 | 见第七章表格 | 2.3~2.6 |
+
+### 第 3 批（P2，可选，先不做）：进阶能力
+
+`multi_threshold_mode_enabled`、`speech_noise_threshold`、`language_hints`（有副作用）、
+千问预编译热词表、豆包控制台热词表/替换词表、豆包对话上下文、腾讯热词表 ID、热词权重可调。
+**建议等 P1 用一阵子、确认没人用得上再动**——按项目"禁止过度工程化"的规矩，先都不做。
+
+---
+
+## 七、测试与验证
+
+### 7.1 单元测试清单（沿用各家现成的测试风格）
+
+| 用例 | 文件 | 断言什么 |
+|---|---|---|
+| `legacy_qwen_params_are_gone` | `asr/qwen.rs` | 启动帧里没有 `semantic_punctuation_enabled` / `intermediate_result_enabled` |
+| `silence_option_reaches_max_sentence_silence` | `asr/qwen.rs` | 选 1000 → 帧里是 1000；选"官方默认" → 字段不存在 |
+| `keep_dialect_only_when_enabled` | `asr/qwen.rs` | 开 → `keep_dialect: true`；关 → 字段不存在 |
+| `sensitive_words_reach_special_word_filter` | `asr/qwen.rs` | 值是**字符串**，解析回来 `filter_with_signed.word_list` 恰好是那几个词；空行被去掉 |
+| `itn_toggle_reaches_enable_itn` | `asr/doubao.rs` | 开/关分别对应 true/false |
+| `end_window_size_uses_option_or_default` | `asr/doubao.rs` | 选 1500 → 1500；未选 → 800 |
+| `zh_variant_only_sent_when_not_simplified` | `asr/doubao.rs` | 简体 → 字段不存在；香港 → `"hk"` |
+| `first_word_accel_sets_flag_and_score` | `asr/doubao.rs` | 两个字段一起出现，score=10 |
+| `sensitive_words_filter_is_json_string` | `asr/doubao.rs` | 是字符串且 `filter_with_signed` 是字符串数组 |
+| `modal_level_and_num_mode_reach_url` | `asr/tencent.rs` | `filter_modal=2`、`convert_num_mode=0`、`filter_punc=1` 出现在签名 URL 里 |
+| `new_option_fields_default_for_old_configs` | `config.rs` | 老 JSON（没有新字段）读进来，8 个值都等于"现状默认" |
+| `feature_flags_survive_save_and_reload` | `config.rs` | 存盘再读回完全一致 |
+| `disabled_reason_covers_fake_switches` | `config.rs` | 千问标点/顺滑/ITN、腾讯标点都有原因；豆包三项都 None |
+| `advanced_page_fits_for_every_provider` | `ui.rs`（布局） | 三家服务商的高级页都不超过一屏 600px、不撑宽窗口；千问的假开关原因必须可见 |
+| `options_page_fits_for_every_provider` | `ui.rs`（布局） | 三家的识别选项页都不超过 600px（顺带抓到并修掉了豆包页原本 679px 的旧问题） |
+
+> 现有测试里会"变红"的两条要一起改：`qwen.rs::punctuation_toggle_reaches_request` 与 `smooth_toggle_reaches_disfluency_removal`（后者在 P0 保留参数时仍能过，等实测决定删不删）。
+
+### 7.2 真机验证（Windows PowerShell，复制即可）
+
+```powershell
+# 1) 全部单元测试（改动后必须全绿）
+cd d:\AI\Github\BBVoxi\BBVoxi
+cargo test
+
+# 2) 编一份可执行文件
+cargo build --release
+```
+
+豆包真机探测（现成的 `live_probe`，会打印服务端原始帧，用来确认新参数真的被接受）：
+
+```powershell
+$env:BBVOXI_DOUBAO_KEY = "你的火山Key"
+cargo test live_probe -- --ignored --nocapture
+$env:BBVOXI_DOUBAO_KEY = $null
+```
+
+千问真机探测（**P0 需要新增一条** `#[ignore]` 用例，照豆包 `live_probe_dump_frames` 的写法）：
+分别用「带 3 个旧参数」和「不带」各发一次同样的音频，比对返回文本是否一致。
+- 一致 → 说明旧参数确实是摆设，可以放心删；
+- 不一致（比如语气词真的被删了）→ 说明 `disfluency_removal_enabled` 暗中生效，则恢复该参数、界面改成可用，并在文档里记一笔"官方未公开但实测有效"。
+
+> 按项目规矩，这里只做命令行/日志级验证，不弹窗、不开界面。
+
+### 7.3 验收标准
+
+1. `cargo test` 全绿（实施前 239 条；实施后 **258 条通过 / 0 失败 / 0 告警**，另有 8 条标 `ignore` 的手动用例）。
+2. 三家在设置页里，**每一行开关要么能拨且真的进了请求，要么灰掉并写着原因**——不允许第三状态。
+3. 老配置文件直接启动，识别结果与改动前逐字一致（默认值等价）。
+4. 保存开关后不重启，下一次说话就按新设置生效（现有机制已保证）。
+
+---
+
+## 八、风险与回滚
+
+| 风险 | 可能性 | 后果 | 应对 |
+|---|---|---|---|
+| 千问删参数后语气词不再被过滤 | 低（若真实生效则为中） | 用户觉得"变啰嗦了" | 先实测再删；删了发现不对，恢复一行即可 |
+| 千问 3.1 模型名被用户改过（如 `fun-asr-realtime`）导致参数组合不匹配 | 低 | 服务端 45000001 类参数错误 | `keep_dialect` 等仅 3.1 参数按模型名判断后才发 |
+| 豆包 `end_window_size` 超范围 | 极低（只给合法档位） | 请求被拒 | 档位写死；读取配置时 `clamp` 到 300~5000 |
+| 敏感词超过 32 个 | 中 | 千问截断/报错 | 界面限制并提示 |
+| 腾讯 `filter_modal=2` 过度删词 | 中 | 文本丢字 | 默认保持 1；说明里写清"可能删掉正常词" |
+| 腾讯默认引擎 `Hy-ASR-3.0-preview` 可能不认语气词/数字/句号参数 | 中 | 开关看起来能拨、实际没效果 | 界面写清"限中文普通话引擎"；验收时用默认引擎实测一次，不生效就按"官方限制"如实标注 |
+| 改 UI 后页面变长 | 低 | 需要多滚一下 | 折叠组默认收起；`ScrollArea` 已存在 |
+| 改动波及豆包的"整段快照"逻辑 | 低 | 重复打字/丢句 | `result_type`、`show_utterances` 一律不动，并在测试里断言 |
+
+**回滚方式**：每批改动独立可回滚（P0 不碰配置；P1 新增字段全部有默认值，删掉字段后老配置仍能读）。
+
+---
+
+## 九、明确不做的事（防止越做越大）
+
+- ❌ 不做情绪/性别/年龄检测、语速/音量、说话人分离：输入法一个人说话，用不上。
+- ❌ 不做 POI / 音乐领域词（`enable_poi_fc` / `enable_music_fc`）：要开二遍识别，收益小。
+- ❌ 不做千问 `continue-task` 边说边改上下文：输入法没有"多轮对话"。
+- ❌ 不做控制台热词表/替换词表管理：需要用户去控制台建表，属另一件事。
+- ❌ 不做腾讯 `vad_silence_time`（断句静音时长）：官方标注仅部分引擎支持，我们的默认引擎是否生效还没实测，先不放进界面。
+- ❌ 不做"按模型名自动适配参数"的大框架：只对 `keep_dialect` 做一次模型名判断，够了。
+- ❌ 不新增服务商、不改协议解析、不动实时输入与剪贴板逻辑。
+
+---
+
+## 十、官方文档来源（核对依据）
+
+**千问（阿里云百炼 / 千问 AI 平台）**
+- [Qwen-Audio-ASR-Streaming 客户端事件（2026-12-10 更新，run-task 参数全表）](https://help.aliyun.com/zh/model-studio/qwen-audio-asr-streaming-client-events)
+- [Qwen-Audio-ASR-Streaming Python SDK 参数表（含"标点不支持修改"）](https://help.aliyun.com/zh/model-studio/qwen-audio-asr-streaming-python-sdk)
+- [Qwen-Audio-ASR-Message 客户端事件（`disfluency_removal_enabled` / `intermediate_result_enabled` 只在这里）](https://platform.qianwenai.com/docs/api-reference/speech-recognition/qwen-asr-message/client-events)
+- [实时语音识别用户指南（文本润色/断句/敏感词/热词与上下文，含各模型差异）](https://docs.qwencloud.com/developer-guides/speech/asr-realtime)
+- [Paraformer 实时语音识别 SDK（`semantic_punctuation_enabled` = 语义断句）](https://help.aliyun.com/zh/model-studio/paraformer-real-time-speech-recognition-python-sdk)
+
+**豆包（火山引擎）**
+- [实时语音识别 2.0 接口参数（seedasr / enable_itn / enable_punc / enable_ddc / end_window_size / output_zh_variant / 敏感词 / 热词与上下文等）](https://docs.volcengine.com/docs/6561/2630027?lang=zh)
+- [大模型流式语音识别 API（协议与参数补充，含 `language` 仅整句端点生效）](https://docs.volcengine.com/docs/6561/1354869?lang=zh)
+
+**腾讯云**
+- [TokenHub Hy ASR 3.0 同步语音识别（v1.5.2 当前接口：`hy-asr-3.0`、Bearer API Key、`source_type` / `data_len` / `data` / `voice_encode_format`，2026-12-04 更新）](https://cloud.tencent.com/document/product/1823/141837)
+- [TokenHub 语音模型调用概览](https://cloud.tencent.com/document/product/1823/138804)
+- [TokenHub API 错误码说明（错误体 `error.message_zh` / `code` 解析依据）](https://cloud.tencent.com/document/product/1823/131595)
+- （v1.5.0 历史接口）[实时语音识别（WebSocket）参数表（`filter_modal` 三档 / `convert_num_mode` / `filter_punc` / `vad_silence_time`，2026-12-15 更新）](https://cloud.tencent.com/document/product/1093/48982)
+- （v1.5.0 历史接口）[实时语音识别 V2（WebSocket，声纹聚类版）参数表（`filter_modal` / `convert_num_mode` / `filter_dirty`）](https://cloud.tencent.com/document/api/1093/131127)
+
+---
+
+## 十一、v1.5.1 补充：千问双模型选择与参数差异（2026-12-17）
+
+### 11.1 为什么加模型下拉
+
+千问模型名又长又容易手打错；主人需要在两个官方 3.1 模型之间切换，同时保留填自定义模型名的能力。
+实现方式（egui 没有现成的「可输入下拉框」）：
+
+- `config.rs` 新增 `QWEN_MODELS: [(&str, &str); 2]`（模型名 → 下拉短名）与 `qwen_model_is_message(model)`；
+- `ui.rs::qwen_model_row`：左边 `ComboBox` 选两个预设（`流式识别（推荐）` / `语音消息`），右边仍是原输入框可手填；
+  下拉里手动填了非预设值时显示「自定义」，不冒充预设；输入框宽度按下拉**实际**渲染宽度扣减，避免把 580 宽窗口撑破；
+- 默认模型不变，仍是 `qwen-audio-3.1-asr-flash-streaming`；老配置不需要迁移。
+
+### 11.2 两个模型的官方参数差异（只改差异，不猜）
+
+| 参数 | `...-streaming` | `...-message` | 本程序处理 |
+|---|---|---|---|
+| `intermediate_result_enabled` | 不在流式参数表（天生返回中间结果） | 支持，**默认 false** | 只对 message 模型发送 `true`，否则实时输入要等松手才出字 |
+| `disfluency_removal_enabled`（口语顺滑） | 流式文档未提供 | 支持 | message 模型「口语顺滑」可用；流式模型界面灰掉并说明 |
+| `special_word_filter`（敏感词） | 支持（≤32 个） | 参数表里没有 | 只对非 message 模型发送；message 模型下输入框灰掉并写明原因 |
+| `keep_dialect` | 支持（仅 3.1） | 支持 | 仍按模型名含 `3.1` 判断后发送 |
+| `vad_model` / `max_sentence_silence` / `vocabulary` / `input.context` / `heartbeat` | 支持 | 支持 | 两个模型共用现有逻辑 |
+
+> 官方文档来源（2026-12-17 核对）：
+> - [qwen-audio-3.1-asr-flash-message 模型信息](https://help.aliyun.com/zh/model-studio/qwen-audio-3-1-asr-flash-message)
+> - [Qwen-Audio-ASR-Message 客户端事件](https://help.aliyun.com/zh/model-studio/qwen-asr-message-client-events)
+> - [Qwen-Audio-ASR-Message WebSocket 接入](https://help.aliyun.com/zh/model-studio/qwen-asr-message-websocket-api)
+> - [Qwen-Audio-ASR-Streaming 客户端事件](https://help.aliyun.com/zh/model-studio/qwen-audio-asr-streaming-client-events)
+
+### 11.3 同版本一起修的非开关问题
+
+- **快捷键状态机**：锁屏 / UAC / 切换桌面会漏掉修饰键松手事件，导致状态卡死后快捷键"按了没反应"。
+  按键时若钩子状态匹配不上当前快捷键、而 `GetAsyncKeyState` 的实时状态能匹配上，则采用实时状态校准；
+  被钩子吞掉的 Win 键保留原记账，不破坏「先 Win 后 Ctrl」；录音中长按自动重复不再覆盖 `held_vk`。
+- **录音尾帧**：`Feed::push` 停止后仍先处理声卡送来的最后一包缓冲，再补发残留尾帧，不再整包丢弃。
+- **配置保存顺序**：先校验快捷键并成功写盘，再切换全局钩子，避免写盘失败时钩子与配置文件不一致。
+- **更新重启提示**：安装完成后点「立刻重启」因录音/未保存被拦下时，原因显示在弹窗内（以前被遮罩盖住看不见）。
+- **启动容错**：配置里的快捷键非法时，回退默认值后同步改写配置里的显示值，界面与钩子一致。
+
+---
+
+## 十二、v1.5.2 补充：腾讯 TokenHub、个人词典与界面改版（2026-12-19，当前实现）
+
+### 12.1 腾讯云切换为 TokenHub 同步接口
+
+官方核对（2026-12-19）结论：原腾讯云实时 WebSocket v2 接口需要 AppID + SecretID + SecretKey 并在本地计算
+HMAC-SHA1 签名；而 **腾讯云 TokenHub 大模型服务平台**的语音识别接口只要求 `Authorization: Bearer <API Key>`，
+确实只填一个 API Key 即可调用。TokenHub 语音模型概览目前只有同步/异步接口，**没有实时流式识别接口**，
+所以软件改为「录音时本地缓存 → 松手后同步识别」：
+
+| 项 | 当前实现（v1.5.2） |
+|---|---|
+| 接口地址 | 默认 `POST https://tokenhub.tencentmaas.com/v1/tenlai/asrproxy/hy/sentence_recognition`；**可在「语音服务 → 接口地址」修改**（官方 WAND 同步地址：`https://tokenhub.tencentmaas.com/v1/wand/asrproxy/sync_transcribe`） |
+| 鉴权 | `Authorization: Bearer <API Key>`（TokenHub 控制台创建） |
+| 模型 | 默认 `hy-asr-3.0`；**可在「语音服务 → 模型」修改**（官方 WAND 同步接口可用 `hy-asr-3.0-preview` / `wand-asr-v1`） |
+| 请求体 | 默认 Hy 地址：`model`、`source_type: 1`（post body）、`data_len`（未 Base64 的 WAV 字节数）、`voice_encode_format: "wav"`、`data`（Base64 的 WAV）；WAND 同步地址：`model`、`voice_encode_format: "wav"`、`data`（官方文档不要求 `source_type` / `data_len`，程序自动省略） |
+| 音频格式 | 16kHz / 16bit / 单声道 PCM → 自带 44 字节头的 WAV（不依赖服务端默认采样率） |
+| 分段策略 | 默认接口官方单请求上限 60 秒 / Base64 后 3MB；程序按 **≤55 秒**切段逐段请求并按字符边界拼接文本（英文/数字间补空格，中文直接拼） |
+| 响应解析 | 成功 `output.text`（`output.status = completed` 或顶层 `status`）；失败按 TokenHub 错误体取 `error.message_zh` / `error.message` / `code`（空白 `message_zh` 自动回退 `message`） |
+| 配置字段 | `TencentConfig { api_key, model, base_url }`；老配置缺 `model` / `base_url` 时由 `#[serde(default)]` 落到官方默认值，旧 `app_id` 等字段被忽略（老配置仍需重填 API Key） |
+| 地址校验 | `credentials_ready` 与 `Tencent::new` 共用 `valid_endpoint`：要求 `http://` / `https://`、主机非空、无空白，写错会在开始录音前报错；千问 `base_url` 也做 `ws://` / `wss://` 校验 |
+| 依赖清理 | 不再需要本地签名，删除 `hmac` / `sha1` / `percent-encoding` 三个直接依赖（21 → 18） |
+
+腾讯下界面如实反映官方能力（不再有假开关）：
+
+- 「实时输入」禁用（同步接口松手后一次性返回结果）；
+- 「自动添加标点」「口语顺滑」「数字转书面格式」禁用并写明 TokenHub 无对应参数；
+- 「识别语言」固定显示「自动」并禁用（模型自动识别中英及多种方言）；
+- 个人词典仍可编辑但注明腾讯 TokenHub 不生效；
+- 「高级」页腾讯下只保留灰色说明，不再显示语气词力度 / 去掉句末句号控件。
+
+### 12.2 个人词典改为英文逗号分隔
+
+- 解析函数 `hotword_list` 按英文逗号`,`切分，同时兼容旧配置里的换行与中文逗号 `，`，去首尾空格、去空项；
+- 界面提示与占位文字改为「用英文逗号隔开，如：宝可梦,张三丰,BBVoxi」；
+- 敏感词解析拆成独立的 `line_list`，仍保持一行一个，不随个人词典改变。
+
+### 12.3 界面与按键布局（v1.5.2 改版）
+
+- **配色**：冷雾蓝底 + 白卡片 + 靛蓝主色 + 青绿（取自应用图标）点缀；卡片圆角 14、淡投影；WCAG 对比度测试同步校验新配色并保持通过。
+- **页头**：品牌名 20px，两行贴紧，右侧状态胶囊加浅色描边。
+- **页签**：四个页签改为凹槽导航轨；选中项白卡片 + accent 字 + 底部靛蓝→青绿渐变短线；悬停显示页签说明。
+- **设置行 / 开关 / 分段选择器**：补齐悬停与按下反馈（整行悬停淡 accent 底）；开关圆点加轻微投影；未选中分段按钮有悬停态。
+- **快捷键**：拆成一颗颗键帽（`Ctrl` `+` `Win`）；超长组合退回整块截断键帽，完整内容悬停可见；录制中改为强调色提示块。
+- **底部**：「最近识别」左侧加 3px 状态竖条（录音/出错红、提示琥珀、结果青绿、空灰）、标签列对齐；操作条改为左侧辅助操作、最右「版本号 + 保存」，主按钮悬停微调明度，次要按钮统一浅灰描边 + 状态反馈。
+- **弹窗**：新增 `primary_button` / `secondary_button` 辅助函数，弹窗内按钮也使用统一调色板并具备悬停/按下反馈。
+- **布局预算不变**：所有页签内容总高仍 ≤600px、卡片仍每页 1 张、520 最窄窗口不溢出；新增长快捷键行兜底测试。
+
+### 12.4 同版本修复的 5 个真实缺陷
+
+1. **快捷键自动重复漏键**（`hotkey.rs`）：按住触发键录着、先松修饰键结束录音后，触发键的自动重复 keydown 因 `mods_ok` 不再成立被放行，随后 keyup 又被 `held_vk` 吞掉 → 多打 `1111` 或修饰键卡住。修复：`held_vk == vk` 的自动重复继续吞。
+2. **不保存未回滚共享配置**（`ui.rs`）：点过「测试识别」后关窗选「不保存」，`edit` 回滚了但会话线程持有的 `shared_cfg` 仍是未保存配置。修复：`discard_changes` 末尾调用 `sync_to_shared`。
+3. **更新重启误报失败 + 隐藏窗口不收消息**（`ui.rs` / `main.rs`）：`RestartOk` 未清 `UpdateState::Restarting`，线程结束的 `Disconnected` 被判成更新失败；且 `poll_update` 只在 `ui()` 调用，窗口隐藏时老进程不退出。修复：`RestartOk` 收回 `Idle` 并丢弃接收端；`main::logic` 每帧也调用 `poll_update`。
+4. **错误/提示藏住最近结果**（`ui.rs`）：`result_strip` 优先级使 `last_result` 被 error/notice 盖住，提示文案却让用户去「最近识别」看。修复：结果并入同一行、标签可选中、悬停显示全文。
+5. **断链后收尾白卡**（`session.rs`）：`link_broken` 时仍调用 `close()`，发送/刷新各 5 秒超时最坏再卡 10 秒。修复：断链时跳过发关闭帧。
+
+### 12.5 二轮全量审查再修的 6 个问题
+
+1. **识别中状态与录音中分开**（`session.rs` / `ui.rs` / `main.rs`）：麦克风释放后等待结果（腾讯同步 HTTP 可能数秒）此前仍显示「录音中」；新增 `Snapshot.recognizing`，页面/托盘显示「识别中」，「测试识别」禁用、更新重启仍被拦截。
+2. **托盘「退出」绕过未保存确认**（`main.rs` / `ui.rs`）：设置里有未保存改动时点托盘退出会静默丢失改动 → 改为亮出设置窗并在底部写明「先点保存再退出」。
+3. **接口地址校验不完整**（`config.rs` / `asr/tencent.rs`）：`https://`、`https:// host` 等手滑输入此前显示「就绪」、录完整段才失败 → 新增 `valid_endpoint`，腾讯/千问在开始录音前拦截；`credentials_ready` 同步校验。
+4. **麦克风枚举失败瞎报「不在线」**（`ui.rs`）：枚举失败时已选设备被显示成「不在线（已拔掉或停用）」→ 改为显示「（麦克风列表读取失败，无法确认）」并给正确悬停提示。
+5. **多段识别结果粘连**（`asr/tencent.rs`）：超过 55 秒分段后各段 `trim` 直接拼接，英文/中英混说会出现 `helloworld` → 新增 `append_chunk_text`，英文/数字或英文标点边界补空格，中文直接拼。
+6. **空白 `message_zh` 挡住真正错误原因**（`asr/tencent.rs`）：`{"message_zh":"","message":"Invalid API key"}` 会丢掉失败原因 → 每个候选先过滤空白再回退。
+
+### 12.6 官方文档来源（2026-12-19 核对）
+
+- [TokenHub Hy ASR 3.0 同步语音识别](https://cloud.tencent.com/document/product/1823/141837)
+- [TokenHub Hy 同步语音识别（WAND 同步地址，`hy-asr-3.0-preview`）](https://cloud.tencent.com/document/product/1823/135791)
+- [TokenHub WAND 同步语音识别（`wand-asr-v1`）](https://cloud.tencent.com/document/product/1823/135793)
+- [TokenHub 语音模型调用概览](https://cloud.tencent.com/document/product/1823/138804)
+- [TokenHub API 错误码说明](https://cloud.tencent.com/document/product/1823/131595)
+
+### 12.7 测试与构建
+
+- 单元测试 **273 通过 / 0 失败 / 8 ignored**；`cargo clippy --all-targets` 零警告。
+- 发布产物：`dist\BBVoxi-1.5.2.exe`，8,833,536 字节，SHA-256 `E49C4DACABC5AC1795714A3A9ED06543416CF5FDC183CC5651017367BA07E321`。
+- 详见 [RELEASE_v1.5.2.md](./RELEASE_v1.5.2.md)。

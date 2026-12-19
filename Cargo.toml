@@ -1,9 +1,9 @@
 [package]
 name = "bbvoxi"
-# Cargo 要求 version 为 SemVer 三段式（1.5.0）；界面上以 v1.5.0 原样显示，
+# Cargo 要求 version 为 SemVer 三段式（1.5.2）；界面上以 v1.5.2 原样显示，
 # 主人靠它分辨"我测的到底是不是新版"，**自动更新也是拿它跟 GitHub 上的最新版本比**。
 # 发新版时务必改这里（只改发布产物名不行），详见 README「发布新版本」一节。
-version = "1.5.0"
+version = "1.5.2"
 edition = "2021"
 description = "BBVoxi - Windows 语音输入法：按住快捷键说话，松开即自动输入到光标处"
 rust-version = "1.80"
@@ -35,10 +35,7 @@ rustls = { version = "0.23", default-features = false, features = [
 ] }
 cpal = "0.17"
 flate2 = "1"
-hmac = "0.12"
-sha1 = "0.10"
 base64 = "0.22"
-percent-encoding = "2"
 uuid = { version = "1", features = ["v4"] }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",

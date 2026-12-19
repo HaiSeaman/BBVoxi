@@ -51,7 +51,7 @@ type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 /// WebSocket 关闭帧该怎么定性（三家共用一份，别各写各的）。
 ///
 /// 只有 `Close(Normal)`（或者压根没给码）才算"服务端正常收尾"；其余关闭码都是
-/// **异常**：过载、鉴权掉线、服务端超时……全都会以非常规码关连接。
+/// **异常**：过载、鉴权掉线、腾讯 60 秒引擎上限踢人……全都会以非常规码关连接。
 /// 以前千问和腾讯把任何关闭帧都当成"识别正常结束"，关闭码和原因一起丢掉，
 /// 于是主人看到的是「没有识别到内容，请靠近麦克风再说一次」—— 把服务端的问题
 /// 说成了主人自己的问题，排障方向被彻底带偏。豆包那边早就按这个规矩处理了。
@@ -65,10 +65,7 @@ pub(crate) fn parse_close(who: &str, frame: Option<CloseFrame>) -> Parsed {
             } else {
                 f.reason.as_str()
             };
-            Parsed::Error(format!(
-                "{who}提前关闭连接（{}）：{reason}",
-                close_hint(f.code)
-            ))
+            Parsed::Error(format!("{who}提前关闭连接（{}）：{reason}", close_hint(f.code)))
         }
         _ => Parsed::Finished,
     }
@@ -121,30 +118,22 @@ pub enum Parsed {
         finished: bool,
         id: Option<i64>,
     },
-    /// 同一帧里既有新的定稿快照、又带出了下一句的中间结果（豆包二遍模式常见）。
-    /// 先按编号替换定稿，再把中间结果续在后面，避免丢帧导致实时上屏卡一跳。
-    TextThenPartial {
-        final_text: String,
-        final_id: Option<i64>,
-        partial_text: String,
-        finished: bool,
-    },
     Finished,
     Error(String),
     Ignored,
 }
 
+/// WebSocket 实时后端（千问 / 豆包）。
 pub enum Backend {
     Qwen(qwen::Qwen),
     Doubao(doubao::Doubao),
-    Tencent(tencent::Tencent),
 }
 
 impl Backend {
     fn ready(&self) -> bool {
         match self {
             Backend::Qwen(q) => q.ready,
-            Backend::Doubao(_) | Backend::Tencent(_) => true,
+            Backend::Doubao(_) => true,
         }
     }
 
@@ -154,7 +143,6 @@ impl Backend {
         match self {
             Backend::Qwen(q) => Ok(q.start_messages()),
             Backend::Doubao(d) => d.start_messages(),
-            Backend::Tencent(_) => Ok(Vec::new()),
         }
     }
 
@@ -162,7 +150,6 @@ impl Backend {
         match self {
             Backend::Qwen(q) => q.audio_messages(pcm),
             Backend::Doubao(d) => d.audio_messages(pcm),
-            Backend::Tencent(t) => t.audio_messages(pcm),
         }
     }
 
@@ -170,7 +157,6 @@ impl Backend {
         match self {
             Backend::Qwen(q) => q.finish_messages(),
             Backend::Doubao(d) => d.finish_messages(),
-            Backend::Tencent(t) => t.finish_messages(),
         }
     }
 
@@ -178,16 +164,152 @@ impl Backend {
         match self {
             Backend::Qwen(q) => q.parse(msg),
             Backend::Doubao(d) => d.parse(msg),
-            Backend::Tencent(t) => t.parse(msg),
         }
     }
 }
 
-pub struct AsrClient {
+/// 一条已经建立并完成握手的 WebSocket 连接
+struct WsConn {
     sink: SplitSink<Ws, Message>,
     msgs: Receiver<Message>,
     reader: tokio::task::JoinHandle<()>,
     backend: Backend,
+}
+
+impl WsConn {
+    async fn connect(cfg: &Config) -> Result<Self> {
+        let (url, headers) = request_spec(cfg)?;
+        let mut request = url
+            .as_str()
+            .into_client_request()
+            .with_context(|| format!("非法接口地址：{url}"))?;
+        for (name, value) in headers {
+            let name = name
+                .parse::<tokio_tungstenite::tungstenite::http::HeaderName>()
+                .with_context(|| format!("非法请求头名：{name}"))?;
+            request
+                .headers_mut()
+                .insert(name, HeaderValue::from_str(&value).context("非法请求头值")?);
+        }
+
+        let (ws, _resp) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(request))
+            .await
+            .context("连接 ASR 服务超时（5 秒）")?
+            .context("连接 ASR 服务失败（请检查网络、API Key 与接口地址）")?;
+
+        let (sink, stream) = ws.split();
+        // 有界通道：服务端帧不能无上限地堆进内存（见 MSG_CHANNEL_CAPACITY）
+        let (tx, msgs) = channel(MSG_CHANNEL_CAPACITY);
+        let reader = tokio::spawn(forward_frames(stream, tx));
+
+        let mut conn = Self {
+            sink,
+            msgs,
+            reader,
+            backend: build_backend(cfg),
+        };
+
+        for msg in conn.backend.start_messages()? {
+            conn.send(msg, "发送启动指令").await?;
+        }
+
+        // 千问需要等 task-started 才能发音频；豆包立即可发
+        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+        while !conn.backend.ready() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                bail!("服务端握手超时");
+            }
+            match tokio::time::timeout(remaining, conn.msgs.recv()).await {
+                Ok(Some(msg)) => match conn.backend.parse(msg) {
+                    Parsed::Error(e) => bail!(e),
+                    Parsed::Finished => bail!("服务端在握手阶段结束了任务"),
+                    _ => {}
+                },
+                Ok(None) => bail!("连接被服务端关闭"),
+                Err(_) => bail!("服务端握手超时"),
+            }
+        }
+        Ok(conn)
+    }
+
+    /// 发一帧，并强制带上超时。
+    ///
+    /// 为什么必须加超时：见 `SEND_TIMEOUT` 的说明 —— 网络半死时 `sink.send`
+    /// 的 await 会永远不返回，整个会话就此卡死。这里统一包一层。
+    async fn send(&mut self, msg: Message, what: &str) -> Result<()> {
+        tokio::time::timeout(SEND_TIMEOUT, self.sink.send(msg))
+            .await
+            .with_context(|| format!("发送超时（网络可能已断开）：{what}"))?
+            .with_context(|| format!("{what}失败"))?;
+        Ok(())
+    }
+
+    async fn send_audio(&mut self, pcm: &[i16]) -> Result<()> {
+        for msg in self.backend.audio_message(pcm) {
+            self.send(msg, "发送音频").await?;
+        }
+        Ok(())
+    }
+
+    async fn finish(&mut self) -> Result<()> {
+        for msg in self.backend.finish_messages() {
+            self.send(msg, "发送结束指令").await?;
+        }
+        Ok(())
+    }
+
+    /// 主动发一条关闭帧并 flush，让服务端看到的是「正常关闭」而不是异常断开。
+    ///
+    /// 为什么要有它：以前全程不发关闭帧，`Drop` 又直接 `reader.abort()`，服务端
+    /// 只能把连接当成异常中断，关闭原因/错误码的语义全部丢失，排障时看不到线索。
+    /// `Drop` 里不能 await，所以只能由会话在收尾时显式调一次
+    /// （见 `session::run_session` —— 以前它是个没人调用的死函数，等于白写）。
+    async fn close(&mut self) -> Result<()> {
+        self.send(Message::Close(None), "发送关闭帧").await?;
+        // `send` 已隐含一次 flush，这里再显式刷一次，确保关闭帧真的落到线上
+        tokio::time::timeout(SEND_TIMEOUT, self.sink.flush())
+            .await
+            .with_context(|| "刷新关闭帧超时（网络可能已断开）")?
+            .context("刷新关闭帧失败")?;
+        Ok(())
+    }
+
+    /// 取一条消息（None 表示连接已结束）
+    async fn recv(&mut self) -> Option<Message> {
+        let msg = self.msgs.recv().await;
+        // 收到对端的关闭帧时，必须先把「关闭应答」flush 出去再把它交出去 ——
+        // 否则我们这条连接对服务端而言仍是异常断开，关闭诊断信息一样拿不到。
+        // 这里能用 `&mut self`（`recv` 是 async 的），而 `Drop` 里不能 await。
+        if matches!(msg, Some(Message::Close(_))) {
+            let _ = tokio::time::timeout(SEND_TIMEOUT, async {
+                let _ = self.sink.send(Message::Close(None)).await;
+                let _ = self.sink.flush().await;
+            })
+            .await;
+        }
+        msg
+    }
+
+    fn handle(&mut self, msg: Message) -> Parsed {
+        self.backend.parse(msg)
+    }
+}
+
+impl Drop for WsConn {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+/// 识别传输层：千问 / 豆包走 WebSocket 实时流，腾讯云走 TokenHub 同步 HTTP。
+enum Transport {
+    Ws(Box<WsConn>),
+    Tencent(tencent::Tencent),
+}
+
+pub struct AsrClient {
+    transport: Transport,
     /// 识别结果的累积状态（定稿文本 / 中间结果 / 是否结束 / 服务端错误）
     pub state: Transcript,
 }
@@ -243,19 +365,6 @@ impl Transcript {
                 // 内容没变（重复上报被挡住）就不回报，界面才不会跟着抖一下
                 changed.then(|| (kind, self.display_text()))
             }
-            Parsed::TextThenPartial {
-                final_text,
-                final_id,
-                partial_text,
-                finished,
-            } => {
-                let final_changed = self.apply_text(Kind::Final, &final_text, final_id);
-                let partial_changed = self.apply_text(Kind::Partial, &partial_text, None);
-                if finished {
-                    self.done = true;
-                }
-                (final_changed || partial_changed).then(|| (Kind::Final, self.display_text()))
-            }
             Parsed::Finished => {
                 self.done = true;
                 None
@@ -283,8 +392,7 @@ impl Transcript {
                 if let (Some(id), Some(last)) = (id, self.last_final_id) {
                     if id <= last {
                         crate::log::log(format!(
-                            "丢弃迟到的中间结果（句子 #{id} 已定稿，最新 #{last}，{} 字）",
-                            text.chars().count()
+                            "丢弃迟到的中间结果（句子 #{id} 已定稿，最新 #{last}）：{text}"
                         ));
                         return false;
                     }
@@ -311,8 +419,7 @@ impl Transcript {
                         // 再来一条只会在屏幕上重复一遍（正是"多打一份字"）。
                         // 宁可丢掉"对旧句的修正"，也不让同一句出现两次。
                         crate::log::log(format!(
-                            "丢弃重复上报的旧定稿（句子 #{id}，最新 #{last}，{} 字）",
-                            text.chars().count()
+                            "丢弃重复上报的旧定稿（句子 #{id}，最新 #{last}）：{text}"
                         ));
                         return false;
                     }
@@ -325,11 +432,10 @@ impl Transcript {
                     // 一条定稿只记一条日志（替换/首次各一种），免得排障时被刷屏
                     if replaced {
                         crate::log::log(format!(
-                            "同号定稿再次上报（句子 #{id}），已替换（{} 字）",
-                            text.chars().count()
+                            "同号定稿再次上报（句子 #{id}），已替换为最新内容：{text}"
                         ));
                     } else {
-                        crate::log::log(format!("定稿（句子 #{id}，{} 字）", text.chars().count()));
+                        crate::log::log(format!("定稿（句子 #{id}）：{text}"));
                     }
                 }
                 self.partial_text.clear();
@@ -351,123 +457,68 @@ impl Transcript {
 impl AsrClient {
     pub async fn connect(cfg: &Config) -> Result<Self> {
         ensure_crypto_provider();
-        let (url, headers) = request_spec(cfg)?;
-        let mut request = url
-            .as_str()
-            .into_client_request()
-            .with_context(|| format!("非法接口地址：{url}"))?;
-        for (name, value) in headers {
-            let name = name
-                .parse::<tokio_tungstenite::tungstenite::http::HeaderName>()
-                .with_context(|| format!("非法请求头名：{name}"))?;
-            request
-                .headers_mut()
-                .insert(name, HeaderValue::from_str(&value).context("非法请求头值")?);
+        if cfg.provider == Provider::Tencent {
+            // 腾讯云 TokenHub 是同步 HTTP 接口：录音期间不发请求，松手后一次性识别
+            let backend = tencent::Tencent::new(&cfg.tencent)?;
+            crate::log::log("ASR 已就绪：腾讯云 TokenHub（松手后同步识别）");
+            return Ok(Self {
+                transport: Transport::Tencent(backend),
+                state: Transcript::default(),
+            });
         }
-
-        let (ws, _resp) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(request))
-            .await
-            .context("连接 ASR 服务超时（5 秒）")?
-            .context("连接 ASR 服务失败（请检查网络、API Key 与接口地址）")?;
-
-        let (sink, stream) = ws.split();
-        // 有界通道：服务端帧不能无上限地堆进内存（见 MSG_CHANNEL_CAPACITY）
-        let (tx, msgs) = channel(MSG_CHANNEL_CAPACITY);
-        let reader = tokio::spawn(forward_frames(stream, tx));
-
-        let mut client = AsrClient {
-            sink,
-            msgs,
-            reader,
-            backend: build_backend(cfg),
-            state: Transcript::default(),
-        };
-
-        for msg in client.backend.start_messages()? {
-            client.send_timed(msg, "发送启动指令").await?;
-        }
-
-        // 千问需要等 task-started 才能发音频；豆包/腾讯立即可发
-        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
-        while !client.backend.ready() {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                bail!("服务端握手超时");
-            }
-            match tokio::time::timeout(remaining, client.msgs.recv()).await {
-                Ok(Some(msg)) => match client.backend.parse(msg) {
-                    Parsed::Error(e) => bail!(e),
-                    Parsed::Finished => bail!("服务端在握手阶段结束了任务"),
-                    _ => {}
-                },
-                Ok(None) => bail!("连接被服务端关闭"),
-                Err(_) => bail!("服务端握手超时"),
-            }
-        }
+        let conn = WsConn::connect(cfg).await?;
         crate::log::log(format!("ASR 已连接：{}", cfg.provider.label()));
-        Ok(client)
+        Ok(Self {
+            transport: Transport::Ws(Box::new(conn)),
+            state: Transcript::default(),
+        })
     }
 
     pub async fn send_audio(&mut self, pcm: &[i16]) -> Result<()> {
-        for msg in self.backend.audio_message(pcm) {
-            self.send_timed(msg, "发送音频").await?;
+        match &mut self.transport {
+            Transport::Ws(ws) => ws.send_audio(pcm).await,
+            Transport::Tencent(t) => {
+                t.push_audio(pcm);
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     pub async fn finish(&mut self) -> Result<()> {
-        for msg in self.backend.finish_messages() {
-            self.send_timed(msg, "发送结束指令").await?;
+        let results = match &mut self.transport {
+            Transport::Ws(ws) => {
+                ws.finish().await?;
+                return Ok(());
+            }
+            Transport::Tencent(t) => t.recognize().await,
+        };
+        for parsed in results {
+            self.state.absorb(parsed);
         }
         Ok(())
     }
 
-    /// 发一帧，并强制带上超时。
-    ///
-    /// 为什么必须加超时：见 `SEND_TIMEOUT` 的说明 —— 网络半死时 `sink.send`
-    /// 的 await 会永远不返回，整个会话就此卡死。这里统一包一层。
-    async fn send_timed(&mut self, msg: Message, what: &str) -> Result<()> {
-        tokio::time::timeout(SEND_TIMEOUT, self.sink.send(msg))
-            .await
-            .with_context(|| format!("发送超时（网络可能已断开）：{what}"))?
-            .with_context(|| format!("{what}失败"))?;
-        Ok(())
-    }
-
-    /// 主动发一条关闭帧并 flush，让服务端看到的是「正常关闭」而不是异常断开。
-    ///
-    /// 为什么要有它：以前全程不发关闭帧，`Drop` 又直接 `reader.abort()`，服务端
-    /// 只能把连接当成异常中断，关闭原因/错误码的语义全部丢失，排障时看不到线索。
-    /// `Drop` 里不能 await，所以只能由会话在收尾时显式调一次
-    /// （见 `session::run_session` —— 以前它是个没人调用的死函数，等于白写）。
     pub async fn close(&mut self) -> Result<()> {
-        self.send_timed(Message::Close(None), "发送关闭帧").await?;
-        // `send` 已隐含一次 flush，这里再显式刷一次，确保关闭帧真的落到线上
-        tokio::time::timeout(SEND_TIMEOUT, self.sink.flush())
-            .await
-            .with_context(|| "刷新关闭帧超时（网络可能已断开）")?
-            .context("刷新关闭帧失败")?;
-        Ok(())
+        match &mut self.transport {
+            Transport::Ws(ws) => ws.close().await,
+            Transport::Tencent(_) => Ok(()),
+        }
     }
 
     /// 取一条消息（None 表示连接已结束）
     pub async fn recv(&mut self) -> Option<Message> {
-        let msg = self.msgs.recv().await;
-        // 收到对端的关闭帧时，必须先把「关闭应答」flush 出去再把它交出去 ——
-        // 否则我们这条连接对服务端而言仍是异常断开，关闭诊断信息一样拿不到。
-        // 这里能用 `&mut self`（`recv` 是 async 的），而 `Drop` 里不能 await。
-        if matches!(msg, Some(Message::Close(_))) {
-            let _ = tokio::time::timeout(SEND_TIMEOUT, async {
-                let _ = self.sink.send(Message::Close(None)).await;
-                let _ = self.sink.flush().await;
-            })
-            .await;
+        match &mut self.transport {
+            Transport::Ws(ws) => ws.recv().await,
+            // 同步接口在录音期间没有下行消息；松手后的 finish() 会直接写满状态并结束会话
+            Transport::Tencent(_) => std::future::pending().await,
         }
-        msg
     }
 
     pub fn handle(&mut self, msg: Message) -> Option<(Kind, String)> {
-        let parsed = self.backend.parse(msg);
+        let parsed = match &mut self.transport {
+            Transport::Ws(ws) => ws.handle(msg),
+            Transport::Tencent(_) => Parsed::Ignored,
+        };
         self.state.absorb(parsed)
     }
 
@@ -488,12 +539,6 @@ pub fn merge_result(final_text: &str, partial_text: &str) -> String {
         partial_text.trim().to_string()
     } else {
         format!("{}{}", final_text, partial_text).trim().to_string()
-    }
-}
-
-impl Drop for AsrClient {
-    fn drop(&mut self) {
-        self.reader.abort();
     }
 }
 
@@ -543,14 +588,23 @@ fn build_backend(cfg: &Config) -> Backend {
     match cfg.provider {
         Provider::Qwen => Backend::Qwen(qwen::Qwen::new(&cfg.qwen, &cfg.options)),
         Provider::Doubao => Backend::Doubao(doubao::Doubao::new(&cfg.doubao, &cfg.options)),
-        Provider::Tencent => Backend::Tencent(tencent::Tencent::new()),
+        Provider::Tencent => unreachable!("腾讯云走同步接口，不构建 WebSocket 后端"),
     }
 }
 
-/// 个人词典解析：一行一个词，去首尾空格、去空行。
-/// 千问（vocabulary + context）、豆包（request.corpus.context 热词）和
-/// 腾讯（hotword_list 临时热词表）共用这一份解析，保证三家看到的词表一致。
+/// 个人词典解析：用英文逗号分隔（兼容旧配置里的换行与中文逗号），
+/// 去首尾空格、去空项。千问（vocabulary + context）和豆包（request.context 热词）
+/// 共用这一份解析，保证两家看到的词表永远一致。
 pub fn hotword_list(s: &str) -> Vec<String> {
+    s.split([',', '，', '\n', '\r'])
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// 敏感词解析：仍然是一行一个（不按逗号拆，免得把含逗号的敏感词拆开）。
+pub fn line_list(s: &str) -> Vec<String> {
     s.lines()
         .map(str::trim)
         .filter(|w| !w.is_empty())
@@ -577,32 +631,22 @@ pub fn request_spec(cfg: &Config) -> Result<(String, Vec<(String, String)>)> {
                 cfg.doubao.endpoint()
             }
             .to_string(),
-            {
-                let id = uuid::Uuid::new_v4().to_string();
-                vec![
-                    (
-                        "X-Api-Key".to_string(),
-                        cfg.doubao.api_key.trim().to_string(),
-                    ),
-                    (
-                        "X-Api-Resource-Id".to_string(),
-                        cfg.doubao.resource_id.trim().to_string(),
-                    ),
-                    // 2.0 文档请求头表：X-Api-Request-Id 必选；Connect-Id 为旧示例字段，一并保留兼容。
-                    ("X-Api-Request-Id".to_string(), id.clone()),
-                    ("X-Api-Connect-Id".to_string(), id),
-                ]
-            },
+            vec![
+                (
+                    "X-Api-Key".to_string(),
+                    cfg.doubao.api_key.trim().to_string(),
+                ),
+                (
+                    "X-Api-Resource-Id".to_string(),
+                    cfg.doubao.resource_id.trim().to_string(),
+                ),
+                (
+                    "X-Api-Connect-Id".to_string(),
+                    uuid::Uuid::new_v4().to_string(),
+                ),
+            ],
         )),
-        Provider::Tencent => Ok((
-            tencent::signed_url(
-                &cfg.tencent,
-                cfg.options.smooth,
-                &cfg.options.language,
-                &cfg.options.hotwords,
-            )?,
-            Vec::new(),
-        )),
+        Provider::Tencent => bail!("腾讯云使用 TokenHub 同步接口，不需要建立 WebSocket 连接"),
     }
 }
 
@@ -772,5 +816,47 @@ mod tests {
         t.absorb(text(Kind::Final, "你好。", None));
         t.absorb(text(Kind::Final, "你好。", None));
         assert_eq!(t.final_text, "你好。你好。");
+    }
+
+    /// 个人词典改用英文逗号分隔；旧配置里的换行、中文逗号也要兼容，
+    /// 不能因为升级就丢掉老用户填的词。
+    #[test]
+    fn hotword_list_splits_on_english_commas_and_old_newlines() {
+        assert_eq!(
+            hotword_list(" 宝可梦 , 张三丰,BBVoxi, ,"),
+            vec!["宝可梦", "张三丰", "BBVoxi"]
+        );
+        assert_eq!(hotword_list("旧词一\n旧词二\n\n"), vec!["旧词一", "旧词二"]);
+        assert_eq!(hotword_list("逗号一，逗号二"), vec!["逗号一", "逗号二"]);
+        assert!(hotword_list("  ,， \n").is_empty());
+    }
+
+    /// 敏感词不跟着个人词典改成逗号分隔：仍是一行一个。
+    #[test]
+    fn sensitive_line_list_keeps_one_per_line() {
+        assert_eq!(line_list("密码\n 身份证 \n\n"), vec!["密码", "身份证"]);
+        assert_eq!(line_list("甲,乙"), vec!["甲,乙"]);
+    }
+
+    /// 腾讯 TokenHub 走同步接口：没有 Key 时 connect 就必须报错，不能等到录完才说；
+    /// 填了 Key 则不发任何网络请求就能就绪，空音频收尾直接结束会话（不联网）。
+    #[tokio::test]
+    async fn tencent_connect_requires_api_key_and_needs_no_websocket() {
+        let mut cfg = Config {
+            provider: Provider::Tencent,
+            ..Config::default()
+        };
+        assert!(
+            AsrClient::connect(&cfg).await.is_err(),
+            "空 API Key 必须在开始录音前报错"
+        );
+        cfg.tencent.api_key = "sk-test".into();
+        let mut client = AsrClient::connect(&cfg)
+            .await
+            .expect("填了 API Key 就该就绪（不需要 WebSocket 连接）");
+        assert!(request_spec(&cfg).is_err(), "腾讯不走 WebSocket 请求规格");
+        client.finish().await.unwrap();
+        assert!(client.state.done, "空音频收尾也必须结束会话，不能让主人干等");
+        assert!(client.take_result().is_empty());
     }
 }

@@ -291,6 +291,14 @@ enum TrayState {
     Error,
 }
 
+/// 托盘菜单「开始/停止录音」项当前该显示什么
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrayMenuState {
+    Idle,
+    Recording,
+    Recognizing,
+}
+
 struct App {
     settings: ui::SettingsApp,
     shared: Arc<Shared>,
@@ -300,8 +308,8 @@ struct App {
     /// 托盘是开机静默启动后**唯一**的可见入口，永久放弃等于主人再也看不到任何界面。
     tray_failed_at: Option<std::time::Instant>,
     tray_state: TrayState,
-    /// 上一次写入托盘菜单的录音状态（None = 尚未设置过）
-    tray_recording: Option<bool>,
+    /// 上一次写入托盘菜单的录音/识别状态（None = 尚未设置过）
+    tray_menu_state: Option<TrayMenuState>,
     /// 上一次写入托盘的提示文字
     tray_tooltip: Option<String>,
     /// 启动时要求把设置窗置前（--settings）
@@ -328,7 +336,7 @@ struct App {
 impl App {
     fn new(
         cc: &eframe::CreationContext<'_>,
-        cfg: Config,
+        mut cfg: Config,
         force_settings: bool,
         start_visible: bool,
         win_pos: [f32; 2],
@@ -351,7 +359,11 @@ impl App {
                     "快捷键配置「{}」无法解析（{e}），已回退默认 Ctrl+Win",
                     cfg.hotkey
                 ));
-                hotkey::Hotkey::default()
+                // 界面显示的快捷键必须和钩子真正在等的那个一致，否则主人会看到
+                // 一个「写着某组合、按了却没反应」的假设置；回退默认值后顺手改掉。
+                let fallback = hotkey::Hotkey::default();
+                cfg.hotkey = fallback.to_config();
+                fallback
             }
         };
         if let Err(e) = hotkey::spawn(hotkey, cmd_tx.clone(), paused.clone()) {
@@ -373,7 +385,7 @@ impl App {
             tray: None,
             tray_failed_at: None,
             tray_state: TrayState::Idle,
-            tray_recording: None,
+            tray_menu_state: None,
             tray_tooltip: None,
             focus_once: force_settings,
             pending_focus_at: None,
@@ -457,19 +469,29 @@ impl App {
                 self.tray_state = state;
             }
         }
-        // 菜单文案只在状态翻转时改一次，避免每帧都去动原生菜单
-        if self.tray_recording != Some(snap.recording) {
-            self.record_item.set_text(if snap.recording {
-                "停止录音"
-            } else {
-                "开始录音"
+        // 菜单文案只在状态翻转时改一次，避免每帧都去动原生菜单。
+        // 麦克风已释放、正在等服务端结果时显示「识别中…」，不能继续写成「停止录音」。
+        let menu_state = if snap.recording {
+            TrayMenuState::Recording
+        } else if snap.recognizing {
+            TrayMenuState::Recognizing
+        } else {
+            TrayMenuState::Idle
+        };
+        if self.tray_menu_state != Some(menu_state) {
+            self.record_item.set_text(match menu_state {
+                TrayMenuState::Recording => "停止录音",
+                TrayMenuState::Recognizing => "识别中…",
+                TrayMenuState::Idle => "开始录音",
             });
-            self.tray_recording = Some(snap.recording);
+            self.tray_menu_state = Some(menu_state);
         }
         // 没有悬浮条了，托盘提示文字就是唯一的状态反馈。
         // 提示语优先于错误：它说的正是"刚这次结果在哪、该干什么"。
         let tooltip = if snap.recording {
             "BBVoxi · 正在录音，结束请再点一次或用快捷键".to_string()
+        } else if snap.recognizing {
+            "BBVoxi · 正在识别，请稍候…".to_string()
         } else if let Some(notice) = &snap.notice {
             format!("BBVoxi · {notice}")
         } else if snap.error.is_some() {
@@ -520,6 +542,11 @@ impl eframe::App for App {
             }
         }
         self.sync_tray();
+
+        // 更新线程的消息也要在后台帧里收：窗口收起时 `ui()` 不再绘制，
+        // 只在 `ui()` 里收的话，「重启成功」会被永远卡在通道里 —— 老进程不退出、
+        // 新进程抢不到单实例锁只能退出，最后结果是一个进程都不剩。
+        self.settings.poll_update();
 
         // 改键捕捉必须跟着设置界面一起结束：界面收起后 `ui()` 不再运行，
         // 若 `paused` 留在 true，全局快捷键会**彻底失效**且毫无提示。
@@ -579,19 +606,32 @@ impl eframe::App for App {
             if event.id == self.open_item.id() {
                 self.show_settings(ctx);
             } else if event.id == self.record_item.id() {
-                let recording = self.shared.snapshot().recording;
-                log::log(if recording {
-                    "托盘：停止录音"
+                let snap = self.shared.snapshot();
+                if snap.recognizing {
+                    log::log("托盘：正在识别，忽略开始/停止录音");
                 } else {
-                    "托盘：开始录音"
-                });
-                let _ = self
-                    .cmd_tx
-                    .send(if recording { Cmd::Stop } else { Cmd::Start });
+                    let recording = snap.recording;
+                    log::log(if recording {
+                        "托盘：停止录音"
+                    } else {
+                        "托盘：开始录音"
+                    });
+                    let _ = self
+                        .cmd_tx
+                        .send(if recording { Cmd::Stop } else { Cmd::Start });
+                }
             } else if event.id == self.quit_item.id() {
-                log::log("用户退出");
-                self.tray = None; // 先析构托盘图标：process::exit 不跑 Drop，图标会一直残留在托盘
-                std::process::exit(0);
+                // 设置里改了东西还没保存时，直接退出会把改动静默丢掉；
+                // 亮出设置窗并说明原因，让主人自己决定是保存还是放弃。
+                if self.settings.has_unsaved_changes() {
+                    log::log("托盘退出被拦下：设置里有未保存的改动");
+                    self.show_settings(ctx);
+                    self.settings.warn_unsaved_before_quit();
+                } else {
+                    log::log("用户退出");
+                    self.tray = None; // 先析构托盘图标：process::exit 不跑 Drop，图标会一直残留在托盘
+                    std::process::exit(0);
+                }
             }
         }
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {

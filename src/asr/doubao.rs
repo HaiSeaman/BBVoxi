@@ -2,9 +2,9 @@
 //! 地址已核实：双向流式 wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async
 //!             高精度   wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream
 //! 二进制协议：4 字节头 + 4 字节 payload 长度(大端) + payload；JSON 体 gzip 压缩。
-//! 模式由端点（async/nostream）和 `enable_nonstream` 决定，官方 WebSocket 协议里没有 `StreamMode` 字段。
+//! 2.0 资源（volc.seedasr.sauc.duration）的 StreamMode 只能是 1 或 2。
 
-use super::{hotword_list, pcm_bytes, Kind, Parsed};
+use super::{hotword_list, line_list, pcm_bytes, Kind, Parsed};
 use crate::config::{DoubaoConfig, Options};
 use anyhow::{Context, Result};
 use flate2::read::GzDecoder;
@@ -42,8 +42,7 @@ const MAX_DECOMPRESSED_FRAME: usize = 8 * 1024 * 1024;
 const DECODE_FAILURE_LIMIT: u32 = 5;
 
 pub struct Doubao {
-    /// 是否开启二遍识别（bigmodel_async 的双向流式优化版）。
-    two_pass: bool,
+    stream_mode: u8,
     options: Options,
     /// 留一帧缓冲，最后一帧要打「结束包」标记
     buffered: Option<Vec<u8>>,
@@ -62,9 +61,9 @@ pub struct Doubao {
 
 /// 豆包官方 language 参数取值（BCP-47 格式）。
 ///
-/// 官方文档中 `language` 位于 **audio 对象下**（`audio.language`），并且
-/// **只在整句（bigmodel_nostream）端点上生效**，所以选了语言就必须同时切整句端点
-/// （见 `Doubao::new` 与 `request_spec` 里同一个判定条件）。
+/// 官方限制：language **只在整句（bigmodel_nostream）端点上生效**，
+/// 所以选了语言就必须同时切整句端点 + StreamMode=1（见 `Doubao::new`
+/// 与 `request_spec` 里同一个判定条件）。
 pub fn language_code(lang: &str) -> Option<&'static str> {
     match lang {
         "auto" => None,
@@ -84,10 +83,14 @@ pub fn language_code(lang: &str) -> Option<&'static str> {
 impl Doubao {
     pub fn new(cfg: &DoubaoConfig, options: &Options) -> Self {
         Self {
-            // 高精度模式用 nostream 端点（不开二遍）；选了识别语言（非 auto）也走
-            // nostream：官方的 language 参数只在整句端点上生效（见 `language_code`）。
-            // 其余情况走 bigmodel_async，并开启二遍识别（enable_nonstream=true）。
-            two_pass: !(cfg.high_accuracy || options.language != "auto"),
+            // 2.0 资源只接受 1（整句）或 2（双向流式 + 二次识别）；高精度模式用
+            // nostream 端点配 1。选了识别语言（非 auto）也强制 1：官方的 language
+            // 参数只在整句端点上生效（见 `language_code` 的说明）。
+            stream_mode: if cfg.high_accuracy || options.language != "auto" {
+                1
+            } else {
+                2
+            },
             options: options.clone(),
             buffered: None,
             reported: String::new(),
@@ -98,30 +101,58 @@ impl Doubao {
 
     /// 启动指令（返回 Result：压缩失败要往上抛，见 `gzip`）
     pub fn start_messages(&self) -> Result<Vec<Message>> {
+        // 静音判停阈值：0 = 用官方默认 800ms（与升级前一致）；否则用用户选的档位。
+        // 官方范围 [300, 5000]，界面上只给安全档位，这里再 clamp 一次防手改配置。
+        let end_window = if self.options.sentence_silence_ms > 0 {
+            self.options.sentence_silence_ms.clamp(300, 5000)
+        } else {
+            800
+        };
         let mut body = json!({
             "audio": { "format": "pcm", "codec": "raw", "rate": 16_000, "bits": 16, "channel": 1 },
             "request": {
                 "model_name": "bigmodel",
-                "enable_itn": true,
+                "StreamMode": self.stream_mode,
+                "enable_itn": self.options.itn,
                 "enable_punc": self.options.auto_punctuation,
                 "enable_ddc": self.options.smooth,
-                "enable_nonstream": self.two_pass,
+                "enable_nonstream": self.stream_mode == 2,
                 "show_utterances": true,
                 "result_type": "full",
-                "end_window_size": 800
+                "end_window_size": end_window
             }
         });
-        // 识别语言位于 audio 下（官方 WebSocket 协议表：audio.language），且仅整句端点生效；
-        // 端点切换已在 request_spec / Doubao::new 联动。
-        if let Some(code) = language_code(&self.options.language) {
-            body["audio"]["language"] = json!(code);
+        // 繁体输出（官方 output_zh_variant）。简体是「不传该参数」，
+        // 所以这里只在选了繁体时才写进去，默认行为与升级前完全一致。
+        if let Some(v) = self.options.zh_variant.api_value() {
+            body["request"]["output_zh_variant"] = json!(v);
         }
-        // 个人词典（热词）：2.0 官方要求放在 request.corpus.context，且值是
-        // **序列化后的 JSON 字符串**（不是嵌套对象）。
+        // 首字加速：官方的加速分数默认 0（= 不加速），所以必须跟开关一起发，
+        // 只发开关等于没开。
+        if self.options.first_word_accel {
+            body["request"]["enable_accelerate_text"] = json!(true);
+            body["request"]["accelerate_score"] = json!(10);
+        }
+        // 敏感词：官方要求值是**序列化后的 JSON 字符串**，列表是纯字符串数组
+        // （和千问的 `word_list` 对象格式不同，别抄错）。
+        let sensitive = line_list(&self.options.sensitive_words);
+        if !sensitive.is_empty() {
+            let rule = json!({
+                "system_reserved_filter": false,
+                "filter_with_signed": sensitive
+            });
+            body["request"]["sensitive_words_filter"] = json!(rule.to_string());
+        }
+        // 识别语言（官方参数，仅整句端点生效——stream_mode/端点选择已在上面联动）
+        if let Some(code) = language_code(&self.options.language) {
+            body["request"]["language"] = json!(code);
+        }
+        // 个人词典（热词）。注意官方格式：request.context 是**序列化后的 JSON 字符串**，
+        // 不是嵌套对象（文档原例：{"hotwords":[{"word":"..."}]} 要整体当字符串传）。
         let hotwords = hotword_list(&self.options.hotwords);
         if !hotwords.is_empty() {
             let ctx = json!({ "hotwords": hotwords.iter().map(|w| json!({ "word": w })).collect::<Vec<_>>() });
-            body["request"]["corpus"]["context"] = json!(ctx.to_string());
+            body["request"]["context"] = json!(ctx.to_string());
         }
         let payload = gzip(body.to_string().as_bytes())?;
         Ok(vec![frame(
@@ -223,7 +254,7 @@ impl Doubao {
                     continue;
                 }
                 if u["definite"].as_bool().unwrap_or(false) {
-                    push_utterance(&mut definite, text);
+                    definite.push_str(text);
                 }
             }
             // 当前这句还没定稿的尾部：只取最后一条非定稿片段
@@ -250,22 +281,11 @@ impl Doubao {
         // `finished` 必须跟着文本一起上报：最后一包可能同时带着新定稿的句子，
         // 只回文本的话会话就等不到结束（主人松手后白等 8 秒超时）。
         if !newly_final.is_empty() {
-            if !partial.is_empty() {
-                // 同一帧可能同时带出新定稿和下一句的中间结果（服务端只在结果变化时回包）。
-                // 以前这里只报定稿、把 partial 丢掉，实时上屏要等下一帧才补出下一句。
-                Parsed::TextThenPartial {
-                    final_text: newly_final,
-                    final_id: Some(DOUBAO_FINAL_ID),
-                    partial_text: partial,
-                    finished: self.finished,
-                }
-            } else {
-                Parsed::Text {
-                    kind: Kind::Final,
-                    text: newly_final,
-                    finished: self.finished,
-                    id: Some(DOUBAO_FINAL_ID),
-                }
+            Parsed::Text {
+                kind: Kind::Final,
+                text: newly_final,
+                finished: self.finished,
+                id: Some(DOUBAO_FINAL_ID),
             }
         } else if !partial.is_empty() {
             Parsed::Text {
@@ -280,17 +300,6 @@ impl Doubao {
             Parsed::Ignored
         }
     }
-}
-
-/// 拼接定稿分句：中文/日文等 CJK 直接连写；两侧都是 ASCII 且都不是空白时补一个空格，
-/// 避免英文多句粘成 `hello worldhow are you`。
-fn push_utterance(acc: &mut String, text: &str) {
-    if let (Some(prev), Some(next)) = (acc.chars().last(), text.chars().next()) {
-        if prev.is_ascii() && next.is_ascii() && !prev.is_whitespace() && !next.is_whitespace() {
-            acc.push(' ');
-        }
-    }
-    acc.push_str(text);
 }
 
 /// 组装一个协议帧
@@ -418,9 +427,115 @@ fn gzip(data: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ZhVariant;
 
     fn cfg() -> DoubaoConfig {
         DoubaoConfig::default()
+    }
+
+    /// 取出启动帧解压后的 JSON（新用例统一走它，免得每处重复解压代码）
+    fn start_body(c: &DoubaoConfig, o: &Options) -> serde_json::Value {
+        let d = Doubao::new(c, o);
+        let start = d.start_messages().expect("启动帧压缩不应失败");
+        let Message::Binary(bytes) = &start[0] else {
+            panic!("应为二进制帧")
+        };
+        let mut out = Vec::new();
+        GzDecoder::new(&bytes[8..]).read_to_end(&mut out).unwrap();
+        serde_json::from_slice(&out).unwrap()
+    }
+
+    /// 数字转书面格式：跟随「数字转书面格式」开关（之前写死 true）
+    #[test]
+    fn itn_toggle_reaches_enable_itn() {
+        let on = start_body(&cfg(), &Options::default());
+        assert_eq!(on["request"]["enable_itn"], true);
+        let off = start_body(
+            &cfg(),
+            &Options {
+                itn: false,
+                ..Options::default()
+            },
+        );
+        assert_eq!(off["request"]["enable_itn"], false);
+    }
+
+    /// 停顿断句时长：选了用选项，没选保持官方的 800ms（行为与升级前一致）
+    #[test]
+    fn end_window_size_uses_option_or_default() {
+        let default = start_body(&cfg(), &Options::default());
+        assert_eq!(default["request"]["end_window_size"], 800);
+        let chosen = start_body(
+            &cfg(),
+            &Options {
+                sentence_silence_ms: 1500,
+                ..Options::default()
+            },
+        );
+        assert_eq!(chosen["request"]["end_window_size"], 1500);
+    }
+
+    /// 繁体输出：简体（默认）不传该参数；其余三种按官方取值传
+    #[test]
+    fn zh_variant_only_sent_when_not_simplified() {
+        let simple = start_body(&cfg(), &Options::default());
+        assert!(simple["request"]["output_zh_variant"].is_null());
+
+        for (v, expect) in [
+            (ZhVariant::Traditional, "traditional"),
+            (ZhVariant::Taiwan, "tw"),
+            (ZhVariant::HongKong, "hk"),
+        ] {
+            let body = start_body(
+                &cfg(),
+                &Options {
+                    zh_variant: v,
+                    ..Options::default()
+                },
+            );
+            assert_eq!(body["request"]["output_zh_variant"], expect);
+        }
+    }
+
+    /// 首字加速：开的时候两个字段必须一起出现（只发开关、不发分数等于没加速）
+    #[test]
+    fn first_word_accel_sets_flag_and_score() {
+        let off = start_body(&cfg(), &Options::default());
+        assert!(off["request"]["enable_accelerate_text"].is_null());
+
+        let on = start_body(
+            &cfg(),
+            &Options {
+                first_word_accel: true,
+                ..Options::default()
+            },
+        );
+        assert_eq!(on["request"]["enable_accelerate_text"], true);
+        assert_eq!(on["request"]["accelerate_score"], 10);
+    }
+
+    /// 敏感词：官方要求值是**序列化后的 JSON 字符串**，列表是纯字符串数组；
+    /// 没填词时字段完全不出现。
+    #[test]
+    fn sensitive_words_filter_is_json_string() {
+        let empty = start_body(&cfg(), &Options::default());
+        assert!(empty["request"]["sensitive_words_filter"].is_null());
+
+        let body = start_body(
+            &cfg(),
+            &Options {
+                sensitive_words: " 密码 \n\n身份证\n".into(),
+                ..Options::default()
+            },
+        );
+        let raw = body["request"]["sensitive_words_filter"]
+            .as_str()
+            .expect("sensitive_words_filter 必须是字符串（官方格式）");
+        let parsed: serde_json::Value = serde_json::from_str(raw).expect("字符串里应是合法 JSON");
+        assert_eq!(parsed["filter_with_signed"][0], "密码");
+        assert_eq!(parsed["filter_with_signed"][1], "身份证");
+        assert_eq!(parsed["filter_with_signed"].as_array().map(Vec::len), Some(2));
+        assert_eq!(parsed["system_reserved_filter"], false);
     }
 
     #[test]
@@ -440,16 +555,12 @@ mod tests {
             .expect("payload 应能解压");
         let body: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(body["audio"]["rate"], 16_000);
-        assert!(
-            body["request"]["StreamMode"].is_null(),
-            "官方 WebSocket 协议没有 StreamMode 字段"
-        );
+        assert_eq!(body["request"]["StreamMode"], 2);
         assert_eq!(body["request"]["model_name"], "bigmodel");
-        assert_eq!(body["request"]["enable_nonstream"], true);
     }
 
     #[test]
-    fn high_accuracy_mode_turns_off_second_pass() {
+    fn high_accuracy_mode_uses_stream_mode_1() {
         let mut c = cfg();
         c.high_accuracy = true;
         let d = Doubao::new(&c, &Options::default());
@@ -460,15 +571,15 @@ mod tests {
         let mut out = Vec::new();
         GzDecoder::new(&bytes[8..]).read_to_end(&mut out).unwrap();
         let body: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        assert!(body["request"]["StreamMode"].is_null());
+        assert_eq!(body["request"]["StreamMode"], 1);
         assert_eq!(body["request"]["enable_nonstream"], false);
     }
 
-    /// 识别语言联动：选了语言（非 auto）→ 走整句端点 + 在 audio.language 传官方
+    /// 识别语言联动：选了语言（非 auto）→ StreamMode 强制 1（整句）+ 传官方
     /// language 参数；「自动」则一个都不带，行为与升级前完全一致。
     /// （官方限制：language 仅整句端点生效，端点切换在 request_spec 里联动。）
     #[test]
-    fn language_selection_forces_nostream_and_sends_audio_language() {
+    fn language_selection_forces_nostream_and_sends_language() {
         let o = Options {
             language: "ja".into(),
             ..Options::default()
@@ -481,14 +592,8 @@ mod tests {
         let mut out = Vec::new();
         GzDecoder::new(&bytes[8..]).read_to_end(&mut out).unwrap();
         let body: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(
-            body["audio"]["language"], "ja-JP",
-            "language 必须位于 audio 下"
-        );
-        assert!(
-            body["request"]["language"].is_null(),
-            "request 下不该有 language"
-        );
+        assert_eq!(body["request"]["StreamMode"], 1, "选语言必须强制整句模式");
+        assert_eq!(body["request"]["language"], "ja-JP");
         assert_eq!(body["request"]["enable_nonstream"], false);
 
         // 自动：不传 language
@@ -500,13 +605,13 @@ mod tests {
         let mut out = Vec::new();
         GzDecoder::new(&bytes[8..]).read_to_end(&mut out).unwrap();
         let body: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        assert!(body["audio"]["language"].is_null(), "自动模式不带 language");
+        assert!(body["request"]["language"].is_null(), "自动模式不带 language");
     }
 
-    /// 个人词典（热词）：2.0 官方要求放在 request.corpus.context，且必须是
-    /// **序列化后的 JSON 字符串**（不是嵌套对象）；没填词时字段完全不出现。
+    /// 个人词典（热词）：豆包的 request.context 必须是**序列化后的 JSON 字符串**
+    /// （官方文档格式），不是嵌套对象；没填词时字段完全不出现。
     #[test]
-    fn hotwords_go_into_corpus_context_as_serialized_string() {
+    fn hotwords_go_into_context_as_serialized_string() {
         let o = Options {
             hotwords: " 宝可梦 \n张三丰\n\n".into(),
             ..Options::default()
@@ -519,14 +624,8 @@ mod tests {
         let mut out = Vec::new();
         GzDecoder::new(&bytes[8..]).read_to_end(&mut out).unwrap();
         let body: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        // 关键断言：位于 corpus.context，值是字符串，解析回来恰好是两个词
-        assert!(
-            body["request"]["context"].is_null(),
-            "不能放在 request.context"
-        );
-        let ctx = body["request"]["corpus"]["context"]
-            .as_str()
-            .expect("corpus.context 必须是字符串");
+        // 关键断言：context 是字符串，值解析回来恰好是两个词（空行/空格被去掉）
+        let ctx = body["request"]["context"].as_str().expect("context 必须是字符串");
         let parsed: serde_json::Value = serde_json::from_str(ctx).unwrap();
         assert_eq!(parsed["hotwords"][0]["word"], "宝可梦");
         assert_eq!(parsed["hotwords"][1]["word"], "张三丰");
@@ -541,54 +640,7 @@ mod tests {
         let mut out = Vec::new();
         GzDecoder::new(&bytes[8..]).read_to_end(&mut out).unwrap();
         let body: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        assert!(
-            body["request"]["corpus"]["context"].is_null(),
-            "没填词不带 context"
-        );
-    }
-
-    /// 同一帧里既有新定稿又有下一句中间结果时，两者都要上报；
-    /// 不能只要定稿就把 partial 丢掉（那会让实时上屏卡一跳）。
-    #[test]
-    fn new_final_and_next_partial_in_same_frame_are_both_reported() {
-        let mut d = Doubao::new(&cfg(), &Options::default());
-        let body = json!({
-            "result": { "utterances": [
-                { "text": "你好", "definite": true },
-                { "text": "世界", "definite": false }
-            ] }
-        });
-        match d.parse(server_frame(&body.to_string())) {
-            Parsed::TextThenPartial {
-                final_text,
-                partial_text,
-                ..
-            } => {
-                assert_eq!(final_text, "你好");
-                assert_eq!(partial_text, "世界");
-            }
-            other => panic!("应同时上报定稿与中间结果，实际：{other:?}"),
-        }
-    }
-
-    /// 英文多句定稿快照之间要补空格；中文不能凭空多出空格。
-    #[test]
-    fn definite_snapshot_spaces_english_but_not_chinese() {
-        let mut d = Doubao::new(&cfg(), &Options::default());
-        let body = json!({
-            "result": { "utterances": [
-                { "text": "hello", "definite": true },
-                { "text": "world", "definite": true }
-            ] }
-        });
-        match d.parse(server_frame(&body.to_string())) {
-            Parsed::Text { text, .. } => assert_eq!(text, "hello world"),
-            other => panic!("应上报定稿，实际：{other:?}"),
-        }
-        let mut zh = String::new();
-        push_utterance(&mut zh, "你好");
-        push_utterance(&mut zh, "世界");
-        assert_eq!(zh, "你好世界");
+        assert!(body["request"]["context"].is_null(), "没填词不带 context");
     }
 
     #[test]
@@ -649,15 +701,11 @@ mod tests {
         });
         let parsed = d.parse(server_frame(&body.to_string()));
         match parsed {
-            Parsed::TextThenPartial {
-                final_text,
-                partial_text,
-                ..
-            } => {
-                assert_eq!(final_text, "你好");
-                assert_eq!(partial_text, "世界");
+            Parsed::Text { kind, text, .. } => {
+                assert_eq!(kind, Kind::Final);
+                assert_eq!(text, "你好");
             }
-            _ => panic!("应同时返回定稿和当前中间结果"),
+            _ => panic!("应返回稳态结果"),
         }
         // 下一包：第二句也变为稳态，且标记为最后一包 → 快照为全部定稿
         let body2 = json!({

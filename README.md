@@ -5,25 +5,30 @@
 
 
 
-> **最新版本**：v1.5.0（2026-12-19，Stable）
-> 详细发布说明见 [docs/RELEASE_v1.5.0.md](./docs/RELEASE_v1.5.0.md)，所有历史版本见 [docs/版本历史.md](./docs/版本历史.md)。
+> **最新版本**：v1.5.2（2026-12-19，Stable）
+> 详细发布说明见 [docs/RELEASE_v1.5.2.md](./docs/RELEASE_v1.5.2.md)，所有历史版本见 [docs/版本历史.md](./docs/版本历史.md)。
 
 按住一个全局快捷键说话，松开后识别结果**自动打到光标所在的位置**——就像输入法正常打字一样，没有多余窗口。
 
-- **单文件**：`BBVoxi-1.5.0.exe`，无需安装，双击即用
+- **单文件**：`BBVoxi-1.5.2.exe`，无需安装，双击即用
 - **一键自动更新**（1.4.1 起）：设置窗底部「检查更新」→ 问一句 → 自动下载 → **核对 SHA-256** → 替换自身 → 重启；国内网络走系统代理（实测快 10 倍），失败给「手动下载」兜底
 - **录音麦克风可选**（1.4.1 起）：「通用」页下拉列出本机所有录音设备，选中的设备不在线时**自动回退系统默认**并提醒
-- **设置界面页签化**（1.4.0 起）：顶部三页签「语音服务 / 识别选项 / 通用」，每行「标题 + 说明 + 右侧控件」，窗口加宽到 580；说明文字直接写在行里（一眼看懂）
+- **设置界面焕新**（1.4.0 页签化，1.5.2 全面重排）：顶部四页签「语音服务 / 识别选项 / 高级 / 通用」改为凹槽导航轨；快捷键拆成一颗颗键帽显示；按钮补齐悬停/按下反馈；「保存」固定在最右下角；底部「最近识别」增加状态竖条
+- **腾讯云只需 API Key**（1.5.2 起）：腾讯云改为接入 **TokenHub 混元 Hy ASR 3.0 同步接口**，只需在 TokenHub 控制台填一个 API Key（Bearer 鉴权），不再需要 App ID / Secret ID / Secret Key 与本地签名；「语音服务 → 腾讯云」同时提供**模型**与**接口地址**输入框（默认 `hy-asr-3.0` + 官方 Hy ASR 3.0 同步地址，一般不用改，也可按官网切换 `hy-asr-3.0-preview` / WAND 同步接口）；录音在本地打包成 WAV，松手后按 ≤55 秒分段同步识别
+- **模型开关全打通**（1.5.0 起，1.5.2 同步腾讯新接口）：修掉 3 个"拨了没用"的假开关（千问标点 / 中间结果 / 顺滑），按各家官方文档补齐模型开关（数字格式、停顿断句、保留方言、输出繁体、首字加速、敏感词打码等）；官方不支持的项会灰掉并写明原因（腾讯 TokenHub 接口没有这些参数，相关开关在腾讯下如实禁用）
+- **千问模型可选**（1.5.1 起）：「语音服务 → 模型」新增下拉栏，可直接选 `qwen-audio-3.1-asr-flash-streaming`（流式识别，默认）或 `qwen-audio-3.1-asr-flash-message`（语音消息），右边输入框仍可手填其他模型名；message 模型按官方文档自动打开流式中间结果、不发官方未定义的敏感词参数
+- **快捷键更稳**（1.5.1 起，1.5.2 补修）：锁屏 / UAC 回来后不再因修饰键状态卡死而"按了没反应"；纯修饰键组合长按自动重复不再写错记账；1.5.2 再修「先松修饰键后，触发键自动重复漏给前台导致多打 `1111` 或按键卡住」
+- **录音结尾不丢字**（1.5.1 起）：停止录音时声卡送来的最后一包缓冲不再被直接丢弃，尾巴最多的一小段话也能送进识别
 - **三种主题**（1.4.0 起）：跟随系统 / 浅色 / 深色，点一下**立即生效并落盘**（改颜色不用再点保存）
-- **个人词典（热词）**：一行一个词，人名、品牌名、术语优先命中（千问走即时热词 + 上下文、豆包走 `request.corpus.context`、腾讯走临时热词表 `hotword_list`）
-- **识别语言可选**：自动 / 中文 / 英语 / 粤语 / 日语 / 韩语 / 法语 / 德语 / 俄语 / 西班牙语；豆包切 `audio.language` 与整句端点，腾讯切换对应语言引擎，千问通过 `language_hints` 提示模型
-- **边说话边打字**：识别结果实时写入光标处，识别被修正时自动回退重打（成熟输入法的做法）；双击 exe 可唤醒后台实例
+- **个人词典（热词）**（1.4.0 起，1.5.2 改格式）：用**英文逗号**隔开（如 `宝可梦,张三丰,BBVoxi`），不再一行一个词；兼容老配置里的换行和中文逗号；人名、品牌名、术语优先命中（千问 / 豆包生效，腾讯 TokenHub 接口暂不支持）
+- **识别语言可选**（1.4.0 起）：自动 / 中文 / 英语 / 粤语 / 日语 / 韩语 / 法语 / 德语 / 俄语 / 西班牙语；豆包自动切换对应参数，腾讯 TokenHub 的 hy-asr-3.0 模型自动识别中英文与多种方言
+- **边说话边打字**：识别结果实时写入光标处，识别被修正时自动回退重打（千问 / 豆包支持；腾讯 TokenHub 同步接口在松手后一次性返回结果）；双击 exe 可唤醒后台实例
 - **按多久说多久**：不限制单次录音时长
 - **打不进去也不丢字**：识别结果**每次都留一份到剪贴板**（默认开）——有些程序不认逐字注入（远程桌面、部分 Electron/Java），而"字到底有没有打进目标程序"客户端**无法核实**，所以留一份最稳；随时 `Ctrl+V` 取回
 - **中途失败也不丢字**（1.3.3 起）：网络超时、麦克风异常时会照常把服务端已定稿的那句取回来并交付，并说清原因
 - **不打扰**：结果改走剪贴板时**不弹窗**，只在托盘悬浮文字与设置窗里说明
 - **关窗有分寸**（1.3.3 起）：改过配置还没保存时，点 ✕ 会先问一句（保存并关闭 / 不保存 / 取消）
-- **三家服务商可切换**：阿里云百炼（千问，模型下拉可选 **3.1 流式 / 3.1 整句**，也可自定义模型名）、火山引擎（豆包）、腾讯云 ASR（默认 `Hy-ASR`）
+- **三家服务商可切换**：阿里云百炼（千问，默认模型已升级到 **3.1**）、火山引擎（豆包）、腾讯云 TokenHub（只需填 API Key）
 
 ---
 
@@ -31,16 +36,16 @@
 
 ### 直接用（推荐）
 
-从 Releases 下载 `BBVoxi-1.5.0.exe` → 双击运行 → 托盘出现图标 → 首次运行会弹出设置窗；已在运行时再次双击即弹出设置窗。
+从 Releases 下载 `BBVoxi-1.5.2.exe` → 双击运行 → 托盘出现图标 → 首次运行会弹出设置窗；已在运行时再次双击即弹出设置窗。
 
-> 升级提示：**1.4.0 及更早的版本没有自动更新功能**，这次请手动下载覆盖；
-> 从 1.4.1 起，以后升级只要点设置窗底部的「检查更新」即可。
+> 升级提示：**1.4.0 及更早的版本没有自动更新功能**，请手动下载覆盖；
+> 1.4.1 及以后的版本，直接在设置窗底部点「检查更新」即可升到 1.5.2。
 
 ### 从源码构建
 
 ```bash
 cargo build --release     # 产物：target/release/bbvoxi.exe（约 8 MB）
-cargo test                # 单元测试（当前 248 条全绿，另有 7 条手动/需真机环境的用例标了 ignore）
+cargo test                # 单元测试（当前 273 条全绿，另有 8 条手动/需真机环境的用例标了 ignore）
 ```
 
 构建要求：Rust 1.80+（MSVC 工具链，Windows）。
@@ -50,24 +55,24 @@ exe 图标由 `build.rs` 调用 Windows SDK 的 `rc.exe` 编译进二进制；**
 
 自动更新是**从 GitHub Releases 读最新版本号**的，所以每次发版必须按这个顺序来：
 
-1. 改 `Cargo.toml` 里的 `version`（例如 `1.4.2`）—— **这一步不能忘**：
+1. 改 `Cargo.toml` 里的 `version`（例如 `1.5.2`）—— **这一步不能忘**：
    界面上的版本号、"检查更新"的比较基准都用它。忘了改，老版本会认为"已是最新"，
    更新按钮永远不动。
-2. `cargo build --release`，把 `target\release\bbvoxi.exe` 改名成 `BBVoxi-1.4.2.exe`
+2. `cargo build --release`，把 `target\release\bbvoxi.exe` 改名成 `BBVoxi-1.5.2.exe`
    （名字随意，但**必须是 `.exe` 结尾**——更新程序只认 exe 资产）。
-3. 在 GitHub 上建一个 Release，**tag 写版本号**（`1.4.2` 或 `v1.4.2` 都认），
+3. 在 GitHub 上建一个 Release，**tag 写版本号**（`1.5.2` 或 `v1.5.2` 都认），
    把 exe 作为资产传上去。
 
 之后老版本的用户点设置窗里的「检查更新」，就会看到新版本、下载、核对 SHA-256
 指纹（GitHub 会给每个资产算好）、替换自己并重启。**不需要额外维护版本清单文件。**
 
-> 可直接复制粘贴的 Release 标题与正文：见 [docs/GITHUB发布文案-v1.4.1.md](./docs/GITHUB发布文案-v1.4.1.md)（按版本换一份即可）。
+> 可直接复制粘贴的 Release 标题与正文：见 [docs/GITHUB发布文案-v1.5.2.md](./docs/GITHUB发布文案-v1.5.2.md)（英文版见 [docs/GITHUB_RELEASE_v1.5.2_EN.md](./docs/GITHUB_RELEASE_v1.5.2_EN.md)；历史版本按版本号各找各的）。
 
 ### 首次使用 5 步
 
-1. 「语音服务」页选服务商，填 API Key（腾讯云填三元组）
+1. 「语音服务」页选服务商，填 API Key（腾讯云在 TokenHub 控制台创建 API Key 粘贴即可，无需 App ID / Secret）
 2. 点「测试识别（5 秒）」，说一句话确认能出字（结果只显示在窗口里，不会往外打字）
-3. 「识别选项」页按需勾选（标点 / 口语顺滑 / 识别语言 / 个人词典），「通用」页可改快捷键、选择录音用的麦克风、开机自启与界面主题
+3. 「识别选项」页按需勾选（标点 / 口语顺滑 / 识别语言 / 个人词典），「高级」页调当前服务商的模型开关（数字转换 / 断句 / 方言 / 繁体 / 敏感词等），「通用」页可改快捷键、选择录音用的麦克风、开机自启与界面主题
 4. 点「保存」，之后**关闭窗口 = 最小化到托盘**
 5. 在任意程序的光标处**按住快捷键说话，松开即输入**
 
@@ -115,7 +120,7 @@ exe 图标由 `build.rs` 调用 Windows SDK 的 `rc.exe` 编译进二进制；**
               ▼
 ┌──── session.rs（一次会话）────────────────────┐
 │ ① audio.rs     麦克风采集 → 重采样 16k → 100ms 帧 │
-│ ② asr/          WebSocket 推流 + 解析三家协议   │
+│ ② asr/          WebSocket 推流 / 腾讯同步识别 + 解析 │
 │ ③ typer.rs      中间结果实时差分写入 / 注入失败时切通道 │
 │ ④ injector.rs   SendInput 逐字注入 / 退格 / Ctrl+V   │
 │ ⑤ clipboard.rs  粘贴兜底与结果留底（只碰文本）        │
@@ -131,16 +136,16 @@ exe 图标由 `build.rs` 调用 Windows SDK 的 `rc.exe` 编译进二进制；**
 | `main.rs` | 入口：panic 日志钩子、单实例互斥量 + 跨实例唤醒、中文字体、托盘图标与菜单、图标资源 |
 | `hotkey.rs` | 全局低级键盘钩子：修饰键状态、触发/松开判定、吞键、快捷键解析 |
 | `audio.rs` | cpal 采集；任意格式→单声道 f32；重采样到 16kHz（高于 16k 盒式滤波降采样，低于 16k 线性插值升采样）；100ms 分帧 |
-| `asr/mod.rs` | 三家共用的 WebSocket 客户端框架、连接握手、结果累积 |
+| `asr/mod.rs` | 识别客户端框架：千问/豆包走 WebSocket 实时流，腾讯 TokenHub 走同步 HTTP；连接握手、结果累积与去重 |
 | `asr/qwen.rs` | 千问：`run-task` → 二进制音频 → `result-generated` → `finish-task` |
 | `asr/doubao.rs` | 豆包：四段式二进制头、gzip 解包、`definite` 二遍识别 |
-| `asr/tencent.rs` | 腾讯云：URL 签名鉴权、`slice_type` 分段稳态 |
+| `asr/tencent.rs` | 腾讯云 TokenHub：API Key Bearer 鉴权、本地 WAV 打包、≤55 秒分段同步识别 |
 | `injector.rs` | `SendInput` + `KEYEVENTF_UNICODE` 注入；`Ctrl+V` 粘贴兜底；退格；修饰键重置 |
 | `clipboard.rs` | 剪贴板纯文本读写（兜底粘贴 / 结果留底用），Win32 `GlobalAlloc` + 写完回读核对（写进去就留着，不还原） |
 | `typer.rs` | 实时输入：已发送文本 vs 期望文本求差分，增量补打 + 纠正回退；注入失败时切换兜底通道 |
 | `session.rs` | 会话编排：采集→推流→收结果→打字→收尾对账 |
-| `ui.rs` | egui 设置窗：顶部三页签（语音服务 / 识别选项 / 通用）+ 行卡片布局；调色板与真 WCAG 对比度校验、说明提示气泡、状态消息 10 秒自动退场、关窗未保存确认；三种主题（跟随系统 / 浅色 / 深色）即时切换 |
-| `config.rs` | 配置模型 + 写死的官方接口地址 + `%APPDATA%` 持久化 + 版本迁移（旧默认值一次性自动升级） |
+| `ui.rs` | egui 设置窗：顶部四页签（语音服务 / 识别选项 / 高级 / 通用）导航轨 + 行卡片布局；键帽式快捷键显示、按钮悬停/按下反馈、底部「最近识别」状态竖条；调色板与真 WCAG 对比度校验、状态消息 10 秒自动退场、关窗未保存确认；三种主题（跟随系统 / 浅色 / 深色）即时切换 |
+| `config.rs` | 配置模型 + 写死的官方接口地址 + `%APPDATA%` 持久化 + 版本迁移（旧默认值一次性自动升级）+ 模型功能开关字段与按服务商的能力判定（`disabled_reason`） |
 | `update.rs` | 自动更新：查 GitHub 最新发布 → 下载 exe → 核对 SHA-256 指纹 → 用 `self-replace` 替换自身 → 重启；优先走系统代理（实测快 10 倍），代理不可用时退回直连 |
 | `autostart.rs` | 开机自启（注册表 Run 项，值里带 `--autostart` 以便开机静默启动；按路径判定是否真的指向本程序） |
 | `log.rs` | 滚动日志（单份上限 2MB，另留 2 份旧日志；多实例串行化） |
@@ -221,31 +226,36 @@ exe 图标由 `build.rs` 调用 Windows SDK 的 `rc.exe` 编译进二进制；**
 
 ### 5. 三家协议要点
 
-| | 千问 | 豆包 | 腾讯云 |
+| | 千问 | 豆包 | 腾讯云（TokenHub） |
 |---|---|---|---|
-| 接口 | `wss://dashscope.aliyuncs.com/api-ws/v1/inference` | `wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async`（实时）/ `bigmodel_nostream`（整句） | `wss://asr.cloud.tencent.com/asr/v2/<AppId>?签名` |
-| 鉴权 | `Authorization: Bearer <key>` | `X-Api-Key` / `X-Api-Resource-Id` / `X-Api-Request-Id`（同时带 `Connect-Id` 兼容旧示例） | URL 参数签名（HMAC-SHA1 + Base64） |
-| 中间结果 | `sentence_end = false` | `definite = false` | `slice_type = 1`（**0 也算**：首帧就带文本，以前被丢掉，短音频会误报"没有识别到内容"） |
-| 定稿 | `sentence_end = true` | `definite = true`（二遍优化后） | `slice_type = 2` |
-| 特性 | 心跳 `heartbeat:true` 防静音断连；3.1 支持近场 VAD；整句模型支持去语气词 | 二次识别（更准，Final 可能改写中间结果）；热词走 `request.corpus.context` | 默认引擎 `Hy-ASR`（支持 5 分钟内、16k 单声道 PCM）；热词走临时热词表 `hotword_list` |
+| 接口 | `wss://dashscope.aliyuncs.com/api-ws/v1/inference` | `wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async`（实时）/ `bigmodel_nostream`（整句） | 默认 `https://tokenhub.tencentmaas.com/v1/tenlai/asrproxy/hy/sentence_recognition`（同步 POST，可在设置里改；官方 WAND 同步地址为 `https://tokenhub.tencentmaas.com/v1/wand/asrproxy/sync_transcribe`） |
+| 鉴权 | `Authorization: Bearer <key>` | `X-Api-Key` / `X-Api-Resource-Id` / `X-Api-Connect-Id` | `Authorization: Bearer <API Key>`（TokenHub） |
+| 中间结果 | `sentence_end = false` | `definite = false` | 无（同步接口：松手后一次性返回） |
+| 定稿 | `sentence_end = true` | `definite = true`（二遍优化后） | HTTP 响应 `output.text`（`output.status = completed`） |
+| 特性 | 心跳 `heartbeat:true` 防静音断连；**3.1** 支持近场 VAD、保留方言、停顿断句；可选两个模型：`qwen-audio-3.1-asr-flash-streaming`（默认，流式）与 `qwen-audio-3.1-asr-flash-message`（语音消息，需显式打开 `intermediate_result_enabled` 才有中间结果） | 二次识别（更准，Final 可能改写中间结果）；热词走请求级 `context` | 默认模型 `hy-asr-3.0`（中英及多种方言自动识别，可在设置里改；官方另有 `hy-asr-3.0-preview` / `wand-asr-v1` 走 WAND 同步地址）；本地 16k PCM 打包成 WAV，松手后按 ≤55 秒分段依次 POST（默认接口官方上限 60 秒 / Base64 后 3MB）；无实时流式 |
 
-接口地址写死在 `config.rs`，用户不用手填。
+接口地址写死在 `config.rs`，用户不用手填（腾讯只需填 API Key，不需要 App ID / Secret）。
 
-识别选项与各家的参数映射（界面上不支持当前服务商的开关会禁用并注明）：
+模型开关与三家的参数映射（分布在「识别选项」与「高级」两页；官方不支持的项会灰掉并注明）：
 
-| 设置 | 千问 | 豆包 | 腾讯云 |
+| 设置 | 千问 | 豆包 | 腾讯云（TokenHub 同步接口） |
 |---|---|---|---|
-| 自动添加标点 | 千问实时模型自动加标点、无关闭参数（界面禁用；仅自定义 Paraformer 模型时传 `semantic_punctuation_enabled`） | `enable_punc` | 服务端决定（界面禁用） |
-| 口语顺滑 | 仅整句模型 `qwen-audio-3.1-asr-flash-message` 传 `disfluency_removal_enabled`（流式模型不支持，界面禁用） | `enable_ddc` | `filter_modal`（仅 `16k_zh*` 等中文普通话引擎支持，`Hy-ASR` 不下发且在界面禁用） |
-| 个人词典（热词） | `vocabulary`（即时热词，词→权重 4，最多 2000）+ `input.context` 上下文增强（单轮截断到 400 字符） | `request.corpus.context`（`{"hotwords":[{"word":"…"}]}` 的**序列化字符串**） | `hotword_list` 临时热词表（`词\|10,词\|10`，最多 128 个，URL 编码） |
-| 识别语言 | `language_hints`（zh/en/ja/ko/fr/de/ru/es；粤语靠自动检测） | `audio.language`（BCP-47，**仅整句端点生效** → 选语言自动切 `bigmodel_nostream`） | 映射语言引擎 `16k_zh` / `16k_yue` / `16k_en` / `16k_ja` / `16k_ko` / `16k_fr` / `16k_de` / `16k_es`（俄语无实时引擎，明确报错） |
+| 自动添加标点 | 官方固定开启，无开关（界面禁用） | `enable_punc` | 官方参数表无此项（界面禁用） |
+| 口语顺滑 | 流式模型官方未提供（界面禁用）；选 `message` 模型时可用（`disfluency_removal_enabled`） | `enable_ddc` | 官方参数表无此项（界面禁用） |
+| 数字转书面格式 | 官方无开关（界面禁用） | `enable_itn` | 官方参数表无此项（界面禁用） |
+| 停顿断句 | `max_sentence_silence`（200~6000ms，默认 800） | `end_window_size`（300~5000ms，默认 800） | 无此参数 |
+| 保留方言说法 | `keep_dialect`（仅 3.1 系列） | — | — |
+| 输出繁体 | — | `output_zh_variant` | — |
+| 首字加速 | — | `enable_accelerate_text` + `accelerate_score` | — |
+| 敏感词替换 | `special_word_filter`（≤32 个；仅流式模型，`message` 模型界面禁用） | `sensitive_words_filter` | 官方参数表无此项 |
+| 个人词典（热词） | `vocabulary`（即时热词，词→权重 4）+ `input.context` 上下文增强 | `request.context`（`{"hotwords":[{"word":"…"}]}` 的**序列化字符串**） | 无热词参数（界面注明此处不生效） |
+| 识别语言 | 模型自身多语种自动检测（无需参数） | `language`（BCP-47，**仅整句端点生效** → 选语言自动切 `bigmodel_nostream` + `StreamMode=1`） | 模型自动识别中文、英文与多种方言，无语言参数（界面固定「自动」并禁用） |
 
-千问模型下拉支持两个预置项 + 自定义模型名：
-
-- `qwen-audio-3.1-asr-flash-streaming`：持续返回中间 + 最终结果；固定传 `vad_model = near_meeting_16k`、`heartbeat = true`，不传 `intermediate_result_enabled` / `disfluency_removal_enabled` / `semantic_punctuation_enabled`（官方流式参数表无这些字段）。
-- `qwen-audio-3.1-asr-flash-message`：整句更稳；显式传 `intermediate_result_enabled = true` 以获得边说边出字，`disfluency_removal_enabled` 跟随「口语顺滑」开关，采样率固定 16000Hz。
-
-> 自定义模型需兼容同一套 WebSocket 二进制音频协议（如 `qwen-audio-3.0-asr-flash-streaming`、`fun-asr-realtime`）；`qwen3-asr-flash-realtime` 等 JSON 事件协议模型不兼容。
+千问 3.1 固定参数：`vad_model = near_meeting_16k`（**近场**听写，对麦克风说话；官方默认是远场会议）、
+`heartbeat = true`（静音时保持连接）。
+`semantic_punctuation_enabled` 不在官方流式参数表里，已停止发送（它实为 Paraformer 的语义断句开关，不是标点开关）。
+`intermediate_result_enabled` 只对 `qwen-audio-3.1-asr-flash-message` 发送（官方默认 false，不发就没有流式中间结果）；流式模型天生返回中间结果，不发送。
+`special_word_filter` 只对非 message 模型发送（官方 message 模型参数表里没有它，界面也会把敏感词框灰掉说明原因）。
 
 ### 6. 容错
 
@@ -262,13 +272,16 @@ exe 图标由 `build.rs` 调用 Windows SDK 的 `rc.exe` 编译进二进制；**
 | 配置 | `%APPDATA%\BBVoxi\config.json` |
 | 日志 | `%APPDATA%\BBVoxi\logs\bbvoxi.log` |
 
-配置包含：服务商、各服务商凭据、快捷键、识别选项（边说话边打字 / 输入被拒时用剪贴板粘贴兜底 /
-识别结果总留一份到剪贴板 / 自动标点 / 口语顺滑 / 个人词典 / 识别语言）、录音用的麦克风、界面主题。
+配置包含：服务商、各服务商凭据（腾讯云含 `api_key`、`model`、`base_url`，后两项默认官方值）、快捷键、识别选项（边说话边打字 / 输入被拒时用剪贴板粘贴兜底 /
+识别结果总留一份到剪贴板 / 自动标点 / 口语顺滑 / 个人词典 / 识别语言 / 数字转书面格式 / 停顿断句 /
+保留方言 / 输出繁体 / 首字加速 / 敏感词）、录音用的麦克风、界面主题。
 旧版本配置文件里已经废弃和新增的字段都会被自动忽略或补默认值，不会报错。
+腾讯云升级到 1.5.2 后，老配置里的 App ID / Secret ID / Secret Key 等旧字段会被忽略，
+请在 TokenHub 控制台创建 API Key 填到「语音服务 → API Key」里。
 
-配置带**版本号**（当前 `4`），启动时按版本做**一次性迁移**：1.4.0 起会把老配置里"从没动过"的
-**千问旧默认模型 3.0** 升级为 3.1；v4 起会把腾讯旧引擎 `Hy-ASR-3.0-preview` 改名为 `Hy-ASR`
-（主人自己填过的模型名/引擎名原样保留）；迁移结果会写回文件并记一条日志。
+配置带**版本号**（当前 `3`），启动时按版本做**一次性迁移**：1.4.0 起会把老配置里"从没动过"的
+**千问旧默认模型 3.0** 升级为 3.1（主人自己填过的模型名原样保留，与快捷键迁移同套路）；
+迁移结果会写回文件并记一条日志。
 
 ---
 
@@ -280,7 +293,7 @@ assets/       图标资源（icon.ico + 128/32 RGBA）+ bbvoxi.rc
 scripts/      make_icons.py（源图去背 → 透明图标一键生成）
 docs/         设计与修复报告 + 界面截图
 build.rs      用 Windows SDK rc.exe 把图标编译进 exe
-dist/         打包产物（BBVoxi-1.4.1.exe，不入库）
+dist/         打包产物（BBVoxi-1.5.2.exe，不入库）
 ```
 
 ---
@@ -289,13 +302,14 @@ dist/         打包产物（BBVoxi-1.4.1.exe，不入库）
 
 ```bash
 cargo build --release
-copy target\release\bbvoxi.exe dist\BBVoxi-1.4.1.exe
+copy target\release\bbvoxi.exe dist\BBVoxi-1.5.2.exe
 ```
 
-然后在 GitHub 新建 Release：Tag `v1.4.1`，标题 `BBVoxi 1.4.1`，上传 `dist\BBVoxi-1.4.1.exe`。
-（版本号四处一致：`Cargo.toml` / exe 文件名 / 界面显示 / GitHub Tag 都是 `1.4.1` ——
+然后在 GitHub 新建 Release：Tag `v1.5.2`，标题 `BBVoxi 1.5.2`，上传 `dist\BBVoxi-1.5.2.exe`。
+（版本号四处一致：`Cargo.toml` / exe 文件名 / 界面显示 / GitHub Tag 都是 `1.5.2` ——
 **`Cargo.toml` 那处最关键**，自动更新就是拿它跟线上比的。）
-可直接复制粘贴的 Release 标题与正文见 [docs/GITHUB发布文案-v1.4.1.md](./docs/GITHUB发布文案-v1.4.1.md)。
+可直接复制粘贴的 Release 标题与正文见 [docs/GITHUB发布文案-v1.5.2.md](./docs/GITHUB发布文案-v1.5.2.md)
+（英文版见 [docs/GITHUB_RELEASE_v1.5.2_EN.md](./docs/GITHUB_RELEASE_v1.5.2_EN.md)）。
 
 > `dist/`、`*.exe`、构建产物与 `.workbuddy/` 已在 `.gitignore` 中忽略，不会进仓库。
 
@@ -316,6 +330,7 @@ copy target\release\bbvoxi.exe dist\BBVoxi-1.4.1.exe
 | 连接失败 | 日志会写明是超时、`401`（Key 错）还是地址错 |
 | 豆包提示 `code=45xxxxxx` / `55xxxxxx` | 提示里已附中文含义（45000001 请求参数无效、45000002 空音频、45000151 音频格式不正确、55000031 服务器繁忙）；日志里的 `log_id` 是火山侧排查凭证 |
 | 点「检查更新」却说"已是最新"，可我明明发了新版 | ① 看 `Cargo.toml` 的 `version` 有没有真的改大（**它才是比较基准**，只改 exe 文件名没用）；② 看 GitHub Release 是**已发布**状态、tag 是否比本机版本大；③ 界面左下角显示的版本号就是本机版本 |
+| 千问模型下拉里选了 message 模型，敏感词/顺滑开关怎么灰了或变可用 | 这是按官方文档如实适配：`qwen-audio-3.1-asr-flash-message` 支持「口语顺滑」（`disfluency_removal_enabled`）、但不支持敏感词 `special_word_filter`；流式模型相反（润色官方未提供、敏感词可用） |
 | 更新失败（超时 / 指纹不符 / 目录不可写…） | 底部红字会写明原因；旁边会多出一个「手动下载」按钮，去发布页自己下新的 exe **覆盖**旧的即可（配置兼容） |
 | 更新后第一次运行 Windows 提示"未知发布者" | exe 没有代码签名证书，选"仍要运行"就行 —— 所有未签名软件都这样，与更新功能无关 |
 | 更新重启后没什么变化 | 界面左下角的版本号变了吗？没变说明替换没成功（多半是程序放在 `C:\Program Files` 这类不可写目录），看日志 `更新` 相关行 |
@@ -331,22 +346,25 @@ copy target\release\bbvoxi.exe dist\BBVoxi-1.4.1.exe
 - **剪贴板只保得住文本**：主人原来复制的是图片或文件时，那些是延迟渲染（内容要由原程序按需画出），我们既取不到也还原不了；写进去的那份文本会一直留着（不再还原），日志里都写得明明白白
 - 每次识别收尾写剪贴板都是"先清空再写入"，所以会进 Windows 的剪贴板历史（`Win+V`）；不想让结果覆盖剪贴板的话，在设置里关掉「识别结果总留一份到剪贴板」
 - 焦点不在任何输入框里时，**注入和粘贴都无效**：两者都要靠前台焦点接收。这种只能靠「识别结果总留一份到剪贴板」把文字交到你手上
-- 腾讯 `Hy-ASR`（原 `Hy-ASR-3.0-preview`）支持 5 分钟以内、16k 单声道 PCM 音频；60 秒是服务端 `max_speak_time` 默认强制断句阈值，不是断连上限（千问与豆包无此时限）
+- 腾讯 TokenHub 的 `hy-asr-3.0` 同步接口单次请求只接受 ≤60 秒音频、Base64 后 ≤3MB；程序会自动按 55 秒分段依次识别（千问与豆包无此时限）
+- 腾讯 TokenHub 是同步接口：**不支持「边说话边打字」**，松手后一次性返回整段结果；「实时输入」在腾讯下灰显并写明原因
+- 腾讯 TokenHub 同步接口没有标点 / 语气词 / 数字转换 / 语言 / 热词参数，对应开关在腾讯下灰显或在界面注明不生效
 - 豆包「高精度」模式（单流接口）要等说完一句才返回文本，中间结果为空，所以实时输入在该模式下看不到逐字上屏；想边说边出字请用「实时优先」模式
 - 首次运行需在 Windows 隐私设置里允许桌面应用访问麦克风
 - 内存占用约 114 MB（窗口隐藏常驻）/ 170 MB（设置窗可见），主要是 egui + 中文字体的基线开销
 - 实时输入依赖"已经打进目标程序的文本"记账：若目标程序对输入做了自动改写（如代码编辑器自动补全），差分可能与之不同步
-- **腾讯云没有俄语的实时识别引擎**：选俄语时会明确提示"换服务商或改回「自动」"，不会拿中文引擎瞎认；法语 / 德语 / 西班牙语分别使用 `16k_fr` / `16k_de` / `16k_es`
+- **腾讯云已改为 TokenHub 同步接口**（1.5.2 起）：模型 `hy-asr-3.0` 自动识别中文、英文与多种方言，界面不提供语言选择；老配置里的旧三元组（App ID 等）不再使用，请改填 TokenHub API Key
 - **自动更新的三条前提**：① 程序必须放在**自己能写的目录**里（放 `C:\Program Files` 这类受保护目录时替换会被系统拒绝，更新前会提前检查并说清）；② exe **没有代码签名证书**，更新后第一次运行时 Windows 可能弹"未知发布者"提示（这是没买证书的软件通病，不是更新功能的问题）；③ 发布新版本时**必须同步改 `Cargo.toml` 的 version**，否则老版本会认为"已是最新"（流程见「发布新版本」一节）
-- **个人词典**：千问、豆包、腾讯云均填写即生效（腾讯走 `hotword_list` 临时热词表；词内不能有空格或逗号，超过 128 个会忽略多余项）
-- **豆包选语言会切到整句模式**：官方的 `audio.language` 参数只在整句端点上生效，所以选定语言后出字会比「自动」晚一两秒
+- **个人词典对腾讯云不生效**：TokenHub 同步接口没有热词参数（界面已注明）；千问与豆包填写即生效
+- **豆包选语言会切到整句模式**：官方的 `language` 参数只在整句端点上生效，所以选定语言后出字会比「自动」晚一两秒
+- **千问 `message` 模型按官方说明设了 `intermediate_result_enabled=true`**：中间结果只支持部分语种（中、英、日、韩、葡、西、印尼等），其他语种只有最终结果；敏感词过滤官方未提供（界面已灰掉说明）
 - 蓝牙耳机的「免提/通话」模式通常是 8 kHz，本程序会自动插值升采样到 16 kHz（日志可见），但音质客观上不如立体声麦克风，识别率会略低
 
 ---
 
 ## 十、版本与发布
 
-**当前**：v1.4.1（Stable，2026-10-07）
+**当前**：v1.5.2（Stable，2026-12-19）
 
 发布说明分两层组织：
 
@@ -355,11 +373,15 @@ copy target\release\bbvoxi.exe dist\BBVoxi-1.4.1.exe
 
 | 文档 | 说明 |
 |---|---|
-| [docs/RELEASE_v1.4.1.md](./docs/RELEASE_v1.4.1.md) | **当前版本**：包信息（SHA-256/大小/构建时间） · 自动更新与麦克风选择 · 技术要点（含系统代理实测数据） · 已知限制 · 升级指南 · 安全声明 |
-| [docs/全量审查与修复报告-v1.4.1.md](./docs/全量审查与修复报告-v1.4.1.md) | 本版两轮全量审查：约 50 项修复清单（含 8 条数据/设备级硬伤）+ 8 项保留原因 + 验证证据 |
+| [docs/RELEASE_v1.5.2.md](./docs/RELEASE_v1.5.2.md) | **当前版本**：包信息（SHA-256/大小/构建时间） · 腾讯 TokenHub 仅 API Key · 个人词典英文逗号 · 界面重排与按键优化 · 5 个审查修复 · 测试矩阵 |
+| [docs/GITHUB发布文案-v1.5.2.md](./docs/GITHUB发布文案-v1.5.2.md) | GitHub Release 标题与正文（中文，复制粘贴用）+ 发布前 30 秒自检清单 |
+| [docs/GITHUB_RELEASE_v1.5.2_EN.md](./docs/GITHUB_RELEASE_v1.5.2_EN.md) | 同上，英文版 |
+| [docs/AI语音模型功能开关模块开发方案.md](./docs/AI语音模型功能开关模块开发方案.md) | 模型开关设计依据：三家官方参数核对表、能力矩阵、方案与实施偏差、官方文档来源链接（含 1.5.1 千问双模型、1.5.2 腾讯 TokenHub 补充） |
 | [docs/自动更新方案.md](./docs/自动更新方案.md) | 自动更新的选型对比（为什么不用 Tauri / WinSparkle / self_update 高层接口）、实现流程、实测数据 |
-| [docs/GITHUB发布文案-v1.4.1.md](./docs/GITHUB发布文案-v1.4.1.md) | GitHub Release 标题与正文（复制粘贴用）+ 发布前 30 秒自检清单 |
-| [docs/RELEASE_v1.4.0.md](./docs/RELEASE_v1.4.0.md) ｜ [docs/全量审查与修复报告-v1.4.md](./docs/全量审查与修复报告-v1.4.md) | 上一版（1.4.0）：发布说明 ｜ 代码审查与清理报告 |
+| [docs/RELEASE_v1.5.1.md](./docs/RELEASE_v1.5.1.md) | 上一版（1.5.1）：千问双模型下拉 + 快捷键/录音尾帧修复 |
+| [docs/RELEASE_v1.5.0.md](./docs/RELEASE_v1.5.0.md) | 更早版本（1.5.0）：语音模型开关全打通（8 个新开关 + 3 个假开关修复） |
+| [docs/RELEASE_v1.4.1.md](./docs/RELEASE_v1.4.1.md) ｜ [docs/全量审查与修复报告-v1.4.1.md](./docs/全量审查与修复报告-v1.4.1.md) | 更早版本（1.4.1）：发布说明 ｜ 两轮全量审查报告 |
+| [docs/RELEASE_v1.4.0.md](./docs/RELEASE_v1.4.0.md) ｜ [docs/全量审查与修复报告-v1.4.md](./docs/全量审查与修复报告-v1.4.md) | 更早版本（1.4.0）：发布说明 ｜ 代码审查与清理报告 |
 | [docs/RELEASE_v1.3.3.md](./docs/RELEASE_v1.3.3.md) ｜ [docs/UI界面审查与重构建议报告.md](./docs/UI界面审查与重构建议报告.md) | 更早版本（1.3.3）：发布说明 ｜ 界面与代码审查报告 |
 | [docs/版本历史.md](./docs/版本历史.md) | 所有版本索引、版本号规则、写作模板、手动发布流程、历史里程碑 |
 

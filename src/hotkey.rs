@@ -9,8 +9,8 @@ use std::sync::{Arc, OnceLock};
 use tokio::sync::mpsc::UnboundedSender;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL,
-    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
+    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
@@ -640,7 +640,28 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
     // 修饰键状态跟着事件走（左右变体由 classify_modifier 统一处理）。
     // 设置界面捕捉快捷键期间也要更新：否则捕捉结束时用户还按着 Ctrl，
     // 这里的状态却是旧值，接下来按组合键会失灵（得先松手再按一次才恢复）。
-    write_mods(ctx, apply_mods(read_mods(ctx), vk, down));
+    //
+    // 额外校准：锁屏（Win+L）、UAC 弹窗、切换桌面等时刻钩子收不到松手事件，
+    // 修饰键状态会永久卡在「按着」—— 之后组合键永远匹配不上，表现就是
+    // 「快捷键有时候按了没反应」。每次按键时如果钩子记录的状态匹配不上当前
+    // 快捷键、而系统实时按键状态（GetAsyncKeyState）能匹配上，就说明状态卡死了，
+    // 采用实时状态校准；平时仍以钩子记录为准（注入的修饰键重置不会干扰它）。
+    let paused = ctx.paused.load(Ordering::Relaxed);
+    let tracked = apply_mods(read_mods(ctx), vk, down);
+    let mods = if down && !paused {
+        let mut physical = apply_mods(query_mods(), vk, down);
+        // 被我们接管并吞掉的 Win 不会进入系统的实时按键状态，查询不到；
+        // 这时要保留钩子自己的记账，否则「先 Win 后 Ctrl」会被校准坏。
+        if ctx.pending_win.load(Ordering::Relaxed) != 0
+            || ctx.session_win.load(Ordering::Relaxed) != 0
+        {
+            physical.win = true;
+        }
+        reconcile_mods(current(), tracked, physical)
+    } else {
+        tracked
+    };
+    write_mods(ctx, mods);
 
     // 捕捉快捷键期间只维护状态，不触发也不吞键（按键要原样交给界面）。
     // **Win 键是唯一的例外**：它一按下（或松开）就会弹出开始菜单并抢走焦点，
@@ -649,7 +670,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
     // 都没看见，既不会弹开始菜单、也不会留下"Win 还按着"的假状态。
     // 顺带把「临时接管」的记账清掉：那次按下的 keyup 正好在这里被吞，
     // 留着的记账会在捕捉结束后拿着一次早已过期的 Win 去补发。
-    if ctx.paused.load(Ordering::Relaxed) {
+    if paused {
         // 先把"还按着的那次 hold"收掉。位置很讲究：必须在下面 Win 那一支**之前**
         // ——松开的是 Win 时那一支会直接 return，收尾就被跳过了，而默认组合
         // 就是 Ctrl+Win，先松 Win 再松 Ctrl 太常见了。
@@ -722,6 +743,21 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
     }
 
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// 从系统实时按键状态里读出此刻真正按住的修饰键。
+///
+/// 为什么不能只靠钩子自己数：锁屏 / UAC 安全桌面 / 切换桌面期间收不到键盘事件，
+/// 钩子漏掉松手后状态会卡死（比如 Alt 一直算按着），之后所有组合键都匹配不上。
+/// 这里用 GetAsyncKeyState 把左右变体都查一遍，纯粹的内存查询、不会卡住钩子回调。
+fn query_mods() -> Mods {
+    let down = |vk: VIRTUAL_KEY| unsafe { GetAsyncKeyState(vk.0 as i32) } as u16 & 0x8000 != 0;
+    Mods {
+        ctrl: down(VK_LCONTROL) || down(VK_RCONTROL),
+        alt: down(VK_LMENU) || down(VK_RMENU),
+        shift: down(VK_LSHIFT) || down(VK_RSHIFT),
+        win: down(VK_LWIN) || down(VK_RWIN),
+    }
 }
 
 /// 读出当前按住的修饰键
@@ -807,6 +843,23 @@ fn required_modifier(hk: Hotkey, vk: u32) -> bool {
         Some(ModKind::Shift) => hk.shift,
         Some(ModKind::Win) => hk.win,
         None => false,
+    }
+}
+
+/// 钩子记录的状态和当前快捷键要求的修饰键是否完全一致（不能多按也不能少按）。
+fn mods_match(hk: Hotkey, mods: Mods) -> bool {
+    hk.ctrl == mods.ctrl && hk.alt == mods.alt && hk.shift == mods.shift && hk.win == mods.win
+}
+
+/// 校准修饰键状态：平时信任钩子自己的记录；只有它匹配不上快捷键、而系统实时
+/// 按键状态能匹配上时，才说明钩子漏掉了松手事件（锁屏 / UAC / 别的钩子吞键），
+/// 改用实时状态。这样既修掉「状态卡死后快捷键失灵」，又不会被注入的修饰键
+/// 重置（SendInput 的 KEYUP 会改变系统的实时状态）带偏。
+fn reconcile_mods(hk: Hotkey, tracked: Mods, physical: Mods) -> Mods {
+    if mods_match(hk, tracked) || !mods_match(hk, physical) {
+        tracked
+    } else {
+        physical
     }
 }
 
@@ -927,8 +980,7 @@ fn after_keyup(after: Hold, swallow: bool, trigger: Option<Trigger>, replay: Rep
 /// 两条都用注入探针在真机上实测确认过，所以只剩一条路：**按下就接管，事后按主人
 /// 真正的意图补发**（[`Replay`]）——顺序无关，先 Ctrl 后 Win、先 Win 后 Ctrl 都对。
 pub fn decide(hk: Hotkey, mods: Mods, vk: u32, down: bool, hold: Hold) -> Decision {
-    let mods_ok =
-        hk.ctrl == mods.ctrl && hk.alt == mods.alt && hk.shift == mods.shift && hk.win == mods.win;
+    let mods_ok = mods_match(hk, mods);
     // 只需要接管"组合里确实要用 Win"的那种情况；组合里没有 Win 就不碰它
     let owns_win = hk.win;
     let is_win = classify_modifier(vk) == Some(ModKind::Win);
@@ -952,11 +1004,27 @@ pub fn decide(hk: Hotkey, mods: Mods, vk: u32, down: bool, hold: Hold) -> Decisi
                 trigger: if hold.armed { None } else { Some(Trigger::Start) },
                 swallow: true,
                 armed: true,
-                held_vk: vk,
+                // 纯修饰键组合（Ctrl+Win）下，两个修饰键都会发长按自动重复：
+                // 记住**最先**吞掉的那个键就行。以前每次重复都把这里改写成当前键，
+                // 另一个键的 keyup 就不再被吞（会漏给外壳）；录音中的重复事件
+                // 必须保持原记录不动。
+                held_vk: if hold.armed && hold.held_vk != 0 {
+                    hold.held_vk
+                } else {
+                    vk
+                },
                 pending_win: 0,
                 session_win,
                 replay: Replay::None,
             };
+        }
+        // 之前已经吞过这个键的 keydown（它是本次按住的一部分）：系统之后发来的
+        // 长按自动重复必须继续吞。此时可能已经有修饰键先松开了（`mods_ok` 变成
+        // false）：若把重复的 keydown 放给别人、却在下一次 keyup 时按 `held_vk`
+        // 吞掉，前台只会收到按下收不到松开（修饰键卡住）；非修饰键则会漏出
+        // `1111` 这类多余字符。录音可能已由先松开的修饰键结束，记账一个都不改。
+        if vk != 0 && hold.held_vk == vk {
+            return keep(hold, true, Replay::None);
         }
         // Win 的按下、且组合里要用 Win：一律接管（原因见上面的长注释）。
         // 已经开始录音之后过来的 Win 事件只可能是长按的自动重复 —— 那时它早就被
@@ -1770,6 +1838,53 @@ mod tests {
         assert_eq!(stop.trigger, Some(Trigger::Stop));
     }
 
+    /// 回归：按住触发键录着，先松开修饰键（录音结束），触发键的自动重复不能漏给前台。
+    /// 漏出 keydown、又吞掉随后的 keyup，会让前台既多出 `1111` 又卡住这个键。
+    #[test]
+    fn auto_repeat_after_modifier_release_is_still_swallowed() {
+        let hk = parse("ctrl+1").unwrap();
+        let start = decide(hk, CTRL, 0x31, true, idle());
+        assert_eq!(start.trigger, Some(Trigger::Start));
+        let hold = next(start);
+        // 先松开 Ctrl 结束录音（修饰键状态变空），1 还按着
+        let ctrl_up = decide(hk, NONE, 0xA2, false, hold);
+        assert_eq!(ctrl_up.trigger, Some(Trigger::Stop));
+        let mut hold = next(ctrl_up);
+        // 1 的自动重复：mods_ok 已经不成立，但它是我们吞过 keydown 的键，必须继续吞
+        for _ in 0..5 {
+            let repeat = decide(hk, NONE, 0x31, true, hold);
+            assert!(repeat.swallow, "修饰键松开后的自动重复也必须吞掉");
+            assert_eq!(repeat.trigger, None);
+            hold = next(repeat);
+        }
+        let key_up = decide(hk, NONE, 0x31, false, hold);
+        assert!(key_up.swallow, "keydown 吞了，keyup 也必须吞");
+        assert_eq!(key_up.trigger, None, "录音已经由修饰键松开结束过");
+    }
+
+    /// 默认的纯修饰键组合同样：先按 Win 再按 Ctrl（两个 keydown 都被吞），
+    /// 先松 Win 结束录音后，Ctrl 的自动重复与 keyup 必须继续吞，不能只吞一半。
+    #[test]
+    fn pure_modifier_repeat_after_partner_release_is_swallowed() {
+        let hk = parse("ctrl+win").unwrap();
+        let win = decide(hk, WIN_ONLY, 0x5B, true, idle());
+        assert!(win.swallow);
+        let start = decide(hk, CTRL_WIN, 0xA2, true, next(win));
+        assert_eq!(start.trigger, Some(Trigger::Start));
+        let mut hold = next(start);
+        let win_up = decide(hk, CTRL, 0x5B, false, hold);
+        assert_eq!(win_up.trigger, Some(Trigger::Stop));
+        hold = next(win_up);
+        for _ in 0..3 {
+            let repeat = decide(hk, CTRL, 0xA2, true, hold);
+            assert!(repeat.swallow, "已吞过 keydown 的 Ctrl 自动重复不能漏给前台");
+            assert_eq!(repeat.trigger, None);
+            hold = next(repeat);
+        }
+        let ctrl_up = decide(hk, NONE, 0xA2, false, hold);
+        assert!(ctrl_up.swallow, "Ctrl 的 keydown 被吞了，keyup 也必须吞");
+    }
+
     /// 右 Win（0x5C）和左 Win 一样要接管 —— 有人就是按右边的
     #[test]
     fn right_win_is_taken_over_too() {
@@ -1814,6 +1929,50 @@ mod tests {
         assert_eq!(
             decide(new, CTRL, 0x32, true, idle()).trigger,
             Some(Trigger::Start)
+        );
+    }
+
+    /// 回归（快捷键"有时候不灵"）：锁屏 / UAC 期间钩子收不到松手事件，
+    /// 修饰键状态会卡死（比如 Alt 永远算按着）。校准逻辑必须能识别并纠正它。
+    #[test]
+    fn stale_modifier_state_is_healed_by_physical_state() {
+        let hk = parse("ctrl+win").unwrap();
+        // 卡死状态：Alt 一直算按着
+        let stuck = Mods {
+            alt: true,
+            ..CTRL_WIN
+        };
+        assert!(!mods_match(hk, stuck));
+        // 系统实时状态是干净的 Ctrl+Win → 采用实时状态
+        assert_eq!(reconcile_mods(hk, stuck, CTRL_WIN), CTRL_WIN);
+
+        // 平时两边都对不上（组合还没凑齐）：保持钩子记录，不乱改
+        assert_eq!(reconcile_mods(hk, CTRL, NONE), CTRL);
+
+        // 重要：注入的修饰键重置会把实时状态改成"松开"，但钩子记录仍是对的 ——
+        // 这时以钩子记录为准（否则按住说话时会误判 Ctrl 已松开）
+        assert_eq!(
+            reconcile_mods(hk, CTRL_WIN, NONE),
+            CTRL_WIN,
+            "实时状态被注入的 KEYUP 带偏时，不能覆盖正确的钩子记录"
+        );
+    }
+
+    /// 回归（纯修饰键组合里长按自动重复）：两个修饰键都会重复发 keydown，
+    /// `held_vk` 必须记住最先吞掉的那个，不能被另一个键的重复事件改写，
+    /// 否则它的 keyup 漏给外壳、出现键状态错乱。
+    #[test]
+    fn repeated_modifier_keydowns_keep_the_first_held_key() {
+        let hk = parse("ctrl+win").unwrap();
+        let start = decide(hk, CTRL_WIN, 0x5B, true, idle());
+        assert_eq!(start.held_vk, 0x5B);
+        // 按住不放，Ctrl 也发自动重复（长按触发）
+        let repeat = decide(hk, CTRL_WIN, 0xA2, true, next(start));
+        assert_eq!(repeat.trigger, None, "重复事件不能再触发一次");
+        assert!(repeat.swallow);
+        assert_eq!(
+            repeat.held_vk, 0x5B,
+            "先吞的是 Win，不能因为 Ctrl 的自动重复就把记账改写成 Ctrl"
         );
     }
 

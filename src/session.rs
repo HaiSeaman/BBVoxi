@@ -29,6 +29,9 @@ pub enum Cmd {
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub recording: bool,
+    /// 麦克风已释放、服务端正在出最终结果（腾讯同步接口的 HTTP 请求全在这段时间里）。
+    /// 界面/托盘据此显示「识别中」而不是「录音中」，同时继续保持测试/重启拦截。
+    pub recognizing: bool,
     pub text: String,
     pub hint: String,
     pub error: Option<String>,
@@ -119,6 +122,7 @@ impl Shared {
     pub fn begin_session(&self) {
         self.update(|s| {
             s.recording = true;
+            s.recognizing = false;
             s.text.clear();
             s.hint = "正在连接…".into();
             s.error = None;
@@ -135,6 +139,7 @@ impl Shared {
         log::log(format!("会话失败：{message}"));
         self.update(|s| {
             s.recording = false;
+            s.recognizing = false;
             s.hint.clear();
             s.error = Some(message);
         });
@@ -479,7 +484,11 @@ async fn run_session(
     }
     drop(capture); // 释放麦克风与接收端
 
+    // 麦克风已经释放，接下来等识别结果（腾讯同步请求可能要几秒）：状态从「录音中」
+    // 切到「识别中」，不能继续显示"录音中 00:12"骗主人还在录。
     shared.update(|s| {
+        s.recording = false;
+        s.recognizing = true;
         s.hint = "正在识别…".into();
     });
 
@@ -496,6 +505,23 @@ async fn run_session(
             if !client.state.done {
                 failure.get_or_insert_with(|| format!("发送结束指令失败：{e:#}"));
             }
+        }
+    }
+
+    // 腾讯 TokenHub 是同步接口：识别在 `finish()` 里就做完了（state.done 已是 true），
+    // 下面「等最终结果」的循环会被直接跳过。但请求那几秒里主人又按下的快捷键 /
+    // 测试指令还排在命令队列里，必须按和等待循环相同的规矩消化掉 —— 否则会话结束后
+    // worker 会把那条 Start 当成一次新会话启动，录到 0 音频再报「没有识别到内容」，
+    // 还会把刚拿到的结果从界面上顶掉。
+    while let Ok(cmd) = rx.try_recv() {
+        match cmd {
+            Cmd::Start | Cmd::Stop => {
+                log::log("收尾期间的按键已忽略（此时麦克风已释放，录不到内容）");
+            }
+            Cmd::Test => {
+                shared.notice("上一次识别还没结束，请稍后再点「测试识别」");
+            }
+            Cmd::StartupFailure(msg) => shared.report(msg),
         }
     }
 
@@ -565,13 +591,18 @@ async fn run_session(
     // 主动发一条关闭帧再放手：让服务端看到的是「正常关闭」而不是异常断开
     // （`close()` 以前是个没人调用的死函数，收尾时补上这次调用它才有意义）。
     // 失败只记日志：结果已经拿到了，收尾礼仪不该影响主人这次的字。
-    if let Err(e) = client.close().await {
+    // 链路已确认断开时直接跳过：`close()` 里发送 + 刷新各带 5 秒超时，
+    // 对一条半死连接最坏再卡 10 秒，界面会一直停在「录音中」。
+    if link_broken {
+        log::log("链路已断开，跳过发送关闭帧");
+    } else if let Err(e) = client.close().await {
         log::log(format!("发送关闭帧失败（不影响本次识别结果）：{e:#}"));
     }
     drop(client);
 
     shared.update(|s| {
         s.recording = false;
+        s.recognizing = false;
         s.hint.clear();
         // 中途失败时这一步格外要紧：以前失败直接 return，「最近识别」永远停在
         // 上一次的内容上，主人以为这次白说了

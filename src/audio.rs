@@ -431,35 +431,13 @@ struct Feed {
 
 impl Feed {
     fn push<T: ToF32>(&mut self, data: &[T]) {
-        // 停止录音后回调还可能再来最后一次：这时把不足一帧的残留样本、
-        // 以及重采样器里还压着的样本一起补发出去。不补的话它们会随
-        // `drop(stream)` 一起丢掉 —— 每次录音的尾巴会固定少最多 100ms 语音。
-        // 不补零：ASR 接受任意长度的 PCM，真实的短帧比"后面接一段假静音"更准。
-        if self.stopped.load(Ordering::Relaxed) {
-            if !self.flushed {
-                self.flushed = true;
-                // 升采样时一次 push 可能攒了好几个输出样本，先全部吐出来
-                while let Some(s) = self.resampler.flush() {
-                    self.frame.push(s);
-                }
-                if !self.frame.is_empty() {
-                    let tail = std::mem::take(&mut self.frame);
-                    // 通道可能已经满了（网络慢时缓冲会攒到 100 帧）：这时这一帧
-                    // ——往往正是主人松手前那几个字——会被丢掉。丢掉本身没法避免
-                    // （回调里不能等），但**必须留下痕迹**：否则现象只是"最后一个
-                    // 字少了"，日志里一条线索都没有。痕迹同样只置标志，由采集线程
-                    // 落日志（见 `log_callback_notes`）。
-                    if self.tx.try_send(tail).is_err() {
-                        self.tail_lost.store(true, Ordering::Relaxed);
-                    }
-                }
-                // 告诉会话"尾巴已经补完了"：它在收尾时等这个标志，而不是睡一个
-                // 固定时长（固定时长在回调周期长的设备上会等不到，尾巴照样丢）。
-                // 即使这次没有残留可补，也必须置位 —— "补完了"就是"以后没有了"。
-                self.tail_flushed.store(true, Ordering::Relaxed);
-            }
+        // 已经收工并补发过尾帧：之后的回调直接丢掉（声卡可能再送一两包缓冲）
+        if self.flushed && self.stopped.load(Ordering::Relaxed) {
             return;
         }
+        // 先处理这一批数据。停止录音后、流真正关掉之前，声卡还会送最后一包
+        // 已经采好的缓冲 —— 那正是主人松手前最后几十毫秒的话。旧实现一看到
+        // stopped 就直接 return，把这包数据整段扔了，尾巴会少一截。
         for s in data {
             self.sum += s.to_f32();
             self.counted += 1;
@@ -492,6 +470,31 @@ impl Feed {
                     }
                 }
             }
+        }
+        // 停止后把不足一帧的残留样本、以及重采样器里还压着的样本一起补发出去。
+        // 不补的话它们会随 `drop(stream)` 一起丢掉 —— 每次录音的尾巴会固定少最多
+        // 100ms 语音。不补零：ASR 接受任意长度的 PCM，真实的短帧比"后面接一段假静音"更准。
+        if self.stopped.load(Ordering::Relaxed) && !self.flushed {
+            self.flushed = true;
+            // 升采样时一次 push 可能攒了好几个输出样本，先全部吐出来
+            while let Some(s) = self.resampler.flush() {
+                self.frame.push(s);
+            }
+            if !self.frame.is_empty() {
+                let tail = std::mem::take(&mut self.frame);
+                // 通道可能已经满了（网络慢时缓冲会攒到 100 帧）：这时这一帧
+                // ——往往正是主人松手前那几个字——会被丢掉。丢掉本身没法避免
+                // （回调里不能等），但**必须留下痕迹**：否则现象只是"最后一个
+                // 字少了"，日志里一条线索都没有。痕迹同样只置标志，由采集线程
+                // 落日志（见 `log_callback_notes`）。
+                if self.tx.try_send(tail).is_err() {
+                    self.tail_lost.store(true, Ordering::Relaxed);
+                }
+            }
+            // 告诉会话"尾巴已经补完了"：它在收尾时等这个标志，而不是睡一个
+            // 固定时长（固定时长在回调周期长的设备上会等不到，尾巴照样丢）。
+            // 即使这次没有残留可补，也必须置位 —— "补完了"就是"以后没有了"。
+            self.tail_flushed.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -917,10 +920,11 @@ mod tests {
         let tail = rx
             .try_recv()
             .expect("停止后应把残留尾帧补发出去，而不是随 drop(stream) 丢掉");
-        assert!(
-            tail.len() >= 100,
-            "补发的尾帧要包含停止前攒下的样本，实际只有 {} 个",
-            tail.len()
+        assert_eq!(
+            tail.len(),
+            110,
+            "补发的尾帧要同时包含停止前攒下的 100 个样本和停止后最后一包回调里的 10 个样本\
+             （旧实现一看到 stopped 就丢掉最后一包，这里会只剩 100 个）"
         );
         // 会话收尾就是等这个标志（而不是睡固定时长）：
         // 不置位的话它会一直等到超时上限，尾巴就有被丢的风险

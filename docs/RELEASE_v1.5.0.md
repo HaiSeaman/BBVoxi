@@ -1,125 +1,253 @@
-# BBVoxi 1.5.0 版本发布说明
+# BBVoxi v1.5.0 发布说明
 
-> **Release: BBVoxi 1.5.0 — 千问双模型可选 · 三家协议校准 · 修复实际无效的开关 · Windows 自动发布**
-> 发布日期：2026-12-19 ｜ 状态：稳定版（Stable） ｜ 上一版本：[1.4.1](./RELEASE_v1.4.1.md) ｜ 版本索引：[版本历史](./版本历史.md)
-
----
-
-## 1. 一句话定位
-
-**Windows 端按住即说、边说边出字的语音输入法；本版把千问 3.1 的流式/整句模型做成下拉可选，并对照官方文档重校了千问、豆包、腾讯三家协议。**
+> 发布日期：2026-12-15　|　状态：Stable
+> 主题：**语音模型开关全打通** —— 修掉 3 个"拨了没用"的假开关，按三家官方文档补齐 8 个真实开关，新增「高级」页
 
 ---
 
-## 2. 包信息
+## 1. 包信息
 
 | 项 | 值 |
 |---|---|
-| 文件名 | `BBVoxi-1.5.0.exe` |
-| 下载地址 | https://github.com/HaiSeaman/BBVoxi/releases/download/1.5.0/BBVoxi-1.5.0.exe |
-| 大小 | **8,801,792 字节（约 8.39 MB）** |
-| SHA-256 | `C57BBA377F769523E90082F537E07424C82ED20D8D808BA0C4EC291C226A38A6` |
-| 编译目标 | `x86_64-pc-windows-msvc`, `release` |
-| 构建方式 | GitHub Actions（`windows-latest` 原生编译，`--locked`） |
-| 发布方式 | 推送不带 `v` 的版本标签 `1.5.0` 自动创建 Release 并上传 exe |
-| 版本号约定 | Tag / Release / `Cargo.toml` 均为 `1.5.0`，界面左下角显示 `v1.5.0` |
+| 产物 | `dist\BBVoxi-1.5.0.exe` |
+| 大小 | 8,805,376 字节（约 8.40 MB） |
+| SHA-256 | `F053856ACBE6BA02EBF0C2FAFA0EA2F1CB3ED1B4B55CC9E2E9EE711F33B18D67` |
+| 构建时间 | 2026-12-15 22:16:02 |
+| 构建命令 | `cargo build --release`（`opt-level = "z"`、LTO、strip、panic = unwind） |
+| 工具链 | rustc 1.97.1 / cargo 1.97.1（MSVC，x86_64-pc-windows-msvc） |
+| 配置版本 | 仍为 `3`（本版**不需要迁移**） |
 
-校验下载完整性（PowerShell）：
+校验：
 
 ```powershell
 Get-FileHash .\BBVoxi-1.5.0.exe -Algorithm SHA256
 ```
 
-期望值：`C57BBA377F769523E90082F537E07424C82ED20D8D808BA0C4EC291C226A38A6`
+---
+
+## 2. 一句话定位
+
+按住快捷键说话、松开即把字打到光标处的 Windows 语音输入法；本版把三家语音模型的**官方可调项**做成了真开关。
 
 ---
 
-## 3. 本版重点
+## 3. 系统要求
 
-### 3.1 千问：流式 / 整句双模型下拉 + 自定义模型
+- Windows 10 1809+ / Windows 11（x86_64）
+- 普通用户权限即可（无需管理员）
+- 首次运行需在 Windows 隐私设置里允许桌面应用访问麦克风
+- 程序必须放在**当前用户可写**的目录（`C:\Program Files` 下自动更新无法替换自身）
 
-「语音服务 → 千问」的模型输入框改为下拉框，可直接选择：
+---
 
-- `qwen-audio-3.1-asr-flash-streaming`：流式模型，边说边出字（默认）
-- `qwen-audio-3.1-asr-flash-message`：整句模型，更稳定，支持「口语顺滑 / 去语气词」
-- **自定义模型…**：可选后填写其他同协议模型名，例如
-  `qwen-audio-3.0-asr-flash-streaming`、`fun-asr-realtime`
+## 4. 安装与首次运行
 
-同时按官方文档区分两种模型的参数，不再“一股脑全传”：
+1. 下载 `BBVoxi-1.5.0.exe`，放到自己可写的目录，双击运行
+2. 托盘出现图标，首次运行自动弹出设置窗
+3. 「语音服务」页选服务商、填凭据 → 点「测试识别（5 秒）」确认能出字
+4. 点「保存」，之后关闭窗口 = 最小化到托盘
+5. 任意程序的光标处按住快捷键说话，松开即输入
 
-| 参数 / 能力 | 3.1 streaming | 3.1 message | 自定义 |
+从 1.4.1 及更早版本升级：直接覆盖旧 exe 即可，配置文件自动兼容。
+
+---
+
+## 5. 支持的 ASR 服务商
+
+| 服务商 | 默认模型 / 资源 | 本版变化 |
+|---|---|---|
+| 阿里云百炼（千问） | `qwen-audio-3.1-asr-flash-streaming` | 移除 2 个官方流式文档里不存在的参数；新增断句 / 保留方言 / 敏感词 3 个开关；标点与润色如实标注"官方不支持开关" |
+| 火山引擎（豆包） | `volc.seedasr.sauc.duration`（2.0） | 新增数字格式 / 断句 / 繁体 / 首字加速 / 敏感词 5 个开关；「高精度模式」移到「高级」页 |
+| 腾讯云 | `Hy-ASR-3.0-preview`（可改 `16k_zh_en`） | 语气词过滤从 2 档补齐 3 档；新增数字格式与「去掉句末句号」开关；说明里标注"限中文普通话引擎" |
+
+三家接口地址与鉴权方式无变化。
+
+---
+
+## 6. 完整功能清单
+
+### 6.1 新增
+
+**「高级」页（第 4 个页签）**：模型专属开关集中在这里，按服务商显示；官方不支持的项会灰掉并写明原因。
+
+| 开关 | 千问 | 豆包 | 腾讯 |
 |---|---|---|---|
-| `vad_model = near_meeting_16k` | ✅ | ✅ | 仅 3.1 系列 |
-| `heartbeat = true` | ✅ | ✅ | Qwen-Audio / Fun-ASR |
-| `intermediate_result_enabled` | 不传 | ✅ `true` | 不传 |
-| `disfluency_removal_enabled` | 不传 | 跟随「口语顺滑」 | 不传 |
-| `semantic_punctuation_enabled` | 不传 | 不传 | 仅 Paraformer 模型 |
-| `vocabulary` + `input.context` | ✅ | ✅ | 仅 Qwen-Audio |
-| `language_hints` | ✅ | ✅ | Qwen-Audio / Fun-ASR |
+| 数字转书面格式 | 灰掉（官方无此开关） | `enable_itn` | `convert_num_mode` |
+| 停顿断句时长 | `max_sentence_silence`（200~6000ms） | `end_window_size`（300~5000ms） | — |
+| 保留方言说法 | `keep_dialect`（仅 3.1） | — | — |
+| 输出繁体 | — | `output_zh_variant`（大陆 / 台湾 / 香港） | — |
+| 首字加速 | — | `enable_accelerate_text` + `accelerate_score` | — |
+| 敏感词替换 | `special_word_filter`（≤32 个，替换为 `*`） | `sensitive_words_filter`（替换为 `*`） | — |
+| 语气词过滤力度 | — | — | `filter_modal`（部分 / 严格） |
+| 去掉句末句号 | — | — | `filter_punc` |
 
-其他千问修复：
+### 6.2 改进
 
-- 移除流式模型不支持的 `semantic_punctuation_enabled`、`disfluency_removal_enabled`、`intermediate_result_enabled` 误传。
-- 整句模型显式开启 `intermediate_result_enabled = true`，去语气词开关才真实生效。
-- 接入 `language_hints`（支持 zh / en / ja / ko / fr / de / ru / es，粤语继续自动检测）。
-- 热词上下文按官方单轮 400 字符上限截断并记录日志；即时热词限制最多 2000 个。
-- 3.0 自定义流式模型不再下发仅 3.1 支持的 `vad_model`。
+- **「自动添加标点」按服务商显示真实能力**：豆包可开关；千问官方固定开启；腾讯只能过滤句末句号。不再出现"看起来能拨、实际不接线"的假开关。
+- **「口语顺滑」如实标注**：千问流式模型官方未提供该参数，界面灰掉并写明"仅短语音版支持"。
+- **豆包「高精度模式」移入「高级」页**：识别选项页回到 6 行，560 高的小窗口不再需要滚动。
+- **句子停顿可调**：说话爱停顿的用户不会再被切成碎句；说长句的用户也能让收尾更快。
+- **敏感词脱敏**：念到密码、身份证号时，识别结果直接打码。
+- **腾讯说明更准确**：语气词 / 数字 / 句末句号三项都标注"官方限中文普通话引擎"。
 
-### 3.2 豆包：协议字段校正
+### 6.3 修复
 
-- **个人词典修复**：热词路径由 `request.context` 改为官方 2.0 要求的
-  `request.corpus.context`，此前写在错误位置导致不生效。
-- **识别语言修复**：语言字段由 `request.language` 改为 `audio.language`；选定语言仍会自动切换到 `bigmodel_nostream` 整句端点。
-- 请求头补上必选的 `X-Api-Request-Id`（保留 `X-Api-Connect-Id` 兼容旧示例）。
-- 移除官方 WebSocket 协议中不存在的 `StreamMode` 字段，模式由端点和 `enable_nonstream` 决定。
-- 修复同一帧同时返回“新定稿 + 下一句中间结果”时丢失中间结果的问题，英文分句自动补空格。
-
-### 3.3 腾讯云：引擎改名、热词与语言引擎
-
-- 默认引擎 `Hy-ASR-3.0-preview` 更新为官方新名称 **`Hy-ASR`**（官方 2026-12-14 改名）。
-- 接入临时热词表 **`hotword_list`**：个人词典直接生效，支持权重、128 个上限、非法字符过滤与 URL 编码。
-- 补齐 `16k_fr` / `16k_de` / `16k_es` 语言引擎；仅俄语无实时引擎、继续明确报错。
-- `filter_modal`（口语顺滑）/ `convert_num_mode` / `filter_dirty` / `filter_punc` 仅对 `16k_zh*` / `8k_zh*` 中文普通话系引擎下发；默认 `Hy-ASR` 不再假装支持口语顺滑。
-- 修正“60 秒上限、服务端踢人”的错误文案：`Hy-ASR` 支持 5 分钟内、16k 单声道 PCM；60 秒只是默认强制断句阈值。
-
-### 3.4 界面与开关行为
-
-- 「自动添加标点」「口语顺滑」现在按“服务商 + 模型/引擎”动态启用或禁用，并说明原因，不再出现看起来能拨、实际不接线的开关。
-- 更新识别语言、个人词典、Tencent 引擎等提示文案，与官方文档一致。
-- 配置版本升级到 **v4**：自动迁移腾讯旧引擎名 `Hy-ASR-3.0-preview → Hy-ASR`；原有自定义模型名与引擎名保持不动。
-- 定稿日志改为只记录句子编号与字数，不再把识别文本全文写入日志。
-
-### 3.5 自动构建与发布
-
-新增 `.github/workflows/release-windows.yml`：
-
-- 仅在推送数字开头的版本标签时触发（如 `1.3`、`1.4.0`、`1.5.0`），不使用 `v*`。
-- 在 `windows-latest` 上原生编译 `x86_64-pc-windows-msvc` 的 `.exe`。
-- 使用 `GITHUB_TOKEN` 自动创建/更新 Release，并上传 `BBVoxi-<标签>.exe`。
+- **千问假开关（2 个无效参数）**：
+  - 停发 `semantic_punctuation_enabled` —— 官方文档里它是 **Paraformer 的"语义断句"开关**，不是"加不加标点"；3.1 流式模型的标点是固定开启、不支持修改的。
+  - 停发 `intermediate_result_enabled` —— 这是短语音版（Message 模型）的参数，流式模型天生就返回中间结果。
+- **打开设置页不再偷偷改配置**：腾讯过滤档位的手改越界值只在**点击时**才回写，不会平白弹出"有未保存的改动"。
+- **腾讯新参数不再无条件发送**：`filter_punc` 只有用户打开「去掉句末句号」时才出现在请求里，默认请求与升级前逐字一致。
+- **千问敏感词超 32 个不再静默截断**：超出部分会写进日志，排障有线索。
+- **修正过期文案**：模型说明里"默认 3.0"改为"默认 3.1"。
+- **豆包「识别选项」页原本 679px 超标**（旧布局测试只量千问，一直没发现）：把高精度模式移到高级页后回到一屏内。
 
 ---
 
-## 4. 升级说明
+## 7. 技术亮点
 
-- **1.4.1 及以上版本**：可在设置窗底部点「检查更新」自动升级到 1.5.0。
-- **1.4.0 及更早版本**：请手动下载 `BBVoxi-1.5.0.exe` 覆盖旧 exe（配置自动兼容）。
-- 首次启动会自动执行配置迁移（版本 3 → 4）；请确认腾讯默认引擎已变为 `Hy-ASR`。
-- 千问默认模型仍为 `qwen-audio-3.1-asr-flash-streaming`；如需去语气词，可在模型下拉中切换到 `qwen-audio-3.1-asr-flash-message`。
+### 7.1 能力矩阵：一处判定，界面与请求共用
+
+`Config::disabled_reason(CommonFeature)` 是唯一的"这个开关对当前服务商能不能拨"的判定入口：
+
+- 界面用它决定开关是否灰掉、说明写什么；
+- 测试用它守住"千问标点 / 顺滑 / 数字、腾讯标点"四个假开关必须被识别；
+- 文档与代码里的结论一一对应，避免以后"改了代码忘了改说明"。
+
+### 7.2 默认值 = 升级前行为，零迁移
+
+8 个新字段的默认值精确等于升级前代码里写死的值：
+
+| 字段 | 默认 | 等价于升级前 |
+|---|---|---|
+| `itn` | `true` | 豆包 `enable_itn=true`、腾讯 `convert_num_mode=1` |
+| `sentence_silence_ms` | `0` | 不传参、用官方默认 800ms |
+| `keep_dialect` | `false` | 没传过该参数 |
+| `zh_variant` | 简体 | 没传 `output_zh_variant` |
+| `sensitive_words` | 空 | 没传过滤参数 |
+| `first_word_accel` | `false` | 没开首字加速 |
+| `tencent_modal_level` | `1` | 腾讯 `filter_modal=1` |
+| `tencent_filter_period` | `false` | 没传 `filter_punc` |
+
+因此 `CURRENT_VERSION` 保持 3，`migrate` 一行没动，老配置文件读进来行为不变。
+
+### 7.3 参数边界在代码里卡死
+
+- 断句档位只给 500 / 800 / 1000 / 1500ms，天然落在千问 [200,6000] 与豆包 [300,5000] 的交集；
+- 豆包 `end_window_size` 再 `clamp(300, 5000)`，腾讯档位 `clamp(1, 2)`，防手改配置写出越界值；
+- 千问敏感词 `take(32)` 并记日志；
+- `keep_dialect` 只在模型名含 `3.1` 时发送。
+
+### 7.4 布局守卫扩到三家
+
+新增两条布局测试：
+
+- `advanced_page_fits_for_every_provider`：三家「高级」页都不超 600px、不撑宽窗口；
+- `options_page_fits_for_every_provider`：三家「识别选项」页同样受限（顺带抓到了豆包页原有的 679px 问题）。
+
+旧测试只量默认的千问，另外两家的行宽 / 行高问题一直是盲区。
 
 ---
 
-## 5. 验证与测试
+## 8. 模块清单（本版改动文件）
 
-- Windows 交叉类型检查（`cargo check --locked --tests --target x86_64-pc-windows-gnu`）通过。
-- Clippy 无告警。
-- 单元测试：**248 项通过，0 项失败，7 项手动/真机用例忽略**；本版新增并更新了千问模型能力、message 模型参数、豆包热词与同帧定稿解析、腾讯热词编码、腾讯引擎迁移等测试。
-- 本版发布包由 GitHub Actions 在 `windows-latest` 上实际构建并上传；本环境未使用三方真实 API Key 做线上语音调用。
+| 文件 | 改动 |
+|---|---|
+| `src/config.rs` | 新增 `ZhVariant` / `CommonFeature` / 8 个 `Options` 字段 / `disabled_reason`；默认值与序列化测试 |
+| `src/asr/qwen.rs` | 停发 2 个无效参数；新增 `max_sentence_silence` / `keep_dialect` / `special_word_filter`；新增 `#[ignore]` 真机探测 |
+| `src/asr/doubao.rs` | 接通 `enable_itn` / `end_window_size` / `output_zh_variant` / 首字加速 / 敏感词 |
+| `src/asr/tencent.rs` | `signed_url` 改收 `Options`；`filter_modal` 三档 / `convert_num_mode` / `filter_punc`（按需发送） |
+| `src/asr/mod.rs` | 腾讯地址组装调用同步 |
+| `src/ui.rs` | 新增「高级」页与 4 个服务商专属控件；常驻行按能力判定灰化；布局测试扩到三家 |
+| `README.md` | 版本号、页签说明、参数映射表、测试条数 |
+| `docs/版本历史.md` | 1.5.0 索引与里程碑 |
+| `docs/AI语音模型功能开关模块开发方案.md` | 标注已实施，记录与方案的偏差（折叠组 → 第 4 页签） |
 
 ---
 
-## 6. 相关文档
+## 9. 路径与产物
 
-- [README](../README.md)
-- [版本历史](./版本历史.md)
-- [上一版本 1.4.1 发布说明](./RELEASE_v1.4.1.md)
-- [GitHub Releases](https://github.com/HaiSeaman/BBVoxi/releases)
+| 项 | 路径 |
+|---|---|
+| 构建产物 | `target\release\bbvoxi.exe` |
+| 发布产物 | `dist\BBVoxi-1.5.0.exe`（不入库，`.gitignore` 已忽略 `/dist/`） |
+| 用户配置 | `%APPDATA%\BBVoxi\config.json` |
+| 日志 | `%APPDATA%\BBVoxi\logs\bbvoxi.log` |
+
+---
+
+## 10. 测试矩阵
+
+| 项 | 结果 |
+|---|---|
+| `cargo test` | **258 通过 / 0 失败 / 8 ignored / 0 告警** |
+| 相比 1.4.1 | 239 → 258，净增 19 条；ignored 7 → 8（新增千问润色真机探测） |
+| `cargo build` | 0 告警 |
+| 布局测试 | 三家 × 「识别选项 / 高级」两页：高度 ≤600px、宽度 ≤ 窗口 |
+| 默认请求一致性 | 豆包 / 腾讯默认请求与升级前逐字一致（有测试断言） |
+
+新增的测试重点：
+
+- 千问不再发送 `semantic_punctuation_enabled` / `intermediate_result_enabled`
+- 千问断句 / 方言（含 3.0 模型不传）/ 敏感词（官方字符串格式）
+- 豆包数字 / 断句 / 繁体 / 首字加速 / 敏感词（字符串格式）
+- 腾讯档位 / 数字 / 句末句号 / 越界夹取 / 默认不带 `filter_punc`
+- 老配置读入后 8 个新字段的默认值
+- 假开关判定（千问 3 项、腾讯 1 项）
+- 三家页面布局
+
+---
+
+## 11. 已知问题与限制
+
+1. **千问「口语顺滑」参数归属待真机确认**：官方流式文档未列出 `disfluency_removal_enabled`（只在短语音版文档里有）。本版**保留发送**、界面如实标注"未提供"，并提供 `live_smooth_probe` 手动探测用例；实测确认无效后再删除，避免误删实际存在的效果。
+2. **腾讯三个参数限中文普通话引擎**：`filter_modal` / `convert_num_mode` / `filter_punc` 官方均标注"目前支持中文普通话引擎"，默认引擎 `Hy-ASR-3.0-preview` 上是否生效需实测；界面上已写明。
+3. **腾讯 `vad_silence_time` 未接入**：官方标注仅部分引擎支持，默认引擎是否支持未确认。
+4. **千问 `language_hints` 未接入**：部分语种会**不返回中间结果**，会让「实时输入」失效；保持"自动识别"。
+5. **不做**：情绪 / 性别 / 年龄检测、语速 / 音量、说话人分离、POI / 音乐领域词、控制台热词表管理（输入法用不上，避免堆功能）。
+6. exe **无代码签名证书**，首次运行 Windows 可能提示"未知发布者"。
+
+---
+
+## 12. 升级指南
+
+- **1.4.1 / 1.4.0 / 更早**：下载 `BBVoxi-1.5.0.exe` 覆盖旧 exe；配置文件自动兼容，**无需迁移**。
+- **已开启自动更新的用户**：设置窗底部点「检查更新」即可（本版发布后即可检测到）。
+- 升级后第一次录音前，建议打开「高级」页看一眼当前服务商的开关是否符合预期。
+
+回滚：直接换回旧 exe 即可；本版新增字段旧版不认识，会被 `serde` 忽略，不会导致配置损坏。
+
+---
+
+## 13. 安全与隐私声明
+
+- 本版**没有新增任何联网目标**：仍然只连三家语音服务的官方地址 + GitHub（仅手动点「检查更新」时）。
+- 敏感词表只存在本地配置文件里，随请求发给对应的语音服务商（与热词同一条通道）。
+- 不收集任何使用数据，没有埋点。
+
+---
+
+## 14. 反馈渠道
+
+- 仓库 Issues：描述现象 + 附 `%APPDATA%\BBVoxi\logs\bbvoxi.log` 里对应时间段的日志
+- 涉及识别效果的问题，请注明服务商与模型名（设置窗版本号旁边可看到）
+
+---
+
+## 15. 版权与许可
+
+MIT License。第三方依赖许可见 `Cargo.toml` 与各自仓库。
+
+---
+
+## 16. 附：本版本发布检查表（已勾）
+
+- [x] `Cargo.toml` 版本号 = `1.5.0`
+- [x] `cargo test` 258 通过 / 0 失败 / 0 告警
+- [x] `cargo build --release` 成功
+- [x] 产物 `dist\BBVoxi-1.5.0.exe`，8,805,376 字节
+- [x] SHA-256 已记录并与产物核对
+- [x] README「最新版本」已更新
+- [x] `docs/版本历史.md` 已更新
+- [x] 中文 / 英文 GitHub 发布文案已准备
+- [ ] Git 提交、打 tag、推送（由维护者手动执行）
+- [ ] GitHub Release 上传 exe（由维护者手动执行）

@@ -1,608 +1,548 @@
-//! 腾讯云实时语音识别（WebSocket）。
-//! 地址已核实：wss://asr.cloud.tencent.com/asr/v2/{appid}?{参数}&signature=...
-//! 鉴权是 AppID + SecretID + SecretKey 三元组，本地算 HMAC-SHA1 签名；
-//! 默认引擎 Hy-ASR（官方 2026-12-14 起由 Hy-ASR-3.0-preview 改名，支持 5 分钟以内、16k 单声道 PCM）。
+//! 腾讯云 TokenHub 混元语音识别（同步接口）。
+//!
+//! 官方文档：<https://cloud.tencent.com/document/product/1823/141837>
+//! 默认接口：`POST https://tokenhub.tencentmaas.com/v1/tenlai/asrproxy/hy/sentence_recognition`
+//! 鉴权方式：`Authorization: Bearer <API Key>`，只需要在 TokenHub 控制台创建一个 API Key，
+//! 不再需要 App ID / Secret ID / Secret Key 三元组，也不需要本地签名。
+//! 模型名与接口地址都可在设置里改（默认 `hy-asr-3.0` + 官方 Hy ASR 3.0 同步地址）；
+//! `/v1/wand/asrproxy/sync_transcribe` 等官方同步接口也能工作（请求体字段略有差异，见 `request_body`）。
+//!
+//! 官方限制：默认接口单次请求音频时长 ≤ 60 秒、Base64 后 ≤ 3MB。本程序在本地录音结束后，
+//! 把 PCM 包成 WAV、按 ≤ 55 秒切成多段依次识别，再把各段文本拼起来。
 
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use hmac::{Hmac, Mac};
-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
-use sha1::Sha1;
-use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio_tungstenite::tungstenite::Message;
+use serde_json::{json, Value};
+use std::time::Duration;
 
-use super::{pcm_bytes, Kind, Parsed};
+use super::{Kind, Parsed};
 use crate::config::TencentConfig;
 
-pub struct Tencent;
+const SAMPLE_RATE: u32 = 16_000;
+/// 单次请求最多送 55 秒：官方上限 60 秒 / Base64 后 ≤ 3MB；
+/// 55 秒 16k 16bit 单声道 WAV 转 Base64 约 2.35MB，给请求体留足余量。
+const MAX_CHUNK_SECS: usize = 55;
+const MAX_CHUNK_SAMPLES: usize = MAX_CHUNK_SECS * SAMPLE_RATE as usize;
+
+/// 同步接口客户端：录音期间先把 PCM 存在内存里，松手后再一次性发给 TokenHub。
+pub struct Tencent {
+    api_key: String,
+    model: String,
+    base_url: String,
+    samples: Vec<i16>,
+}
 
 impl Tencent {
-    pub fn new() -> Self {
-        Tencent
+    pub fn new(cfg: &TencentConfig) -> Result<Self> {
+        let api_key = cfg.api_key.trim().to_string();
+        if api_key.is_empty() {
+            bail!("腾讯云需要填写 API Key");
+        }
+        let model = cfg.model.trim().to_string();
+        if model.is_empty() {
+            bail!("腾讯云需要填写模型名称");
+        }
+        let base_url = cfg.base_url.trim().to_string();
+        if base_url.is_empty() {
+            bail!("腾讯云需要填写接口地址");
+        }
+        if !crate::config::valid_endpoint(&base_url, &["http://", "https://"]) {
+            bail!(
+                "腾讯云接口地址格式不对（应为 https://主机名/路径，且不能含空格）：{base_url}"
+            );
+        }
+        Ok(Self {
+            api_key,
+            model,
+            base_url,
+            samples: Vec::new(),
+        })
     }
 
-    pub fn audio_messages(&mut self, pcm: &[i16]) -> Vec<Message> {
-        vec![Message::binary(pcm_bytes(pcm))]
+    /// 录音期间累积 16kHz 单声道 PCM（同步接口没有「边录边传」）。
+    pub fn push_audio(&mut self, pcm: &[i16]) {
+        self.samples.extend_from_slice(pcm);
     }
 
-    /// 腾讯规定用文本消息 {"type":"end"} 通知结束
-    pub fn finish_messages(&mut self) -> Vec<Message> {
-        vec![Message::text(r#"{"type":"end"}"#.to_string())]
-    }
-
-    pub fn parse(&mut self, msg: Message) -> Parsed {
-        let text = match msg {
-            Message::Text(t) => t.to_string(),
-            Message::Close(frame) => return super::parse_close("腾讯云", frame),
-            _ => return Parsed::Ignored,
-        };
-        parse_json(&text)
+    /// 松手后把整段录音分段发给同步接口，返回要并入识别状态的结果序列。
+    pub async fn recognize(&mut self) -> Vec<Parsed> {
+        let samples = std::mem::take(&mut self.samples);
+        let api_key = self.api_key.clone();
+        let model = self.model.clone();
+        let base_url = self.base_url.clone();
+        // HTTP 是阻塞调用：放到阻塞线程池里跑，别卡住 tokio 的工作线程
+        match tokio::task::spawn_blocking(move || {
+            recognize_blocking(&api_key, &model, &base_url, &samples)
+        })
+        .await
+        {
+            Ok(results) => results,
+            Err(e) => vec![Parsed::Error(format!("腾讯云识别任务异常中断：{e}"))],
+        }
     }
 }
 
-fn parse_json(text: &str) -> Parsed {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
-        // 坏帧不能整帧静默吞掉（同豆包/千问）：协议一变就是"等 8 秒超时 → 没有
-        // 识别到内容"，日志里却什么都没有。只打前 16 个字符，不倒整帧。
-        crate::log::log(format!(
-            "腾讯云响应不是合法 JSON（前 16 字符：{}）",
-            text.chars().take(16).collect::<String>()
-        ));
-        return Parsed::Ignored;
-    };
-    let code = v["code"].as_i64().unwrap_or(0);
-    if code != 0 {
-        let message = v["message"].as_str().unwrap_or("");
-        return Parsed::Error(format!(
-            "腾讯云返回错误 {code}：{}{}",
-            message,
-            tencent_hint(code)
-        ));
+/// 按官方单次时长上限切块（空音频返回空列表）。
+pub fn chunk_samples(samples: &[i16]) -> Vec<&[i16]> {
+    samples.chunks(MAX_CHUNK_SAMPLES).collect()
+}
+
+/// 16kHz / 16bit / 单声道 PCM → 标准 WAV 字节流。
+///
+/// 用自描述的 WAV 而不是裸 PCM：官方接口 `voice_encode_format` 默认就是 `wav`，
+/// 采样率、位深、声道都写在文件头里，不依赖服务端默认值。
+pub fn wav_bytes(samples: &[i16]) -> Vec<u8> {
+    let data_len = (samples.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // fmt 块长度
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM 编码
+    out.extend_from_slice(&1u16.to_le_bytes()); // 单声道
+    out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    out.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes()); // 每秒字节数 = 采样率 × 块对齐
+    out.extend_from_slice(&2u16.to_le_bytes()); // 块对齐 = 声道数 × 位深/8
+    out.extend_from_slice(&16u16.to_le_bytes()); // 位深
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        out.extend_from_slice(&s.to_le_bytes());
     }
+    out
+}
 
-    // 缺字段按 0（"不是稳态/终态"）处理，**不能**拿 -1 这种值域外的哨兵当默认：
-    // 那样"字段没来"和"来了个怪值"就混成同一个东西了（豆包那边踩过同样的坑）。
-    let slice_type = v["result"]["slice_type"].as_i64().unwrap_or(0);
-    let text = v["result"]["voice_text_str"]
-        .as_str()
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let is_final = v["final"].as_i64().unwrap_or(0) == 1;
+/// 官方两个同步接口的 body 字段不同（2026-12-19 核对官方文档）：
+/// - `.../v1/tenlai/asrproxy/hy/sentence_recognition`（Hy ASR 3.0 / `hy-asr-3.0`）：
+///   `source_type: 1` 必填，且 `source_type=1` 时 `data_len` 必填（未 Base64 的字节数）；
+/// - `.../v1/wand/asrproxy/sync_transcribe`（Hy 同步 / WAND 同步：`hy-asr-3.0-preview`、`wand-asr-v1`）：
+///   只需要 `model` / `data` / `voice_encode_format`，不要求 `source_type` / `data_len`。
+pub fn request_body(model: &str, base_url: &str, samples: &[i16]) -> String {
+    let wav = wav_bytes(samples);
+    let mut body = json!({
+        "model": model,
+        "voice_encode_format": "wav",
+        "data": STANDARD.encode(&wav),
+    });
+    if !base_url.contains("/v1/wand/asrproxy/sync_transcribe") {
+        body["source_type"] = json!(1);
+        body["data_len"] = json!(wav.len());
+    }
+    body.to_string()
+}
 
-    // 注意 `finished` 要跟着文本一起上报：腾讯会把 `final=1` 和最后一句的文本
-    // 放进同一个包。若这里只判 slice_type，这一包就被当成普通文本，
-    // 会话永远等不到结束 —— 主人松手后要白等满 8 秒超时。
-    // `id: None`：腾讯的协议里没有句子编号，无法按编号去重（见 `Transcript`）。
-    match slice_type {
-        2 if !text.is_empty() => Parsed::Text {
+fn recognize_blocking(api_key: &str, model: &str, base_url: &str, samples: &[i16]) -> Vec<Parsed> {
+    let chunks = chunk_samples(samples);
+    if chunks.is_empty() {
+        return vec![Parsed::Finished];
+    }
+    let agent = build_agent();
+    let mut out = Vec::new();
+    let mut text = String::new();
+    for (i, chunk) in chunks.iter().enumerate() {
+        if chunks.len() > 1 {
+            crate::log::log(format!(
+                "腾讯云同步识别：第 {}/{} 段（约 {} 秒）",
+                i + 1,
+                chunks.len(),
+                chunk.len() / SAMPLE_RATE as usize
+            ));
+        }
+        match call_once(
+            &agent,
+            api_key,
+            base_url,
+            &request_body(model, base_url, chunk),
+        ) {
+            Ok(piece) => append_chunk_text(&mut text, &piece),
+            Err(e) => {
+                // 前面已经识别成功的段落留在 out 里，会话照常交付并提示这次不完整
+                if !text.is_empty() {
+                    out.push(Parsed::Text {
+                        kind: Kind::Final,
+                        text,
+                        finished: false,
+                        id: None,
+                    });
+                }
+                out.push(Parsed::Error(format!("{e:#}")));
+                return out;
+            }
+        }
+    }
+    if !text.is_empty() {
+        out.push(Parsed::Text {
             kind: Kind::Final,
             text,
-            finished: is_final,
+            finished: false,
             id: None,
-        },
-        1 if !text.is_empty() => Parsed::Text {
-            kind: Kind::Partial,
-            text,
-            finished: is_final,
-            id: None,
-        },
-        // 首帧：腾讯会把 slice_type 报成 0（还不是稳态），但**已经带上了识别文本**。
-        // 以前这里直接落到下面的 `_ if is_final => Finished` / `_ => Ignored`，
-        // 这一整段文本就被丢掉了 —— 短音频（只有首帧就结束）的主人会看到
-        // "没有识别到内容"。所以这里必须把文本补上：非终包按中间结果报，
-        // 终包按定稿（finished=true）报，否则会话还得多等 8 秒超时。
-        0 if !text.is_empty() => Parsed::Text {
-            kind: if is_final { Kind::Final } else { Kind::Partial },
-            text,
-            finished: is_final,
-            id: None,
-        },
-        _ if is_final => Parsed::Finished,
-        _ => Parsed::Ignored,
+        });
     }
+    out.push(Parsed::Finished);
+    out
 }
 
-/// 常见错误码给一句人话解释
-fn tencent_hint(code: i64) -> &'static str {
-    match code {
-        4002 => "（鉴权失败，请检查 AppID / SecretID / SecretKey 与系统时间）",
-        4003 => "（该 AppID 未开通语音识别服务）",
-        4004 => "（资源包已耗尽）",
-        4005 => "（账户欠费）",
-        4006 => "（并发超限）",
-        4007 => "（音频格式与参数不一致）",
-        4008 => "（超过 15 秒未发送音频）",
-        6001 => "（境外网络调用，请关闭代理）",
-        _ => "",
+/// 把一段识别结果接到总文本后面。
+/// 每段结果会先去首尾空白；若段尾/段首都是英文或数字（或英文标点后接英文），
+/// 中间补一个空格，避免 55 秒分段边界把 `hello` + `world` 粘成 `helloworld`；
+/// 中文等非 ASCII 字符之间直接拼接，不凭空加空格。
+fn append_chunk_text(acc: &mut String, piece: &str) {
+    let piece = piece.trim();
+    if piece.is_empty() {
+        return;
     }
-}
-
-/// 语言 → 腾讯实时识别引擎映射。
-///
-/// 腾讯的实时引擎按语言分型号（16k_zh / 16k_yue / 16k_en / 16k_ja / 16k_ko /
-/// 16k_fr / 16k_de / 16k_es）；只有俄语没有实时引擎，明确报错。
-fn engine_for_language(lang: &str) -> Result<Option<&'static str>> {
-    match lang {
-        // 跟随用户在「语音服务」页自选的引擎
-        "auto" => Ok(None),
-        "zh" => Ok(Some("16k_zh")),
-        "yue" => Ok(Some("16k_yue")),
-        "en" => Ok(Some("16k_en")),
-        "ja" => Ok(Some("16k_ja")),
-        "ko" => Ok(Some("16k_ko")),
-        "fr" => Ok(Some("16k_fr")),
-        "de" => Ok(Some("16k_de")),
-        "es" => Ok(Some("16k_es")),
-        // 俄语没有实时引擎：明确报错，绝不悄悄用中文引擎瞎识别
-        "ru" => bail!("腾讯云暂无俄语实时识别引擎，请换服务商或改回「自动」"),
-        // 配置文件手改坏了等极端情况：当「自动」处理，别拦着主人用
-        _ => Ok(None),
-    }
-}
-
-/// 该腾讯引擎是否支持 `filter_modal`（口语顺滑）/ `convert_num_mode`。
-/// 官方文档标注「目前支持中文普通话引擎」，Hy-ASR / 外语引擎不在支持列表里。
-pub fn engine_supports_smooth(engine: &str) -> bool {
-    let e = engine.trim().to_ascii_lowercase();
-    e.starts_with("16k_zh") || e.starts_with("8k_zh")
-}
-
-/// 把个人词典转成腾讯临时热词表 `hotword_list`（`词|权重,词|权重`）。
-///
-/// 官方限制：单个热词不超过 30 字符、不能含空格、最多 128 个；权重 1~11（10 为高优先），
-/// 11 是超级热词、100 是强制替换（可能影响整体字准率），这里统一用稳妥的 10。
-fn hotword_list_param(raw: &str) -> Option<String> {
-    let mut items = Vec::new();
-    for word in crate::asr::hotword_list(raw) {
-        if items.len() >= 128 {
-            break;
+    if let (Some(last), Some(first)) = (acc.chars().last(), piece.chars().next()) {
+        let ascii_word = last.is_ascii_alphanumeric()
+            || matches!(last, ',' | '.' | ';' | ':' | '!' | '?');
+        if ascii_word && first.is_ascii_alphanumeric() {
+            acc.push(' ');
         }
-        if word.chars().count() > 30
-            || word.chars().any(char::is_whitespace)
-            || word.contains(',')
-            || word.contains('|')
-        {
-            continue;
-        }
-        items.push(format!("{word}|10"));
     }
-    (!items.is_empty()).then(|| items.join(","))
+    acc.push_str(piece);
 }
 
-/// 查询串取值编码：只保留 RFC 3986 unreserved（字母数字与 `-._~`），
-/// 中文、`|`、`,` 等必须编码后才能放进 URL；签名原文仍按官方示例用未编码值拼接。
-fn encode_query_value(value: &str) -> String {
-    const QUERY_EXTRA: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
-        .add(b' ')
-        .add(b'"')
-        .add(b'#')
-        .add(b'%')
-        .add(b'&')
-        .add(b'+')
-        .add(b',')
-        .add(b'/')
-        .add(b':')
-        .add(b';')
-        .add(b'<')
-        .add(b'=')
-        .add(b'>')
-        .add(b'?')
-        .add(b'@')
-        .add(b'[')
-        .add(b'\\')
-        .add(b']')
-        .add(b'^')
-        .add(b'`')
-        .add(b'{')
-        .add(b'|')
-        .add(b'}');
-    utf8_percent_encode(value, QUERY_EXTRA).to_string()
+fn build_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(30)))
+        // 非 2xx 也把响应体读回来，才能把 TokenHub 的中文错误说明展示给主人
+        .http_status_as_error(false)
+        .user_agent(concat!("BBVoxi/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .new_agent()
 }
 
-/// 生成带签名的 WebSocket 地址（`smooth` 控制 filter_modal，对应「口语顺滑」开关；
-/// `language` 非 auto 时覆盖为对应语言的引擎；`hotwords` 转成临时热词表）
-pub fn signed_url(
-    cfg: &TencentConfig,
-    smooth: bool,
-    language: &str,
-    hotwords: &str,
-) -> Result<String> {
-    signed_url_at(cfg, now_secs(), smooth, language, hotwords)
-}
-
-fn signed_url_at(
-    cfg: &TencentConfig,
-    now: u64,
-    smooth: bool,
-    language: &str,
-    hotwords: &str,
-) -> Result<String> {
-    let app_id = cfg.app_id.trim();
-    let secret_id = cfg.secret_id.trim();
-    let secret_key = cfg.secret_key.trim();
-    if app_id.is_empty() || secret_id.is_empty() || secret_key.is_empty() {
-        bail!("腾讯云需要填写 App ID、Secret ID、Secret Key");
+fn call_once(agent: &ureq::Agent, api_key: &str, base_url: &str, body: &str) -> Result<String> {
+    let mut resp = agent
+        .post(base_url)
+        .header("Authorization", format!("Bearer {api_key}"))
+        .content_type("application/json")
+        .send(body)
+        .map_err(|e| anyhow::anyhow!("连接腾讯云 TokenHub 失败：{}", friendly_net_error(&e)))?;
+    let status = resp.status().as_u16();
+    let text = resp
+        .body_mut()
+        .read_to_string()
+        .context("读取腾讯云返回内容失败")?;
+    if !(200..300).contains(&status) {
+        bail!("腾讯云返回错误（{}）", parse_error_body(status, &text));
     }
-    // 选了识别语言（非 auto）就用对应语言引擎，覆盖用户自选的引擎；
-    // auto 才用用户在「语音服务」页选的引擎
-    let engine = match engine_for_language(language)? {
-        Some(e) => e,
-        None => {
-            let e = cfg.engine_model_type.trim();
-            if e.is_empty() {
-                bail!("腾讯云需要选择引擎模型");
-            }
-            e
-        }
+    parse_ok_body(&text)
+}
+
+fn friendly_net_error(e: &ureq::Error) -> String {
+    match e {
+        ureq::Error::Timeout(_) => "请求超时（网络太慢或被拦截）".into(),
+        ureq::Error::HostNotFound => "域名解析失败（检查网络/DNS）".into(),
+        ureq::Error::ConnectionFailed => "连接失败（检查网络或系统代理）".into(),
+        ureq::Error::Io(io) => format!("网络连接失败：{io}"),
+        other => format!("{other}"),
+    }
+}
+
+/// 从 TokenHub 的错误 JSON 里提取能看懂的中文说明（含错误码）。
+fn extract_error_message(v: &Value) -> Option<String> {
+    let err = if !v["error"].is_null() {
+        &v["error"]
+    } else {
+        &v["output"]["error"]
     };
-
-    let voice_id = uuid::Uuid::new_v4().to_string();
-    // BTreeMap 天然按 key 字典序排列，签名原文要求字典序
-    let mut params: BTreeMap<String, String> = BTreeMap::new();
-    params.insert("secretid".into(), secret_id.to_string());
-    params.insert("timestamp".into(), now.to_string());
-    params.insert("expired".into(), (now + 3600).to_string());
-    params.insert("nonce".into(), nonce().to_string());
-    params.insert("engine_model_type".into(), engine.to_string());
-    params.insert("voice_id".into(), voice_id);
-    params.insert("voice_format".into(), "1".into()); // pcm
-    params.insert("needvad".into(), "1".into());
-    if engine_supports_smooth(engine) {
-        // 以下参数官方文档均标注「目前支持中文普通话引擎」，非中文引擎不下发。
-        params.insert("convert_num_mode".into(), "1".into());
-        params.insert("filter_dirty".into(), "0".into());
-        params.insert("filter_punc".into(), "0".into());
-        // 语气词过滤（=「口语顺滑」开关）：仅中文普通话系引擎文档支持
-        params.insert("filter_modal".into(), if smooth { "1" } else { "0" }.into());
+    // 每一项先过滤空白串再回退：否则 `message_zh: ""` 会挡住后面真正的 message
+    fn non_empty(s: Option<&str>) -> Option<&str> {
+        s.filter(|s| !s.trim().is_empty())
     }
-    if let Some(list) = hotword_list_param(hotwords) {
-        params.insert("hotword_list".into(), list);
+    let msg = non_empty(err["message_zh"].as_str())
+        .or_else(|| non_empty(err["message"].as_str()))
+        .or_else(|| non_empty(err.as_str()))
+        .or_else(|| non_empty(v["message_zh"].as_str()))
+        .or_else(|| non_empty(v["message"].as_str()));
+    let code = err["code"]
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| err["code"].as_i64().map(|c| c.to_string()))
+        .or_else(|| v["code"].as_str().map(str::to_string))
+        .or_else(|| v["code"].as_i64().map(|c| c.to_string()));
+    match (code, msg) {
+        (Some(c), Some(m)) => Some(format!("{c}：{m}")),
+        (Some(c), None) => Some(format!("错误码 {c}")),
+        (None, Some(m)) => Some(m.to_string()),
+        (None, None) => None,
     }
-
-    // 签名原文：官方要求按字典序、用未编码的参数值拼接
-    let sign_query = params
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("&");
-    let sign_origin = format!("asr.cloud.tencent.com/asr/v2/{app_id}?{sign_query}");
-
-    let mut mac = Hmac::<Sha1>::new_from_slice(secret_key.as_bytes()).context("SecretKey 非法")?;
-    mac.update(sign_origin.as_bytes());
-    let signature = STANDARD.encode(mac.finalize().into_bytes());
-    let encoded_sig = utf8_percent_encode(&signature, NON_ALPHANUMERIC).to_string();
-
-    // 真正放进 URL 的查询串要逐项编码（中文、竖线等）
-    let url_query = params
-        .iter()
-        .map(|(k, v)| format!("{k}={}", encode_query_value(v)))
-        .collect::<Vec<_>>()
-        .join("&");
-    Ok(format!(
-        "wss://asr.cloud.tencent.com/asr/v2/{app_id}?{url_query}&signature={encoded_sig}"
-    ))
 }
 
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+/// 解析失败时的响应体（官方错误结构见 TokenHub API 错误码说明）。
+pub fn parse_error_body(status: u16, body: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(body) {
+        if let Some(msg) = extract_error_message(&v) {
+            return msg;
+        }
+    }
+    let head: String = body.chars().take(120).collect();
+    let head = head.trim();
+    if head.is_empty() {
+        format!("HTTP {status}，无返回内容")
+    } else {
+        format!("HTTP {status}：{head}")
+    }
 }
 
-/// 随机正整数（nonce，腾讯要求最长 10 位）。
-///
-/// 别写成 `% 9_999_999_999` 再 `as u32`：u32 最大只有 4_294_967_295，
-/// 100 亿取模的结果会被截断，得到的根本不是注释里说的那个区间。
-fn nonce() -> u32 {
-    1 + (uuid::Uuid::new_v4().as_u128() % 999_999_999) as u32
+/// 解析成功响应：官方返回 `{"output":{"text":"...","status":"completed"}}`。
+pub fn parse_ok_body(body: &str) -> Result<String> {
+    let v: Value = serde_json::from_str(body).context("腾讯云返回内容不是合法 JSON")?;
+    let status = v["output"]["status"]
+        .as_str()
+        .or_else(|| v["status"].as_str());
+    if let Some(st) = status {
+        if !st.eq_ignore_ascii_case("completed") {
+            let detail = extract_error_message(&v).unwrap_or_else(|| format!("状态：{st}"));
+            bail!("腾讯云识别未完成（{detail}）");
+        }
+    }
+    if !v["error"].is_null() {
+        if let Some(msg) = extract_error_message(&v) {
+            bail!("腾讯云返回错误：{msg}");
+        }
+    }
+    Ok(v["output"]["text"]
+        .as_str()
+        .or_else(|| v["text"].as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{TENCENT_MODEL, TENCENT_URL};
 
-    fn cfg() -> TencentConfig {
+    fn cfg(api_key: &str) -> TencentConfig {
         TencentConfig {
-            app_id: "1259223000".into(),
-            secret_id: "AKIDexample".into(),
-            secret_key: "SecretKeyExample".into(),
-            engine_model_type: "Hy-ASR".into(),
+            api_key: api_key.into(),
+            ..TencentConfig::default()
         }
     }
 
-    /// 回归（断线被说成"没有识别到内容"）：腾讯收到**任何**关闭帧都当成
-    /// "识别正常结束"，关闭码和原因全丢 —— 鉴权掉线、服务端过载都会这样。
-    /// 主人得到的却是「没有识别到内容，请靠近麦克风再说一次」，完全被带偏。
+    /// 回归（官方文档核对）：默认模型/地址有内置默认值，只填 API Key 就能用；
+    /// 空 Key、空模型、空地址、非法地址必须在发起请求前就拦下。
     #[test]
-    fn abnormal_close_reports_the_reason() {
-        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    fn api_key_is_the_only_required_credential() {
+        let t = Tencent::new(&cfg("  sk-test  ")).expect("有 API Key 就该成功");
+        assert_eq!(t.api_key, "sk-test", "首尾空格要去掉");
+        assert_eq!(t.model, TENCENT_MODEL, "模型默认用官方 hy-asr-3.0");
+        assert_eq!(t.base_url, TENCENT_URL, "地址默认用官方同步接口地址");
 
-        let mut t = Tencent::new();
-        let close = Message::Close(Some(CloseFrame {
-            code: CloseCode::Policy,
-            reason: "engine limit".into(),
-        }));
-        match t.parse(close) {
-            Parsed::Error(e) => {
-                assert!(e.contains("策略拒绝"), "应给出关闭码含义：{e}");
-                assert!(e.contains("engine limit"), "应带上服务端原因：{e}");
-            }
-            other => panic!("异常关闭要报错，实际：{other:?}"),
-        }
-
-        // 正常收尾仍按正常结束
-        let mut normal = Tencent::new();
-        let frame = Message::Close(Some(CloseFrame {
-            code: CloseCode::Normal,
-            reason: "done".into(),
-        }));
-        assert!(matches!(normal.parse(frame), Parsed::Finished));
-        assert!(matches!(
-            Tencent::new().parse(Message::Close(None)),
-            Parsed::Finished
-        ));
-    }
-
-    #[test]
-    fn hmac_sha1_matches_known_vector() {
-        // RFC 2202 标准测试向量，验证 HMAC-SHA1 + Base64 管线正确
-        let mut mac = Hmac::<Sha1>::new_from_slice(b"key").unwrap();
-        mac.update(b"The quick brown fox jumps over the lazy dog");
-        let digest = mac.finalize().into_bytes();
-        assert_eq!(hex(&digest), "de7c9b85b8b78aa6bc8a7a36f70a90701c9db4d9");
-    }
-
-    #[test]
-    fn url_contains_required_params_and_signature() {
-        let url = signed_url_at(&cfg(), 1_743_000_000, true, "auto", "").unwrap();
-        assert!(url.starts_with("wss://asr.cloud.tencent.com/asr/v2/1259223000?"));
-        for key in [
-            "engine_model_type=Hy-ASR",
-            "expired=1743003600",
-            "nonce=",
-            "secretid=AKIDexample",
-            "timestamp=1743000000",
-            "voice_format=1",
-            "signature=",
+        for (what, broken, need) in [
+            (
+                "空 API Key",
+                TencentConfig {
+                    api_key: "   ".into(),
+                    ..TencentConfig::default()
+                },
+                "API Key",
+            ),
+            (
+                "空模型",
+                TencentConfig {
+                    api_key: "sk-test".into(),
+                    model: "  ".into(),
+                    ..TencentConfig::default()
+                },
+                "模型",
+            ),
+            (
+                "空接口地址",
+                TencentConfig {
+                    api_key: "sk-test".into(),
+                    base_url: " ".into(),
+                    ..TencentConfig::default()
+                },
+                "接口地址",
+            ),
+            (
+                "非法接口地址",
+                TencentConfig {
+                    api_key: "sk-test".into(),
+                    base_url: "tokenhub.tencentmaas.com/xx".into(),
+                    ..TencentConfig::default()
+                },
+                "接口地址格式不对",
+            ),
+            (
+                "只有协议头没有主机",
+                TencentConfig {
+                    api_key: "sk-test".into(),
+                    base_url: "https://".into(),
+                    ..TencentConfig::default()
+                },
+                "接口地址格式不对",
+            ),
         ] {
-            assert!(url.contains(key), "缺少参数 {key}");
-        }
-        // 参数必须字典序排列
-        let query = url
-            .split('?')
-            .nth(1)
-            .unwrap()
-            .split("&signature=")
-            .next()
-            .unwrap();
-        let keys: Vec<&str> = query
-            .split('&')
-            .filter_map(|kv| kv.split('=').next())
-            .collect();
-        let mut sorted = keys.clone();
-        sorted.sort_unstable();
-        assert_eq!(keys, sorted);
-    }
-
-    /// 「口语顺滑」只对中文普通话系引擎（如 16k_zh）传 filter_modal；
-    /// Hy-ASR 文档不支持该参数，不能假装开关有效。
-    #[test]
-    fn smooth_only_sent_for_mandarin_engine() {
-        let zh = TencentConfig {
-            engine_model_type: "16k_zh".into(),
-            ..cfg()
-        };
-        let on = signed_url_at(&zh, 1_743_000_000, true, "auto", "").unwrap();
-        assert!(on.contains("filter_modal=1"));
-        let off = signed_url_at(&zh, 1_743_000_000, false, "auto", "").unwrap();
-        assert!(off.contains("filter_modal=0"));
-
-        let hy = signed_url_at(&cfg(), 1_743_000_000, true, "auto", "").unwrap();
-        assert!(!hy.contains("filter_modal="), "Hy-ASR 不该传 filter_modal");
-        assert!(!hy.contains("convert_num_mode="));
-    }
-
-    /// 识别语言 → 腾讯引擎映射：非 auto 时覆盖用户自选引擎；
-    /// auto 时用用户自选引擎；法/德/西有实时引擎，俄语没有、明确报错。
-    #[test]
-    fn language_overrides_engine_and_unsupported_errors() {
-        // 选了英语 → 引擎必须换成 16k_en（而不是用户自选的 Hy-ASR）
-        let en = signed_url_at(&cfg(), 1_743_000_000, true, "en", "").unwrap();
-        assert!(
-            en.contains("engine_model_type=16k_en"),
-            "选英语应切 16k_en：{en}"
-        );
-        let yue = signed_url_at(&cfg(), 1_743_000_000, true, "yue", "").unwrap();
-        assert!(yue.contains("engine_model_type=16k_yue"));
-        for (lang, engine) in [("fr", "16k_fr"), ("de", "16k_de"), ("es", "16k_es")] {
-            let u = signed_url_at(&cfg(), 1_743_000_000, true, lang, "").unwrap();
+            let err = match Tencent::new(&broken) {
+                Ok(_) => panic!("{what} 必须报错"),
+                Err(e) => e,
+            };
             assert!(
-                u.contains(&format!("engine_model_type={engine}")),
-                "{lang} 应切 {engine}"
+                err.to_string().contains(need),
+                "{what} 的错误要说清缺什么/怎么改（应含 {need}）：{err}"
             );
         }
-        // auto → 用户自选引擎
-        let auto = signed_url_at(&cfg(), 1_743_000_000, true, "auto", "").unwrap();
-        assert!(auto.contains("engine_model_type=Hy-ASR"));
-        // 俄语：腾讯没有实时引擎，必须报错而不是拿中文引擎瞎识别
-        let ru = signed_url_at(&cfg(), 1_743_000_000, true, "ru", "");
-        assert!(ru.is_err(), "无实时引擎的语言必须报错");
-        assert!(ru.unwrap_err().to_string().contains("暂无俄语"));
     }
 
-    /// 个人词典 → 临时热词表 `hotword_list`（词|权重，逗号分隔，URL 编码）。
+    /// 官方文档核对（Hy ASR 3.0 同步接口）：
+    /// 请求字段是 model=hy-asr-3.0、source_type=1（post body）、data_len（未 Base64 的字节数）、
+    /// data（Base64）、voice_encode_format=wav。
     #[test]
-    fn hotwords_become_url_encoded_hotword_list() {
-        let url = signed_url_at(&cfg(), 1_743_000_000, true, "auto", "宝可梦\n张三丰\n").unwrap();
-        assert!(url.contains("hotword_list="), "应带 hotword_list 参数");
-        // 中文和 | 必须 URL 编码，不能直接把空格/竖线塞进 URL
-        assert!(!url.contains('|'), "竖线必须编码");
-        assert!(
-            url.contains("%E5%AE%9D%E5%8F%AF%E6%A2%A6%7C10"),
-            "热词应编码为 UTF-8 + |10"
+    fn request_body_matches_official_sync_interface() {
+        let samples = [1i16, -2, 3, -4, 5];
+        let body: Value =
+            serde_json::from_str(&request_body(TENCENT_MODEL, TENCENT_URL, &samples)).unwrap();
+        assert_eq!(body["model"], "hy-asr-3.0");
+        assert_eq!(body["source_type"], 1);
+        assert_eq!(body["voice_encode_format"], "wav");
+        let data = body["data"].as_str().unwrap();
+        let wav = STANDARD.decode(data).unwrap();
+        assert_eq!(
+            body["data_len"].as_u64().unwrap() as usize,
+            wav.len(),
+            "data_len 必须是未 Base64 前的字节数"
         );
-        // 含空格 / 逗号 / 竖线的词不符合腾讯限制，应被过滤
-        let filtered = signed_url_at(
-            &cfg(),
-            1_743_000_000,
-            true,
-            "auto",
-            "有 空格\n含,逗号\n含|竖线\n正常词",
-        )
-        .unwrap();
-        assert!(!filtered.contains("%E6%9C%89%20"), "带空格的词应被过滤");
-        assert!(filtered.contains("%E6%AD%A3%E5%B8%B8%E8%AF%8D%7C10"));
+        // WAV 头：RIFF ... WAVE，16kHz / 16bit / 单声道
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        let u16_at = |off: usize| u16::from_le_bytes([wav[off], wav[off + 1]]);
+        let u32_at = |off: usize| {
+            u32::from_le_bytes([wav[off], wav[off + 1], wav[off + 2], wav[off + 3]])
+        };
+        assert_eq!(u16_at(22), 1, "单声道");
+        assert_eq!(u32_at(24), 16_000, "采样率 16k");
+        assert_eq!(u16_at(34), 16, "16bit");
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(u32_at(40) as usize, samples.len() * 2);
+        // 音频样本按小端原样写入
+        assert_eq!(&wav[44..], &[1, 0, 0xfe, 0xff, 3, 0, 0xfc, 0xff, 5, 0]);
+    }
+
+    /// 模型名与接口地址必须真的进入请求：换模型/换官方 WAND 同步接口都按文档组包。
+    #[test]
+    fn custom_model_and_wand_sync_endpoint_are_respected() {
+        let wand_url = "https://tokenhub.tencentmaas.com/v1/wand/asrproxy/sync_transcribe";
+        let samples = [7i16, -8];
+        // 默认 Hy ASR 3.0 地址：自定义模型名要原样发送
+        let hy: Value = serde_json::from_str(&request_body("my-custom-model", TENCENT_URL, &samples))
+            .unwrap();
+        assert_eq!(hy["model"], "my-custom-model");
+        assert_eq!(hy["source_type"], 1);
+        assert!(hy.get("data_len").is_some());
+        // 官方 WAND 同步接口（hy-asr-3.0-preview / wand-asr-v1）：不需要 source_type / data_len
+        let wand: Value =
+            serde_json::from_str(&request_body("hy-asr-3.0-preview", wand_url, &samples)).unwrap();
+        assert_eq!(wand["model"], "hy-asr-3.0-preview");
+        assert_eq!(wand["voice_encode_format"], "wav");
+        assert!(wand["data"].as_str().is_some());
+        assert!(wand.get("source_type").is_none(), "WAND 同步接口不要求 source_type");
+        assert!(wand.get("data_len").is_none(), "WAND 同步接口不要求 data_len");
+    }
+
+    /// 超过官方 60 秒上限的录音要自动切段，且每段 Base64 后都在 3MB 以内。
+    #[test]
+    fn long_audio_is_chunked_under_official_limits() {
+        // 60 秒 = 正好超过 55 秒的单段上限 → 切成 2 段
+        let samples = vec![0i16; 60 * 16_000];
+        let chunks = chunk_samples(&samples);
+        assert_eq!(chunks.len(), 2, "60 秒超 55 秒上限，必须切成两段");
+        assert_eq!(chunks[0].len(), MAX_CHUNK_SAMPLES);
+        assert_eq!(chunks[1].len(), 5 * 16_000);
+        for chunk in chunks {
+            let body = request_body(TENCENT_MODEL, TENCENT_URL, chunk);
+            let v: Value = serde_json::from_str(&body).unwrap();
+            let encoded = v["data"].as_str().unwrap();
+            assert!(
+                encoded.len() <= 3 * 1024 * 1024,
+                "单段 Base64 {} 字节超过官方 3MB 上限",
+                encoded.len()
+            );
+        }
+        // 空音频不产生请求
+        assert!(chunk_samples(&[]).is_empty());
+    }
+
+    /// 多段结果拼接：英文/数字边界补空格，中文直接拼，空段忽略
+    #[test]
+    fn chunk_texts_join_without_gluing_english_words() {
+        let mut acc = String::new();
+        append_chunk_text(&mut acc, "  hello ");
+        append_chunk_text(&mut acc, "world ");
+        assert_eq!(acc, "hello world");
+        let mut zh = String::new();
+        append_chunk_text(&mut zh, "你好");
+        append_chunk_text(&mut zh, "世界。");
+        assert_eq!(zh, "你好世界。");
+        let mut punct = String::new();
+        append_chunk_text(&mut punct, "hello,");
+        append_chunk_text(&mut punct, "world");
+        assert_eq!(punct, "hello, world");
+        append_chunk_text(&mut zh, "   ");
+        assert_eq!(zh, "你好世界。", "空段不能改变已有文本");
+    }
+
+    /// 官方返回体：{"output":{"text":"...","status":"completed"}}
+    #[test]
+    fn parses_completed_response_text() {
+        let body = r#"{
+            "output": {
+                "duration_ms": 15230,
+                "text": " 大家好，欢迎来到今天的会议 ",
+                "request_id": "fd8a1c2f",
+                "status": "completed"
+            }
+        }"#;
+        assert_eq!(parse_ok_body(body).unwrap(), "大家好，欢迎来到今天的会议");
+    }
+
+    /// 官方错误体：HTTP 4xx + {"error":{"code":"401002","message_zh":"...","message":"..."}}
+    #[test]
+    fn parses_official_error_body_in_chinese() {
+        let body = r#"{
+            "error": {
+                "message": "Invalid API key",
+                "message_zh": "API Key 不存在或签名校验失败",
+                "code": "401002",
+                "type": "gateway_error"
+            }
+        }"#;
+        let msg = parse_error_body(401, body);
+        assert!(msg.contains("401002"), "错误码要带上：{msg}");
+        assert!(msg.contains("API Key 不存在"), "优先展示中文说明：{msg}");
+
+        // message_zh 是空串 / 空白时不能挡住后面真正的 message
+        let body = r#"{"error":{"message_zh":"  ","message":"Invalid API key","code":"401002"}}"#;
+        let msg = parse_error_body(401, body);
         assert!(
-            !filtered.contains("%E5%90%AB%7C%E7%AB%96%E7%BA%BF"),
-            "带竖线的词应被过滤"
+            msg.contains("Invalid API key"),
+            "空的中文说明应回退到 message：{msg}"
         );
-        assert_eq!(filtered.matches("hotword_list=").count(), 1);
     }
 
+    /// 返回 failed 状态不能被当成「成功但空文本」糊弄过去
     #[test]
-    fn missing_credentials_is_rejected() {
-        let mut c = cfg();
-        c.secret_key = "  ".into();
-        assert!(signed_url_at(&c, 0, true, "auto", "").is_err());
+    fn failed_status_is_reported_as_error() {
+        let body = r#"{
+            "output": { "status": "failed", "text": "" },
+            "error": { "code": "502001", "message_zh": "上游模型服务异常" }
+        }"#;
+        let err = parse_ok_body(body).unwrap_err().to_string();
+        assert!(err.contains("未完成") || err.contains("失败"), "{err}");
+        assert!(err.contains("上游模型服务异常") || err.contains("502001"), "{err}");
     }
 
-    /// 回归（腾讯最后一包永不结束会话 → 主人松手后白等 8 秒超时）：
-    /// 腾讯把结束标记 `final=1` 和最后一句的文本放在**同一个包**里，而解析是
-    /// 先判 slice_type 的 —— 于是这一包被当成普通文本，`done` 永远不置位。
+    /// 不是 JSON 的错误响应要带上 HTTP 状态码和截断的内容，不能只报一句“失败了”
     #[test]
-    fn final_packet_with_text_also_ends_the_session() {
-        match parse_json(
-            r#"{"code":0,"result":{"slice_type":2,"voice_text_str":"你好，世界。"},"final":1}"#,
-        ) {
-            Parsed::Text { text, finished, .. } => {
-                assert_eq!(text, "你好，世界。");
-                assert!(finished, "带文本的最后一包也要结束会话，否则只能白等到超时");
-            }
-            other => panic!("应解析出稳态结果，实际：{other:?}"),
-        }
-    }
-
-    #[test]
-    fn parses_slice_types() {
-        match parse_json(
-            r#"{"code":0,"result":{"slice_type":1,"voice_text_str":"你好"},"final":0}"#,
-        ) {
-            Parsed::Text { kind, text, .. } => {
-                assert_eq!(kind, Kind::Partial);
-                assert_eq!(text, "你好");
-            }
-            _ => panic!("应解析出中间结果"),
-        }
-        match parse_json(
-            r#"{"code":0,"result":{"slice_type":2,"voice_text_str":"你好，世界。"},"final":1}"#,
-        ) {
-            Parsed::Text { kind, text, .. } => {
-                assert_eq!(kind, Kind::Final);
-                assert_eq!(text, "你好，世界。");
-            }
-            _ => panic!("应解析出稳态结果"),
-        }
-        // final=1 但没有文本 → 结束
-        assert!(matches!(
-            parse_json(r#"{"code":0,"result":{"slice_type":0,"voice_text_str":""},"final":1}"#),
-            Parsed::Finished
-        ));
-    }
-
-    /// `slice_type` 的合法值只有 0/1/2；字段缺失必须按 0（"不是稳态/终态"）
-    /// 处理，落到与 0 相同的分支，绝不能因为"字段没来"就当成别的东西。
-    ///
-    /// 0 的情况后来加上了文本分支（首帧就带文本，见下面两条用例），所以这里的
-    /// 期望随之变成"按 0 分支处理"：非终包是中间结果、终包是定稿。它守的仍然是
-    /// "缺字段落到 0 分支"，而不是被当成某个别的值。
-    #[test]
-    fn missing_slice_type_stays_in_the_value_domain() {
-        // 缺 slice_type、有文本、非终包 → 按 0 → 中间结果
-        match parse_json(r#"{"code":0,"result":{"voice_text_str":"你好"},"final":0}"#) {
-            Parsed::Text {
-                kind,
-                text,
-                finished,
-                ..
-            } => {
-                assert_eq!(kind, Kind::Partial);
-                assert_eq!(text, "你好");
-                assert!(!finished);
-            }
-            other => panic!("缺 slice_type 应落到 0 分支（中间结果），实际：{other:?}"),
-        }
-        // 缺 slice_type、有文本、是终包 → 按 0 分支 → 定稿并结束
-        match parse_json(r#"{"code":0,"result":{"voice_text_str":"你好"},"final":1}"#) {
-            Parsed::Text {
-                kind,
-                text,
-                finished,
-                ..
-            } => {
-                assert_eq!(kind, Kind::Final);
-                assert_eq!(text, "你好");
-                assert!(finished);
-            }
-            other => panic!("缺 slice_type 应落到 0 分支（定稿），实际：{other:?}"),
-        }
-    }
-
-    /// 回归（"没有识别到内容"）：`slice_type == 0`（首帧）且带文本时，
-    /// 非终包必须按中间结果上报，不能被无条件丢掉。
-    #[test]
-    fn first_slice_with_text_is_reported_as_partial() {
-        match parse_json(
-            r#"{"code":0,"result":{"slice_type":0,"voice_text_str":"你好"},"final":0}"#,
-        ) {
-            Parsed::Text {
-                kind,
-                text,
-                finished,
-                ..
-            } => {
-                assert_eq!(kind, Kind::Partial);
-                assert_eq!(text, "你好");
-                assert!(!finished);
-            }
-            other => panic!("首帧带文本应按中间结果上报，实际：{other:?}"),
-        }
-    }
-
-    /// 回归（"没有识别到内容"）：`slice_type == 0` 且这一包就是终包时，
-    /// 必须按定稿（`finished: true`）上报 —— 否则整段文本连同结束标记一起消失。
-    #[test]
-    fn final_first_slice_with_text_is_reported_as_final() {
-        match parse_json(
-            r#"{"code":0,"result":{"slice_type":0,"voice_text_str":"你好"},"final":1}"#,
-        ) {
-            Parsed::Text {
-                kind,
-                text,
-                finished,
-                ..
-            } => {
-                assert_eq!(kind, Kind::Final);
-                assert_eq!(text, "你好");
-                assert!(finished, "终包标记必须一起上报，否则会话白等 8 秒");
-            }
-            other => panic!("终态首帧带文本应按定稿上报，实际：{other:?}"),
-        }
-    }
-
-    #[test]
-    fn auth_error_is_readable() {
-        match parse_json(r#"{"code":4002,"message":"auth failed"}"#) {
-            Parsed::Error(e) => assert!(e.contains("鉴权失败") && e.contains("auth failed")),
-            _ => panic!("应报错"),
-        }
-    }
-
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    fn non_json_error_body_falls_back_to_status_and_head() {
+        let msg = parse_error_body(502, "<html>Bad Gateway</html>");
+        assert!(msg.contains("502"));
+        assert!(msg.contains("Bad Gateway"));
     }
 }
