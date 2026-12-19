@@ -17,6 +17,36 @@ fn has_separator(s: &str) -> bool {
     s.contains([',', '，', '\n', '\r'])
 }
 
+/// 按像素宽度截断标签文字：放不下时逐步砍字并补「…」。返回 (显示文字, 是否截断)。
+fn elide_text(
+    ui: &egui::Ui,
+    text: &str,
+    font: &egui::FontId,
+    max_w: f32,
+) -> (String, bool) {
+    let measure = |s: &str| {
+        ui.painter()
+            .layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::PLACEHOLDER)
+            .size()
+            .x
+    };
+    if measure(text) <= max_w {
+        return (text.to_owned(), false);
+    }
+    let mut shown = String::new();
+    for ch in text.chars() {
+        let mut candidate = shown.clone();
+        candidate.push(ch);
+        candidate.push('…');
+        if measure(&candidate) > max_w {
+            break;
+        }
+        shown.push(ch);
+    }
+    shown.push('…');
+    (shown, true)
+}
+
 /// 词典标签输入框状态。
 #[derive(Clone, Debug, Default)]
 pub struct DictionaryTagInput {
@@ -188,6 +218,14 @@ impl DictionaryTagInput {
         let mut remove_idx = None;
         let mut input_resp: Option<egui::Response> = None;
 
+        // 标签的固定样式（原 RichText 12.5 号；× 13 号）
+        let chip_font = egui::FontId::proportional(12.5);
+        let delete_font = egui::FontId::proportional(13.0);
+        let chip_h = 22.0;
+        let chip_pad_x = 6.0;
+        let chip_gap = 3.0;
+        let delete_w = 16.0;
+
         ui.add_enabled_ui(enabled, |ui| {
             egui::Frame::new()
                 .fill(field_fill)
@@ -196,63 +234,84 @@ impl DictionaryTagInput {
                 .inner_margin(egui::Margin::symmetric(8, 6))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    // 容器内部可用宽度：窗口拉宽/缩窄时标签与输入框都按它重新排
+                    let full_w = ui.available_width().max(40.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                        let max_text_w =
+                            (full_w - chip_pad_x * 2.0 - chip_gap - delete_w - 2.0).max(24.0);
 
                         for (i, tag) in self.tags.iter().enumerate() {
-                            let must_truncate = tag.chars().count() > 18;
-                            let shown: String = if must_truncate {
-                                let mut s: String = tag.chars().take(18).collect();
-                                s.push('…');
-                                s
-                            } else {
-                                tag.clone()
-                            };
-                            egui::Frame::new()
-                                .fill(chip_fill)
-                                .stroke(egui::Stroke::new(1.0, border))
-                                .corner_radius(egui::CornerRadius::same(6))
-                                .inner_margin(egui::Margin::symmetric(6, 2))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 3.0;
-                                        let lab = ui.label(
-                                            egui::RichText::new(shown)
-                                                .size(12.5)
-                                                .color(text_color),
-                                        );
-                                        if must_truncate {
-                                            lab.on_hover_text(tag);
-                                        }
-                                        let del = ui
-                                            .add(
-                                                egui::Label::new(
-                                                    egui::RichText::new("×")
-                                                        .size(13.0)
-                                                        .color(muted_color),
-                                                )
-                                                .sense(egui::Sense::click()),
-                                            )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text("删除这个标签");
-                                        if del.clicked() {
-                                            remove_idx = Some(i);
-                                        }
-                                    });
-                                });
-                        }
-
-                        // 末尾输入框：宽度跟着已输入文字长度走，至少留出一段可点区域
-                        let text_w = if self.input.is_empty() {
-                            0.0
-                        } else {
-                            let font = egui::TextStyle::Body.resolve(ui.style());
-                            ui.painter()
-                                .layout_no_wrap(self.input.clone(), font, text_color)
+                            let (shown, elided) = elide_text(ui, tag, &chip_font, max_text_w);
+                            let painter = ui.painter().clone();
+                            let text_w = painter
+                                .layout_no_wrap(shown.clone(), chip_font.clone(), text_color)
+                                .size()
+                                .x;
+                            let del_w = painter
+                                .layout_no_wrap("×".to_owned(), delete_font.clone(), muted_color)
                                 .size()
                                 .x
+                                .max(delete_w);
+                            let chip_w = chip_pad_x * 2.0 + text_w + chip_gap + del_w + 2.0;
+                            // 用 allocate_exact_size 先占位：它会正确触发换行布局，
+                            // 不会再像 Frame 那样把整排标签挤成一行、把面板撑出窗口
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(chip_w, chip_h),
+                                egui::Sense::hover(),
+                            );
+                            painter.rect_filled(rect, egui::CornerRadius::same(6), chip_fill);
+                            painter.rect_stroke(
+                                rect,
+                                egui::CornerRadius::same(6),
+                                egui::Stroke::new(1.0, border),
+                                egui::StrokeKind::Inside,
+                            );
+                            let text_x = rect.left() + chip_pad_x + 1.0;
+                            painter.text(
+                                egui::pos2(text_x, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                &shown,
+                                chip_font.clone(),
+                                text_color,
+                            );
+                            let del_rect = egui::Rect::from_min_size(
+                                egui::pos2(text_x + text_w + chip_gap, rect.top() + 1.0),
+                                egui::vec2(del_w, chip_h - 2.0),
+                            );
+                            let del = ui
+                                .interact(
+                                    del_rect,
+                                    ui.id().with(("del_tag", i)),
+                                    egui::Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("删除这个标签");
+                            painter.text(
+                                egui::pos2(del_rect.center().x, rect.center().y),
+                                egui::Align2::CENTER_CENTER,
+                                "×",
+                                delete_font.clone(),
+                                muted_color,
+                            );
+                            if del.clicked() {
+                                remove_idx = Some(i);
+                            }
+                            if elided {
+                                resp.on_hover_text(tag);
+                            }
+                        }
+
+                        // 末尾输入框：跟随容器宽度伸缩。当前行放得下就占满这一行剩余宽度，
+                        // 剩余不够就自动换到下一行并铺满整行，任何宽度下都不溢出。
+                        let item_gap = ui.spacing().item_spacing.x;
+                        let line_rem = ui.available_rect_before_wrap().width();
+                        let min_input_w = 130.0_f32.min((full_w - 2.0).max(40.0));
+                        let desired = if line_rem >= min_input_w + item_gap {
+                            (line_rem - item_gap).max(min_input_w)
+                        } else {
+                            (full_w - 2.0).max(40.0)
                         };
-                        let desired = (text_w + 16.0).max(130.0);
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.input)
                                 .id(id)
@@ -356,6 +415,79 @@ mod tests {
         assert!(c.pop_last());
         assert!(c.tags.is_empty());
         assert!(!c.pop_last());
+    }
+
+    /// 点击标签右侧的 `×` 要真的能删掉那个标签（自定义绘制的芯片也要能点）
+    #[test]
+    fn clicking_delete_cross_removes_tag() {
+        let ctx = egui::Context::default();
+        crate::ui::setup_style(&ctx);
+        let mut comp = DictionaryTagInput::from_csv("actions,gemini");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(580.0, 120.0));
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ui| {
+                comp.ui(ui, "test", "输入", true);
+            },
+        );
+        fn find_cross(shape: &egui::Shape, out: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        find_cross(s, out);
+                    }
+                }
+                egui::Shape::Text(t) if t.galley.text() == "×" && out.is_none() => {
+                    *out = Some(t.pos + t.galley.size() / 2.0);
+                }
+                _ => {}
+            }
+        }
+        let mut cross = None;
+        for clipped in &out.shapes {
+            find_cross(&clipped.shape, &mut cross);
+        }
+        let pointer = cross.expect("应该画出标签的 ×");
+        let mut run = |events: Vec<egui::Event>, time: f64| {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    comp.ui(ui, "test", "输入", true);
+                },
+            );
+        };
+        run(vec![egui::Event::PointerMoved(pointer)], 0.1);
+        run(
+            vec![
+                egui::Event::PointerMoved(pointer),
+                egui::Event::PointerButton {
+                    pos: pointer,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            0.2,
+        );
+        run(
+            vec![egui::Event::PointerButton {
+                pos: pointer,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            0.3,
+        );
+        assert_eq!(comp.tags, vec!["gemini"], "点第一个标签的 × 应删掉 actions");
     }
 
     /// 模拟真实窗口事件：逗号 / 回车 / 退格（整体删标签）/ 粘贴拆分 / IME 组字不误触发
