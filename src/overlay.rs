@@ -352,7 +352,7 @@ fn apply_overlay_window_style(_raw: isize, _passthrough: bool) -> Option<bool> {
 #[cfg(windows)]
 fn apply_rounded_region(raw: isize, w: i32, h: i32, r: i32) -> bool {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+    use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
     use windows::Win32::UI::WindowsAndMessaging::IsWindow;
     let hwnd = HWND(raw as *mut core::ffi::c_void);
     unsafe {
@@ -363,8 +363,13 @@ fn apply_rounded_region(raw: isize, w: i32, h: i32, r: i32) -> bool {
         if hrgn.is_invalid() {
             return false;
         }
-        // SetWindowRgn 成功后会接管 region 的所有权，无需自己 DeleteObject
-        SetWindowRgn(hwnd, Some(hrgn), true) != 0
+        // SetWindowRgn 成功后会接管 region 的所有权；失败时所有权仍在我们手里，
+        // 必须自己释放，否则每次重设圆角都会漏一个 GDI 区域句柄。
+        let ok = SetWindowRgn(hwnd, Some(hrgn), true) != 0;
+        if !ok {
+            let _ = DeleteObject(hrgn.into());
+        }
+        ok
     }
 }
 

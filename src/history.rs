@@ -1,0 +1,362 @@
+//! 识别历史记录：保存每一次正式识别成功的时间、录音时长和文字。
+//!
+//! 单独存在配置目录下的 `history.json`（和 config.json / stats.json 同一个文件夹）：
+//! - 不混进配置里：不会影响配置版本升级，也不会误触发设置窗的「有未保存改动」；
+//! - 只记录正式使用（按住快捷键说话）成功识别出的文字；测试识别、Esc 取消不记
+//!   （记账点在 `session::run_session` 里，和右上角统计同一个位置）；
+//! - 最新的排最前面，最多留 [`MAX_ENTRIES`] 条，超过自动删最旧的，文件不会无限变大；
+//! - 每次记录立刻写盘（和统计同一套思路：强杀/断电不丢数据）。
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+/// 最多保留多少条历史记录（主人选的 500 条）
+pub const MAX_ENTRIES: usize = 500;
+
+/// 一条识别历史
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    /// 识别完成的本地时间：`YYYY-MM-DD HH:MM:SS`
+    pub at: String,
+    /// 本次按住说话的录音时长（毫秒）
+    pub ms: u64,
+    /// 识别出的文字
+    pub text: String,
+}
+
+/// 落盘的完整结构（老文件缺字段/多余字段都能读）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Disk {
+    entries: Vec<Entry>,
+}
+
+pub struct History {
+    /// 最新在最前面。用 `Arc<Vec<_>>` 包着：界面每帧读只需要克隆一个指针，
+    /// 不会每帧都把几百条文字复制一遍
+    entries: RwLock<Arc<Vec<Entry>>>,
+    /// 串行化「改内存 + 写盘」：会话线程记新记录、界面线程清空可能同时发生；
+    /// 不串起来的话，先改内存的线程可能后写盘，把后发生的清空又写回旧记录。
+    write_lock: Mutex<()>,
+    /// 落盘路径；`None` = 只在内存里（单测用，不碰主人真实的历史文件）
+    path: Option<PathBuf>,
+}
+
+impl History {
+    fn from_entries(mut entries: Vec<Entry>, path: Option<PathBuf>) -> Self {
+        entries.truncate(MAX_ENTRIES);
+        Self {
+            entries: RwLock::new(Arc::new(entries)),
+            write_lock: Mutex::new(()),
+            path,
+        }
+    }
+
+    /// 只存在内存里的历史（单测用）
+    #[cfg(test)]
+    pub fn memory() -> Self {
+        Self::from_entries(Vec::new(), None)
+    }
+
+    /// 从默认位置加载：`{配置目录}/BBVoxi/history.json`。
+    /// 不存在 / 读不出来 / 内容坏了都从空列表开始，绝不拖累程序启动。
+    pub fn load_default() -> Self {
+        match crate::storage::data_dir() {
+            Some(dir) => Self::load_from(dir.join("history.json")),
+            None => Self::from_entries(Vec::new(), None),
+        }
+    }
+
+    /// 从指定文件加载（单独抽出来便于单测）
+    pub fn load_from(path: PathBuf) -> Self {
+        let entries = match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str::<Disk>(&text) {
+                Ok(disk) => disk.entries,
+                Err(e) => {
+                    crate::log::log(format!("历史记录格式不对，已按空历史启动：{e}"));
+                    Vec::new()
+                }
+            },
+            // 第一次用还没有这个文件：正常，静默从空开始
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                crate::log::log(format!("读取历史记录失败，已按空历史启动：{e}"));
+                Vec::new()
+            }
+        };
+        Self::from_entries(entries, Some(path))
+    }
+
+    /// 当前所有历史（最新在最前面）
+    pub fn entries(&self) -> Arc<Vec<Entry>> {
+        self.entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 记一条历史：插到最前面、超过上限就删最旧的，并立刻写盘
+    pub fn record(&self, at: String, duration: Duration, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        // 整段「改内存 + 写盘」都串行，避免和清空交错后把旧记录写回磁盘
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+            let mut next = (**guard).clone();
+            next.insert(0, Entry { at, ms, text });
+            next.truncate(MAX_ENTRIES);
+            *guard = Arc::new(next);
+        }
+        self.persist();
+    }
+
+    /// 清空全部历史并立刻写盘
+    pub fn clear(&self) {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+            *guard = Arc::new(Vec::new());
+        }
+        self.persist();
+    }
+
+    /// 写盘（调用方必须持有 `write_lock`，保证磁盘顺序与内存一致）
+    fn persist(&self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let disk = Disk {
+            entries: (*self.entries()).clone(),
+        };
+        let json = match serde_json::to_string_pretty(&disk) {
+            Ok(j) => j,
+            Err(e) => {
+                crate::log::log(format!("序列化历史记录失败：{e}"));
+                return;
+            }
+        };
+        if let Err(e) = crate::storage::atomic_write(path, json.as_bytes()) {
+            // 写盘失败不能中断识别流程：内存里的历史照常更新，下次记录会再写
+            crate::log::log(format!("保存历史记录失败（不影响识别）：{e}"));
+        }
+    }
+}
+
+/// 当前本地时间：(日期 `YYYY-MM-DD`, 完整 `YYYY-MM-DD HH:MM:SS`)
+#[cfg(windows)]
+fn local_now() -> (String, String) {
+    use windows::Win32::System::SystemInformation::GetLocalTime;
+    let st = unsafe { GetLocalTime() };
+    let date = format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay);
+    let full = format!(
+        "{date} {:02}:{:02}:{:02}",
+        st.wHour, st.wMinute, st.wSecond
+    );
+    (date, full)
+}
+
+/// 非 Windows 兜底（本项目只跑 Windows，这里只保证能编译）
+#[cfg(not(windows))]
+fn local_now() -> (String, String) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    (format!("{secs}"), format!("{secs}"))
+}
+
+/// 识别完成时的本地时间戳（存进 `Entry::at`）
+pub fn now_local_timestamp() -> String {
+    local_now().1
+}
+
+/// 今天的本地日期（界面用来决定时间显示成「时:分:秒」还是带日期）
+pub fn today_local() -> String {
+    local_now().0
+}
+
+/// 列表里显示的时间：
+/// - 今天：`时:分:秒`（如 `01:18:57`）
+/// - 今年更早：`月-日 时:分`（如 `12-19 23:10`）
+/// - 跨年：`年-月-日 时:分`
+///
+/// 格式不对（手改坏了 JSON）就原样显示，绝不因为切片越界 panic。
+pub fn display_time(at: &str, today: &str) -> String {
+    if at.len() < 19 || today.len() < 10 || !at.is_ascii() || !today.is_ascii() {
+        return at.to_string();
+    }
+    let date = &at[..10];
+    if date == &today[..10] {
+        return at[11..19].to_string();
+    }
+    if date[..4] == today[..4] {
+        return format!("{} {}", &at[5..10], &at[11..16]);
+    }
+    at[..16].to_string()
+}
+
+/// 耗时显示：不足 1 分钟显示秒（保留一位小数，如 `0.8s`）；更长显示 `X分YY秒`
+pub fn display_duration(ms: u64) -> String {
+    if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        let secs = ms / 1000;
+        format!("{}分{:02}秒", secs / 60, secs % 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bbvoxi-history-test-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn cleanup(dir: &Path) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn newest_entry_comes_first() {
+        let history = History::memory();
+        history.record("2026-12-20 01:00:00".into(), Duration::from_millis(800), "第一句".into());
+        history.record("2026-12-20 01:01:00".into(), Duration::from_millis(900), "第二句".into());
+        let list = history.entries();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].text, "第二句", "最新的必须排最前面");
+        assert_eq!(list[0].ms, 900);
+        assert_eq!(list[1].text, "第一句");
+    }
+
+    #[test]
+    fn caps_at_five_hundred_and_drops_oldest() {
+        let history = History::memory();
+        for i in 0..(MAX_ENTRIES + 3) {
+            history.record(format!("2026-12-20 01:00:{:02}", i % 60), Duration::from_millis(500), format!("第{i}条"));
+        }
+        let list = history.entries();
+        assert_eq!(list.len(), MAX_ENTRIES, "超过上限要自动截断");
+        assert_eq!(list[0].text, format!("第{}条", MAX_ENTRIES + 2), "最新一条还在");
+        assert!(
+            !list.iter().any(|e| e.text == "第0条"),
+            "最旧的记录应该被删掉"
+        );
+    }
+
+    #[test]
+    fn persists_and_survives_restart_and_clear() {
+        let dir = test_dir("persist");
+        let path = dir.join("history.json");
+        {
+            let history = History::load_from(path.clone());
+            history.record("2026-12-20 01:00:00".into(), Duration::from_millis(800), "你好".into());
+            history.record("2026-12-20 01:01:00".into(), Duration::from_millis(1200), "世界".into());
+        }
+        let reloaded = History::load_from(path.clone());
+        let list = reloaded.entries();
+        assert_eq!(list.len(), 2, "重启后历史记录必须还在");
+        assert_eq!(list[0].text, "世界");
+        reloaded.clear();
+        let after_clear = History::load_from(path.clone()).entries();
+        assert!(after_clear.is_empty(), "清空后重启不能又冒出来");
+        assert!(
+            !dir.join(format!("history.{}.tmp", std::process::id())).exists(),
+            "临时文件不能残留"
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn missing_or_corrupt_file_starts_empty() {
+        let dir = test_dir("corrupt");
+        let path = dir.join("history.json");
+        assert!(History::load_from(path.clone()).entries().is_empty());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "这不是 JSON").unwrap();
+        assert!(
+            History::load_from(path.clone()).entries().is_empty(),
+            "文件坏了要从空列表开始，不能报错退出"
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn empty_text_is_not_recorded() {
+        let history = History::memory();
+        history.record("2026-12-20 01:00:00".into(), Duration::from_millis(100), String::new());
+        assert!(history.entries().is_empty());
+    }
+
+    #[test]
+    fn display_time_shows_clock_for_today_and_date_for_older() {
+        let today = "2026-12-20";
+        assert_eq!(display_time("2026-12-20 01:18:57", today), "01:18:57");
+        assert_eq!(display_time("2026-12-19 23:10:05", today), "12-19 23:10");
+        assert_eq!(display_time("2025-12-19 23:10:05", today), "2025-12-19 23:10");
+        // 手改成乱码也不能 panic
+        assert_eq!(display_time("坏数据", today), "坏数据");
+    }
+
+    #[test]
+    fn display_duration_formats_seconds_and_minutes() {
+        assert_eq!(display_duration(800), "0.8s");
+        assert_eq!(display_duration(0), "0.0s");
+        assert_eq!(display_duration(59_900), "59.9s");
+        assert_eq!(display_duration(60_000), "1分00秒");
+        assert_eq!(display_duration(125_000), "2分05秒");
+    }
+
+    /// 识别线程记新记录、界面线程清空同时发生时：每次落盘顺序必须和内存一致，
+    /// 不能出现"内存已清空、重启后旧记录又回来"的错位
+    #[test]
+    fn concurrent_record_and_clear_keep_disk_and_memory_in_sync() {
+        let dir = test_dir("concurrent");
+        let path = dir.join("history.json");
+        let history = Arc::new(History::load_from(path.clone()));
+        let mut threads = Vec::new();
+        for t in 0..2 {
+            let h = history.clone();
+            threads.push(std::thread::spawn(move || {
+                for i in 0..8 {
+                    h.record(
+                        format!("2026-12-20 01:00:{:02}", i),
+                        Duration::from_millis(500),
+                        format!("线程{t} 第{i}条"),
+                    );
+                }
+            }));
+        }
+        {
+            let h = history.clone();
+            threads.push(std::thread::spawn(move || {
+                for _ in 0..4 {
+                    h.clear();
+                    std::thread::yield_now();
+                }
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        let memory = history.entries();
+        let disk = History::load_from(path.clone()).entries();
+        assert_eq!(
+            (*disk).clone(),
+            (*memory).clone(),
+            "磁盘上的历史必须和内存最后状态一致"
+        );
+        cleanup(&dir);
+    }
+}

@@ -11,6 +11,7 @@ use crate::config::{
     qwen_model_is_message, CommonFeature, Config, OverlaySize, Provider, ThemeMode, ZhVariant,
     LANGUAGES, QWEN_MODELS, SOUND_VOLUME_MAX,
 };
+use crate::history;
 use crate::hotkey::{self, Hotkey};
 use crate::overlay;
 use crate::session::{Cmd, Shared, Snapshot};
@@ -390,6 +391,8 @@ pub struct SettingsApp {
     status: Option<Status>,
     /// 关窗确认对话框开着吗（点 ✕ 时若有没保存的改动就打开）
     confirm_close: bool,
+    /// 「清空历史记录」确认框开着吗（防止误点一下就把几百条记录删光）
+    history_clear_confirm: bool,
     /// 关窗确认里选了"关"：窗口显隐由 `main` 统一执行（只有一处管，状态才不会走偏）
     hide_requested: bool,
     autostart: bool,
@@ -446,6 +449,7 @@ impl SettingsApp {
             show_keys: false,
             status: None,
             confirm_close: false,
+            history_clear_confirm: false,
             hide_requested: false,
             autostart,
             applied_autostart: autostart,
@@ -733,6 +737,12 @@ impl SettingsApp {
         }
     }
 
+    /// 窗口隐藏后重新弹出时，收起上次没关掉的临时确认框（比如清空历史确认框），
+    /// 免得主人一打开设置窗就被一个旧弹窗挡住。
+    pub fn dismiss_transient_dialogs(&mut self) {
+        self.history_clear_confirm = false;
+    }
+
     /// 界面已经不在（`ui()` 迟迟没被绘制）就结束改键捕捉，返回是否结束了。
     ///
     /// 为什么需要这条兜底：捕捉期间钩子是**暂停**的（`paused=true`），按键原样
@@ -765,6 +775,8 @@ impl SettingsApp {
         self.close_confirm(ui.ctx(), &p);
         // 更新的两个小窗（"发现新版本"/"装好了，重启吗"）也在最上层
         self.update_dialogs(ui.ctx(), &p);
+        // 清空历史记录的确认框（防误删）
+        self.history_clear_dialog(ui.ctx(), &p);
 
         egui::CentralPanel::default()
             .frame(
@@ -832,61 +844,53 @@ impl SettingsApp {
             .map(|h| h.display())
             .unwrap_or_else(|_| self.edit.hotkey.clone());
 
+        // 右上角两个胶囊的内容与宽度先算好：左侧品牌区据此限制副标题的截断宽度，
+        // 窄窗口（最小 520）时副标题自己让位，不会把胶囊挤出窗口
+        let snap = self.shared.snapshot();
+        let credentials_ready = self.edit.credentials_ready();
+        let (status_color, status_text) = pill_state(&snap, self.capturing, credentials_ready, p);
+        let items = stats_items(self.shared.stats_summary());
+        let stats_w = stats_pill_width(ui, &items);
+        let status_w = status_pill_width(ui, status_text);
+        let gap = HEADER_GAP;
+
         ui.horizontal(|ui| {
+            // 头部控件间距统一放大到 10px：Logo、品牌区和两个胶囊之间更舒展
+            ui.spacing_mut().item_spacing.x = gap;
             let texture = icon_texture(ui.ctx());
             ui.add(egui::Image::new(egui::load::SizedTexture::new(
                 texture.id(),
-                egui::vec2(38.0, 38.0),
+                egui::vec2(40.0, 40.0),
             )));
-            ui.add_space(10.0);
+            // Logo 和品牌文字之间再留一点呼吸感（比原来更舒展）
+            ui.add_space(4.0);
+            // 给右侧统计胶囊 + 状态胶囊（含间距）留足位置，剩下的宽度才给品牌区。
+            // 多扣几格 item_spacing 是给 `push_to_end` 和控件间距留余量，宁可副标题
+            // 早一点截断，也绝不让胶囊超出窗口。
+            let reserved = stats_w + status_w + gap * 3.0;
+            let brand_max = (ui.available_width() - reserved).max(60.0);
             ui.vertical(|ui| {
+                ui.set_max_width(brand_max);
                 // 两行贴紧一点，品牌更像一个整体，也给页签栏腾出高度
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(RichText::new("BBVoxi").size(20.0).strong().color(p.text));
-                // 截断而不是换行：快捷键很长时（四个修饰键 + 主键就有 40 多个字）
-                // 一换行会把品牌栏撑高、挤走下面的内容。截断宽度由布局自己兜住 ——
-                // 实测长快捷键下胶囊仍稳稳在窗口内（见 `layout` 模块的用例）
+                ui.label(RichText::new("BBVoxi").size(22.0).strong().color(p.text));
+                // 只保留「按住 xxx 说话」：去掉「松开自动输入」后，右侧胶囊有了更从容的
+                // 空间；依然截断不换行，快捷键很长时也不会把品牌栏撑高（见 layout 用例）
                 ui.add(
                     egui::Label::new(
-                        small(format!("按住 {hotkey_text} 说话，松开自动输入")).color(p.muted),
+                        RichText::new(format!("按住 {hotkey_text} 说话"))
+                            .size(12.5)
+                            .color(p.muted),
                     )
                     .truncate(),
                 );
             });
-            self.status_pill(ui, p);
+            // 自己算宽度推到行尾（见 `push_to_end`：egui 的右对齐布局会画到容器外）。
+            // 顺序固定为「统计胶囊 → 状态胶囊（就绪）」：主人要的就是统计在就绪左边。
+            push_to_end(ui, stats_w + gap + status_w);
+            stats_pill(ui, p, &items);
+            status_pill(ui, p, status_color, status_text);
         });
-    }
-
-    /// 右上角的状态胶囊（底色 = 状态色 × `PILL_ALPHA` 叠在页面底色上）
-    fn status_pill(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let snap = self.shared.snapshot();
-        let credentials_ready = self.edit.credentials_ready();
-        let (color, text) = pill_state(&snap, self.capturing, credentials_ready, p);
-
-        // 自己算宽度推到行尾（见 `push_to_end`：egui 的右对齐布局会画到容器外）。
-        // 胶囊实际宽 = 内边距 20 + 圆点 7 + 圆点与文字的间距（add_space 2 +
-        // item_spacing 8）+ 文字宽 —— 间距必须按真实值算，算小了胶囊会把
-        // 整个面板的 max_rect 撑宽（实测过）。
-        let pill_w = text_width(ui, text, egui::TextStyle::Small)
-            + 7.0
-            + 2.0
-            + ui.style().spacing.item_spacing.x
-            + 20.0;
-        push_to_end(ui, pill_w);
-        egui::Frame::new()
-            .fill(tint_over(p.bg, color))
-            .stroke(Stroke::new(1.0, blend_over(p.bg, color, 0.28)))
-            .corner_radius(CornerRadius::same(11))
-            .inner_margin(Margin::symmetric(10, 3))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
-                    ui.painter().circle_filled(rect.center(), 3.5, color);
-                    ui.add_space(2.0);
-                    ui.label(small(text).color(color).strong());
-                });
-            });
     }
 
     // —— 页签栏 ——
@@ -992,6 +996,9 @@ impl SettingsApp {
 
             sep(ui, p);
             self.hotwords_section(ui, p);
+
+            sep(ui, p);
+            self.history_section(ui, p);
         });
     }
 
@@ -1290,6 +1297,109 @@ impl SettingsApp {
         });
     }
 
+    /// 个人词典下面的「历史记录」：固定高度的内部滚动列表（记录再多也不撑高页面），
+    /// 每条显示时间、耗时、文字和「复制」按钮；右上角「清空」带确认框。
+    fn history_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let entries = self.shared.history().entries();
+        let today = history::today_local();
+
+        // 标题行：左侧时钟徽章 + 标题/条数，右侧「清空」
+        ui.horizontal(|ui| {
+            paint_history_badge(ui, p);
+            ui.add_space(2.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(body("历史记录").strong().color(p.text));
+                ui.label(small(format!("共 {} 条", entries.len())).color(p.muted));
+            });
+            push_to_end(ui, CLEAR_BTN_W);
+            if soft_danger_button(ui, p, "清空", CLEAR_BTN_W, 26.0, !entries.is_empty()).clicked() {
+                self.history_clear_confirm = true;
+            }
+        });
+        ui.add_space(6.0);
+
+        if entries.is_empty() {
+            ui.label(small("还没有历史记录。按住快捷键说一句话，这里会自动记下来。").color(p.muted));
+            return;
+        }
+
+        // 把页面里剩下的竖向空间全部给历史列表：列表一直延伸到底部，
+        // 不再在卡片下面留一大截空白。扣掉卡片底部内边距和一点余量。
+        // 窗口太矮时保底 HISTORY_LIST_MIN_H，页面整体滚动仍能看全。
+        let list_h = (ui.available_height() - CARD_BOTTOM_PAD).max(HISTORY_LIST_MIN_H);
+        ui.push_id("history_list", |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(list_h)
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    for entry in entries.iter() {
+                        if history_entry(ui, p, entry, &today) {
+                            match crate::clipboard::write_text_verified(&entry.text) {
+                                Ok(true) => {
+                                    self.set_status(true, "已复制到剪贴板，按 Ctrl+V 即可粘贴")
+                                }
+                                Ok(false) => self.set_status(
+                                    false,
+                                    "复制没成功：剪贴板内容回读不一致，请再点一次",
+                                ),
+                                Err(e) => self.set_status(false, format!("复制失败：{e:#}")),
+                            }
+                        }
+                    }
+                });
+        });
+    }
+
+    /// 「清空历史记录」确认框：误点一下不会把几百条记录直接删光
+    fn history_clear_dialog(&mut self, ctx: &egui::Context, p: &Palette) {
+        if !self.history_clear_confirm {
+            return;
+        }
+        enum Choice {
+            Clear,
+            Cancel,
+        }
+        let count = self.shared.history().entries().len();
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::new("bbvoxi_history_clear_confirm")).show(
+            ctx,
+            |ui| {
+                ui.set_width(300.0);
+                ui.label(heading("清空历史记录？").strong().color(p.text));
+                ui.add_space(6.0);
+                ui.label(
+                    body(format!("会删掉全部 {count} 条识别历史，删了找不回来。")).color(p.muted),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ghost_button(ui, p, "取消").clicked() {
+                        choice = Some(Choice::Cancel);
+                    }
+                    if soft_danger_button(ui, p, "清空", 64.0, 32.0, count > 0).clicked() {
+                        choice = Some(Choice::Clear);
+                    }
+                });
+            },
+        );
+        // 点背后空白 / 按 Esc = 取消
+        if modal.should_close() && choice.is_none() {
+            choice = Some(Choice::Cancel);
+        }
+        match choice {
+            Some(Choice::Clear) => {
+                self.shared.history().clear();
+                self.shared.repaint();
+                self.history_clear_confirm = false;
+                self.set_status(true, "历史记录已清空");
+            }
+            Some(Choice::Cancel) => self.history_clear_confirm = false,
+            None => {}
+        }
+    }
+
     /// 通用页：快捷键 / 麦克风 / 提示音 / 开机自启 / 界面主题
     fn general_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         card(p, ui, |ui, p| {
@@ -1441,20 +1551,21 @@ impl SettingsApp {
             self.edit.options.overlay_locked = locked;
             // 共享副本可能还是另一个值（点过「测试识别」后它装着未保存的改动）：
             // 托盘菜单和悬浮条读的是它，不一起改的话，菜单文字和鼠标穿透都不会变。
-            if let Ok(mut guard) = self.shared_cfg.lock() {
-                guard.options.overlay_locked = locked;
-            }
+            patch_shared_cfg(&self.shared_cfg, |cfg| {
+                cfg.options.overlay_locked = locked;
+            });
             return;
         }
         let mut disk = self.saved.clone();
         disk.options.overlay_locked = locked;
         match disk.save() {
             Ok(()) => {
-                self.saved = disk.clone();
+                self.saved = disk;
                 self.edit.options.overlay_locked = locked;
-                if let Ok(mut guard) = self.shared_cfg.lock() {
-                    *guard = disk;
-                }
+                // 只改锁定这一项，别把共享副本里未保存的其它改动一起冲掉
+                patch_shared_cfg(&self.shared_cfg, |cfg| {
+                    cfg.options.overlay_locked = locked;
+                });
                 self.set_status(
                     true,
                     if locked {
@@ -1478,11 +1589,12 @@ impl SettingsApp {
         disk.options.overlay_pos = None;
         match disk.save() {
             Ok(()) => {
-                self.saved = disk.clone();
+                self.saved = disk;
                 self.edit.options.overlay_pos = None;
-                if let Ok(mut guard) = self.shared_cfg.lock() {
-                    *guard = disk;
-                }
+                // 只改位置这一项，别把共享副本里未保存的其它改动一起冲掉
+                patch_shared_cfg(&self.shared_cfg, |cfg| {
+                    cfg.options.overlay_pos = None;
+                });
                 self.set_status(true, "悬浮条位置已恢复默认（屏幕底部居中）");
             }
             Err(e) => {
@@ -1644,11 +1756,9 @@ impl SettingsApp {
         let disk = theme_disk_copy(&self.saved, mode);
         match disk.save() {
             Ok(()) => {
-                // 共享副本也要跟着换：钩子、悬浮条读的是它，不同步的话
-                // 界面和后台各用各的主题。
-                if let Ok(mut guard) = self.shared_cfg.lock() {
-                    *guard = disk.clone();
-                }
+                // 共享副本只改主题这一项：里面可能装着「测试识别」同步过去的
+                // 未保存配置（比如刚填的新 Key），整份覆盖会把它悄悄冲掉。
+                patch_shared_cfg(&self.shared_cfg, |cfg| cfg.theme = mode);
                 self.saved = disk;
                 self.set_status(true, "主题已切换并保存");
             }
@@ -2255,9 +2365,9 @@ impl SettingsApp {
     }
 
     fn sync_to_shared(&self) {
-        if let Ok(mut guard) = self.shared_cfg.lock() {
-            *guard = self.edit.clone();
-        }
+        // 锁中毒也把数据取回来继续写，不能静默跳过导致会话线程一直用旧配置
+        let mut guard = self.shared_cfg.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = self.edit.clone();
     }
 
     fn begin_capture(&mut self, ctx: &egui::Context) {
@@ -2664,10 +2774,14 @@ fn download_progress(done: u64, total: u64) -> String {
 /// 一段文字在某个字号档下的宽度（自己量，不依赖 egui 的右对齐布局）
 fn text_width(ui: &egui::Ui, text: &str, style: egui::TextStyle) -> f32 {
     let font = style.resolve(ui.style());
-    ui.painter()
-        .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
-        .size()
-        .x
+    measure_font(ui.painter(), text, &font)
+}
+
+/// 只改共享配置里的指定字段，保留其它内容（可能是「测试识别」同步过去的
+/// 未保存改动）。整份覆盖会把主人刚填好准备测试的配置悄悄冲掉。
+fn patch_shared_cfg(shared: &Arc<Mutex<Config>>, f: impl FnOnce(&mut Config)) {
+    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut guard);
 }
 
 /// 把后面的内容推到行尾：先补足空白，再画。
@@ -2685,6 +2799,254 @@ fn push_to_end(ui: &mut egui::Ui, width: f32) {
     let item = ui.style().spacing.item_spacing.x;
     let pad = (ui.available_width() - width - item).max(0.0);
     ui.add_space(pad);
+}
+
+// —— 顶部右上角的使用统计 ——
+
+/// 累计毫秒 → 显示的分钟数：按整分钟向下取整（不足 1 分钟显示 0min，和参考图一致）
+fn stats_minutes(total_ms: u64) -> u64 {
+    total_ms / 60_000
+}
+
+/// 统计胶囊的三组展示内容：(标签, 数值)
+fn stats_items(summary: (u64, u64, u64)) -> [(&'static str, String); 3] {
+    let (total_ms, count, chars) = summary;
+    [
+        ("时长", format!("{}min", stats_minutes(total_ms))),
+        ("条数", count.to_string()),
+        ("识别", chars.to_string()),
+    ]
+}
+
+/// 顶部统计胶囊与状态胶囊的统一高度（比旧版高 10px，字号同步放大）
+const PILL_H: f32 = 32.0;
+/// 两个胶囊共用的圆角（正好是高度的一半，呈标准药丸形）
+const PILL_RADIUS: u8 = 16;
+/// 头部各控件之间的横向间距（比原来更舒展）
+const HEADER_GAP: f32 = 10.0;
+/// 数字叠画一遍加重时的横移（egui 自带字体没有粗体，叠一遍才够醒目）
+const BOLD_DX: f32 = 0.35;
+
+/// 固定字体下的一段文字宽度（胶囊自己排版、自己画，宽度必须提前算准）
+fn measure_font(painter: &egui::Painter, text: &str, font: &egui::FontId) -> f32 {
+    painter
+        .layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER)
+        .size()
+        .x
+}
+
+// —— 统计胶囊的排版常量 ——
+// 结构：淡珊瑚麦克风徽章 +「时长 0min ｜ 条数 9」+ 蓝紫 T 徽章 +「识别 144」
+const STATS_PAD_X: f32 = 11.0;
+const STATS_BADGE_D: f32 = 22.0;
+const STATS_BADGE_GAP: f32 = 7.0;
+const STATS_GROUP_GAP: f32 = 4.0;
+const STATS_SEP_GAP: f32 = 6.0;
+const STATS_SEP_W: f32 = 1.0;
+const STATS_SECTION_GAP: f32 = 8.0;
+const STATS_LABEL_SIZE: f32 = 12.0;
+const STATS_VALUE_SIZE: f32 = 14.5;
+/// 状态胶囊的排版常量
+const STATUS_PAD_X: f32 = 12.0;
+const STATUS_DOT_D: f32 = 8.0;
+const STATUS_DOT_GAP: f32 = 7.0;
+const STATUS_FONT_SIZE: f32 = 13.0;
+
+fn stats_label_font() -> egui::FontId {
+    egui::FontId::proportional(STATS_LABEL_SIZE)
+}
+fn stats_value_font() -> egui::FontId {
+    egui::FontId::proportional(STATS_VALUE_SIZE)
+}
+fn status_label_font() -> egui::FontId {
+    egui::FontId::proportional(STATUS_FONT_SIZE)
+}
+
+/// 统计胶囊的宽度（和下面的绘制共用同一套数字，保证分毫不差）
+fn stats_pill_width(ui: &egui::Ui, items: &[(&'static str, String); 3]) -> f32 {
+    let painter = ui.painter();
+    let label_font = stats_label_font();
+    let value_font = stats_value_font();
+    let group_w = |label: &str, value: &str| {
+        measure_font(painter, label, &label_font)
+            + STATS_GROUP_GAP
+            + measure_font(painter, value, &value_font)
+            + BOLD_DX
+    };
+    let mut w = STATS_PAD_X * 2.0;
+    // 第一段：麦克风徽章 + 时长 ｜ 条数
+    w += STATS_BADGE_D + STATS_BADGE_GAP;
+    w += group_w(items[0].0, &items[0].1);
+    w += STATS_SEP_GAP * 2.0 + STATS_SEP_W;
+    w += group_w(items[1].0, &items[1].1);
+    // 第二段：T 徽章 + 识别字数
+    w += STATS_SECTION_GAP;
+    w += STATS_BADGE_D + STATS_BADGE_GAP;
+    w += group_w(items[2].0, &items[2].1);
+    w
+}
+
+/// 画徽章底：同色 16% 叠在卡片上（颜色足够淡，不抢数字的视线）
+fn paint_badge_bg(painter: &egui::Painter, p: &Palette, center: egui::Pos2, color: Color32) {
+    painter.circle_filled(
+        center,
+        STATS_BADGE_D / 2.0,
+        blend_over(p.card, color, 0.16),
+    );
+}
+
+/// 麦克风徽章：淡珊瑚圆底 + 手绘小麦克风（对应「时长 / 条数」）
+fn paint_mic_badge(painter: &egui::Painter, p: &Palette, center: egui::Pos2) {
+    let color = p.coral;
+    paint_badge_bg(painter, p, center, color);
+    // 话筒机身
+    let body = egui::Rect::from_center_size(
+        center + egui::vec2(0.0, -1.8),
+        egui::vec2(4.4, 6.6),
+    );
+    painter.rect_filled(body, CornerRadius::same(2), color);
+    // 下半圆支架
+    let arc_c = center + egui::vec2(0.0, -0.8);
+    let pt = |a: f32| egui::pos2(arc_c.x - a.cos() * 4.4, arc_c.y + a.sin() * 3.9);
+    for i in 0..8 {
+        let a0 = std::f32::consts::PI * i as f32 / 8.0;
+        let a1 = std::f32::consts::PI * (i + 1) as f32 / 8.0;
+        painter.line_segment([pt(a0), pt(a1)], Stroke::new(1.5, color));
+    }
+    // 竖杆 + 底座
+    painter.line_segment(
+        [
+            center + egui::vec2(0.0, 3.1),
+            center + egui::vec2(0.0, 5.3),
+        ],
+        Stroke::new(1.5, color),
+    );
+    painter.line_segment(
+        [
+            center + egui::vec2(-2.0, 5.3),
+            center + egui::vec2(2.0, 5.3),
+        ],
+        Stroke::new(1.5, color),
+    );
+}
+
+/// T 徽章：蓝紫圆底 + 加粗的 T（对应「识别字数」）
+fn paint_text_badge(painter: &egui::Painter, p: &Palette, center: egui::Pos2) {
+    let color = p.accent;
+    paint_badge_bg(painter, p, center, color);
+    let font = egui::FontId::proportional(13.0);
+    let g = painter.layout_no_wrap("T".to_owned(), font, color);
+    let pos = center - g.size() / 2.0;
+    painter.galley(pos, g.clone(), color);
+    painter.galley(pos + egui::vec2(BOLD_DX, 0.0), g, color);
+}
+
+/// 画一段「灰色小标签 + 深色大数字」，返回推进后的右边界
+fn paint_metric(
+    painter: &egui::Painter,
+    p: &Palette,
+    x: &mut f32,
+    cy: f32,
+    label: &str,
+    value: &str,
+) {
+    let label_g = painter.layout_no_wrap(label.to_owned(), stats_label_font(), p.muted);
+    let lw = label_g.size().x;
+    painter.galley(
+        egui::pos2(*x, cy - label_g.size().y / 2.0),
+        label_g,
+        p.muted,
+    );
+    *x += lw + STATS_GROUP_GAP;
+    let value_g = painter.layout_no_wrap(value.to_owned(), stats_value_font(), p.text);
+    let vw = value_g.size().x;
+    let pos = egui::pos2(*x, cy - value_g.size().y / 2.0);
+    // 叠画一遍模拟粗体，数字更醒目
+    painter.galley(pos, value_g.clone(), p.text);
+    painter.galley(pos + egui::vec2(BOLD_DX, 0.0), value_g, p.text);
+    *x += vw + BOLD_DX;
+}
+
+/// 右上角的统计胶囊：麦克风徽章 +「时长 0min ｜ 条数 9」+ T 徽章 +「识别 144」。
+///
+/// 为什么自己用 painter 画而不是套 Frame + 横向布局：它要和状态胶囊一起
+/// 靠 `push_to_end` 推到行尾，宽度必须提前算准；自己量、自己画，宽度公式
+/// 和 `stats_pill_width` 完全一致，不会把面板撑宽。
+fn stats_pill(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    items: &[(&'static str, String); 3],
+) -> egui::Response {
+    let painter = ui.painter().clone();
+    let w = stats_pill_width(ui, items);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, PILL_H), egui::Sense::hover());
+    painter.rect_filled(rect, CornerRadius::same(PILL_RADIUS), p.card);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(PILL_RADIUS),
+        Stroke::new(1.0, blend_over(p.border, p.accent, 0.22)),
+        egui::StrokeKind::Inside,
+    );
+    let cy = rect.center().y;
+    let mut x = rect.left() + STATS_PAD_X;
+
+    // 第一段：麦克风徽章 + 时长 ｜ 条数
+    paint_mic_badge(&painter, p, egui::pos2(x + STATS_BADGE_D / 2.0, cy));
+    x += STATS_BADGE_D + STATS_BADGE_GAP;
+    paint_metric(&painter, p, &mut x, cy, items[0].0, &items[0].1);
+    let sx = x + STATS_SEP_GAP + STATS_SEP_W / 2.0;
+    painter.line_segment(
+        [egui::pos2(sx, cy - 7.0), egui::pos2(sx, cy + 7.0)],
+        Stroke::new(STATS_SEP_W, blend_over(p.border, p.accent, 0.10)),
+    );
+    x += STATS_SEP_GAP * 2.0 + STATS_SEP_W;
+    paint_metric(&painter, p, &mut x, cy, items[1].0, &items[1].1);
+
+    // 第二段：T 徽章 + 识别字数
+    x += STATS_SECTION_GAP;
+    paint_text_badge(&painter, p, egui::pos2(x + STATS_BADGE_D / 2.0, cy));
+    x += STATS_BADGE_D + STATS_BADGE_GAP;
+    paint_metric(&painter, p, &mut x, cy, items[2].0, &items[2].1);
+
+    resp.on_hover_text(
+        "累计使用语音时长（按整分钟向下取整）｜识别条数｜识别字数（保存在本机，重启不清零）",
+    )
+}
+
+/// 状态胶囊的宽度（和绘制共用同一套数字）
+fn status_pill_width(ui: &egui::Ui, text: &str) -> f32 {
+    measure_font(ui.painter(), text, &status_label_font())
+        + BOLD_DX
+        + STATUS_DOT_D
+        + STATUS_DOT_GAP
+        + STATUS_PAD_X * 2.0
+}
+
+/// 右上角的状态胶囊（底色 = 状态色 × `PILL_ALPHA` 叠在页面底色上）
+fn status_pill(ui: &mut egui::Ui, p: &Palette, color: Color32, text: &str) {
+    let painter = ui.painter().clone();
+    let w = status_pill_width(ui, text);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, PILL_H), egui::Sense::hover());
+    painter.rect_filled(rect, CornerRadius::same(PILL_RADIUS), tint_over(p.bg, color));
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(PILL_RADIUS),
+        Stroke::new(1.0, blend_over(p.bg, color, 0.30)),
+        egui::StrokeKind::Inside,
+    );
+    let cy = rect.center().y;
+    painter.circle_filled(
+        egui::pos2(rect.left() + STATUS_PAD_X + STATUS_DOT_D / 2.0, cy),
+        STATUS_DOT_D / 2.0,
+        color,
+    );
+    let g = painter.layout_no_wrap(text.to_owned(), status_label_font(), color);
+    let pos = egui::pos2(
+        rect.left() + STATUS_PAD_X + STATUS_DOT_D + STATUS_DOT_GAP,
+        cy - g.size().y / 2.0,
+    );
+    painter.galley(pos, g.clone(), color);
+    painter.galley(pos + egui::vec2(BOLD_DX, 0.0), g, color);
 }
 
 /// 快捷键显示的键帽组：把 `Ctrl + Win` 拆成一颗颗小键帽，看起来像真的键盘按键。
@@ -3027,6 +3389,134 @@ fn small_button(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
         )
     })
     .inner
+}
+
+// —— 历史记录列表 ——
+
+/// 窗口很矮时列表至少保留这么高（页面整体滚动还能看全）
+const HISTORY_LIST_MIN_H: f32 = 120.0;
+/// 卡片底部内边距 + 留一点余量，避免列表面把页面撑出多余的滚动条
+const CARD_BOTTOM_PAD: f32 = 14.0;
+/// 右上角「清空」按钮宽度
+const CLEAR_BTN_W: f32 = 64.0;
+/// 每条记录里的「复制」按钮宽度
+const COPY_BTN_W: f32 = 48.0;
+
+/// 标题左侧的蓝紫小徽章：圆角方底 + 时钟图标
+fn paint_history_badge(ui: &mut egui::Ui, p: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(9),
+        blend_over(p.card, p.accent, 0.14),
+    );
+    paint_clock_icon(ui.painter(), rect.center(), 7.5, p.accent);
+}
+
+/// 手绘时钟图标：圆框 + 两根指针（不依赖字体里有没有时钟字符）
+fn paint_clock_icon(painter: &egui::Painter, center: egui::Pos2, radius: f32, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    painter.circle_stroke(center, radius, stroke);
+    // 分针朝上、时针朝右
+    painter.line_segment([center, center + egui::vec2(0.0, -radius * 0.55)], stroke);
+    painter.line_segment([center, center + egui::vec2(radius * 0.42, 0.0)], stroke);
+}
+
+/// 危险操作按钮（「清空」）：淡红底 + 红字，悬停/按下加深；无历史时灰掉不可点
+fn soft_danger_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    text: &str,
+    min_w: f32,
+    height: f32,
+    enabled: bool,
+) -> egui::Response {
+    ui.scope(|ui| {
+        let v = ui.visuals_mut();
+        let idle_fill = tint_over(p.card, p.danger);
+        let idle_border = blend_over(p.border, p.danger, 0.35);
+        v.widgets.inactive.weak_bg_fill = idle_fill;
+        v.widgets.inactive.bg_fill = idle_fill;
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, idle_border);
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0, p.danger);
+        v.widgets.hovered.weak_bg_fill = blend_over(p.card, p.danger, 0.16);
+        v.widgets.hovered.bg_fill = blend_over(p.card, p.danger, 0.16);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.danger);
+        v.widgets.hovered.fg_stroke = Stroke::new(1.0, p.danger);
+        v.widgets.active.weak_bg_fill = blend_over(p.card, p.danger, 0.24);
+        v.widgets.active.bg_fill = blend_over(p.card, p.danger, 0.24);
+        v.widgets.active.bg_stroke = Stroke::new(1.0, p.danger);
+        v.widgets.active.fg_stroke = Stroke::new(1.0, p.danger);
+        ui.add_enabled(
+            enabled,
+            egui::Button::new(small(text).strong().color(p.danger))
+                .min_size(egui::vec2(min_w, height))
+                .corner_radius(CornerRadius::same(8)),
+        )
+    })
+    .inner
+}
+
+/// 每条历史记录的「复制」小按钮：白底细边，固定尺寸保证每条记录右边对齐
+fn history_copy_button(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
+    ui.scope(|ui| {
+        // 按钮默认会被全局 interact_size.y(30) 撑高；这里压到 22 才是真正的紧凑单行
+        ui.spacing_mut().interact_size.y = 22.0;
+        apply_soft_visuals(ui.visuals_mut(), p, p.card, p.border, p.text);
+        ui.add(
+            egui::Button::new(small("复制").color(p.text))
+                .min_size(egui::vec2(COPY_BTN_W, 22.0))
+                .corner_radius(CornerRadius::same(6)),
+        )
+    })
+    .inner
+}
+
+/// 画一条历史记录（紧凑单行）：
+/// `🕐 时间  耗时  正文（单行省略）  [复制]`
+///
+/// 原来「转写结果」单独占一行、耗时单独靠右，一条要 78px 高，一屏只看得到两条；
+/// 压成单行后约 32px 高，同样高度能多看两倍记录。悬停正文可看全文，复制拿完整内容。
+fn history_entry(ui: &mut egui::Ui, p: &Palette, entry: &history::Entry, today: &str) -> bool {
+    let mut copy_clicked = false;
+    egui::Frame::new()
+        .fill(p.field)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            ui.horizontal(|ui| {
+                // 左：时钟 + 时间 + 耗时
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                paint_clock_icon(ui.painter(), icon_rect.center(), 5.0, p.muted);
+                ui.label(
+                    small(history::display_time(&entry.at, today))
+                        .strong()
+                        .color(p.text),
+                );
+                ui.label(small(history::display_duration(entry.ms)).color(p.muted));
+                // 中：正文占满剩余宽度（给右侧复制按钮留出位置），单行截断
+                let item = ui.style().spacing.item_spacing.x;
+                let text_w = (ui.available_width() - COPY_BTN_W - item).max(40.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(text_w, 20.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_max_width(text_w);
+                        ui.add(egui::Label::new(body(&entry.text).color(p.text)).truncate())
+                            .on_hover_text(&entry.text);
+                    },
+                );
+                // 右：「复制」按钮
+                if history_copy_button(ui, p).clicked() {
+                    copy_clicked = true;
+                }
+            });
+        });
+    copy_clicked
 }
 
 /// 改键捕捉是否已经失效（界面久久没被绘制）。
@@ -4076,6 +4566,36 @@ mod tests {
             "主题即时保存了，但 API Key 的改动必须仍然算「没保存」"
         );
     }
+
+    /// 即时保存单个设置（主题/锁定/位置）时，只能改共享配置里的那一项：
+    /// 里面可能装着「测试识别」同步过去的未保存配置，整份覆盖会把它冲掉。
+    #[test]
+    fn patch_shared_cfg_keeps_unsaved_edits_from_test_button() {
+        let shared = Arc::new(Mutex::new(Config::default()));
+        shared.lock().unwrap().qwen.api_key = "sk-未保存-测试用".into();
+        patch_shared_cfg(&shared, |cfg| cfg.theme = ThemeMode::Dark);
+        patch_shared_cfg(&shared, |cfg| cfg.options.overlay_locked = true);
+        patch_shared_cfg(&shared, |cfg| cfg.options.overlay_pos = None);
+        let got = shared.lock().unwrap().clone();
+        assert_eq!(
+            got.qwen.api_key, "sk-未保存-测试用",
+            "只改单项时不能冲掉其它未保存配置"
+        );
+        assert_eq!(got.theme, ThemeMode::Dark);
+        assert!(got.options.overlay_locked);
+    }
+
+    /// 窗口重新弹出时要收起上次没关掉的「清空历史」确认框
+    #[test]
+    fn reopening_settings_dismisses_stale_history_confirm() {
+        let mut app = test_util::app(Config::default(), |_| {});
+        app.history_clear_confirm = true;
+        app.dismiss_transient_dialogs();
+        assert!(
+            !app.history_clear_confirm,
+            "窗口重新弹出时旧确认框不能还挂着"
+        );
+    }
 }
 
 /// 无窗口布局实测。
@@ -4562,6 +5082,256 @@ mod layout {
             }
         }
         assert!(bad.is_empty(), "底部区域有文字超出窗口：\n{}", bad.join("\n"));
+    }
+
+    /// 新胶囊要对齐：统计文字和状态文字在同一水平线上，统计胶囊高 32 且真的画出来了
+    #[test]
+    fn header_pills_are_aligned_at_the_same_height() {
+        let snap = probe(full_cfg(), 580.0, 1500.0, |_| {});
+        let stats = snap
+            .texts
+            .iter()
+            .find(|t| t.s == "时长" && t.y < 60.0)
+            .expect("统计胶囊缺少「时长」");
+        let ready = snap
+            .texts
+            .iter()
+            .find(|t| t.s == "就绪" && t.y < 60.0)
+            .expect("状态胶囊缺少「就绪」");
+        assert!(
+            (stats.y - ready.y).abs() < 3.0,
+            "统计文字与状态文字必须在同一水平线上：时长 y={:.1}，就绪 y={:.1}",
+            stats.y,
+            ready.y
+        );
+        assert!(
+            snap.rects
+                .iter()
+                .any(|r| r.y < 60.0 && (r.h - PILL_H).abs() < 0.6 && r.w > 150.0),
+            "统计胶囊必须真的画出来了（高 {PILL_H}、宽大于 150）"
+        );
+    }
+
+    /// 头部副标题不再写「松开自动输入」：省下的空间留给右侧两个胶囊
+    #[test]
+    fn header_subtitle_drops_the_old_suffix() {
+        let snap = probe(full_cfg(), 580.0, 1500.0, |_| {});
+        let subtitle = snap
+            .texts
+            .iter()
+            .find(|t| t.s.contains("按住"))
+            .expect("头部必须有快捷键提示");
+        assert!(
+            !subtitle.s.contains("松开自动输入"),
+            "「松开自动输入」应已删除，实际：{:?}",
+            subtitle.s
+        );
+        assert_eq!(
+            subtitle.s, "按住 Ctrl + Win 说话",
+            "默认宽度下应完整显示精简后的副标题（没被截断）"
+        );
+    }
+
+    /// 使用时长按整分钟向下取整：不足 1 分钟显示 0min（和参考图一致）
+    #[test]
+    fn stats_minutes_round_down_by_whole_minute() {
+        assert_eq!(stats_minutes(0), 0);
+        assert_eq!(stats_minutes(59_999), 0, "不足一分钟显示 0min");
+        assert_eq!(stats_minutes(60_000), 1);
+        assert_eq!(stats_minutes(125_999), 2, "按整分钟向下取整，不四舍五入");
+        assert_eq!(stats_minutes(6_000_000), 100);
+    }
+
+    /// 右上角统计胶囊必须显示三项数字，而且都在「就绪」胶囊的左边
+    #[test]
+    fn stats_pill_shows_three_numbers_left_of_status_pill() {
+        let snap = probe(full_cfg(), 580.0, 1500.0, |shared| {
+            shared.stats().record(Duration::from_secs(150), 12);
+            shared.stats().record(Duration::from_secs(210), 12);
+        });
+        // 总时长 360 秒 = 6min，2 条，24 字
+        let in_header = |text: &str| {
+            snap.texts
+                .iter()
+                .find(|t| t.y < 60.0 && t.s == text)
+                .unwrap_or_else(|| panic!("右上角缺少 {text:?}"))
+        };
+        let minutes = in_header("6min");
+        let count = in_header("2");
+        let chars = in_header("24");
+        let ready = in_header("就绪");
+        for (name, t) in [("时长", minutes), ("条数", count), ("字数", chars)] {
+            assert!(
+                t.x < ready.x,
+                "{name} 必须在「就绪」左边：x={:.1}，就绪 x={:.1}",
+                t.x,
+                ready.x
+            );
+        }
+        assert!(
+            minutes.x < count.x && count.x < chars.x,
+            "顺序应为 时长 → 条数 → 识别"
+        );
+    }
+
+    /// 最窄窗口（520）下，统计数字较大时也不能把胶囊或标题挤出窗口
+    #[test]
+    fn stats_pill_fits_the_header_at_the_narrowest_window() {
+        for w in [580.0, 520.0] {
+            let snap = probe(full_cfg(), w, 560.0, |shared| {
+                shared.stats().record(Duration::from_secs(3600), 99);
+                shared.stats().record(Duration::from_secs(3600 * 9), 999);
+            });
+            let mut bad = Vec::new();
+            for t in &snap.texts {
+                if t.y < 60.0 && t.x + t.w > snap.w - 4.0 {
+                    bad.push(format!("x={:.1} w={:.1}：{:?}", t.x, t.w, t.s));
+                }
+            }
+            assert!(
+                bad.is_empty(),
+                "{w} 宽时头部有文字超出窗口：\n{}",
+                bad.join("\n")
+            );
+        }
+    }
+
+    /// 个人词典下面必须有「历史记录」：单行紧凑排版（不再显示「转写结果」标签）
+    #[test]
+    fn history_section_shows_entries_below_hotwords() {
+        let today = history::today_local();
+        let snap = probe(full_cfg(), 580.0, 780.0, move |shared| {
+            shared.history().record(
+                format!("{today} 01:18:57"),
+                Duration::from_millis(800),
+                "就不能边说话边说出来吗？".into(),
+            );
+        });
+        let dict_y = snap.text_y("个人词典").expect("个人词典还在");
+        let history_y = snap
+            .text_y("历史记录")
+            .expect("个人词典下面必须有「历史记录」标题");
+        assert!(history_y > dict_y, "历史记录必须放在个人词典下面");
+        assert!(
+            snap.texts.iter().any(|t| t.s == "共 1 条"),
+            "标题下要显示总条数"
+        );
+        assert!(
+            snap.texts.iter().any(|t| t.s == "就不能边说话边说出来吗？"),
+            "记录正文要显示出来"
+        );
+        assert!(
+            snap.texts.iter().any(|t| t.s == "复制"),
+            "每条记录要有「复制」按钮"
+        );
+        assert!(
+            !snap.texts.iter().any(|t| t.s == "转写结果"),
+            "「转写结果」标签已经去掉，省出空间给更多记录"
+        );
+        assert!(snap.texts.iter().any(|t| t.s == "清空"), "右上角要有「清空」按钮");
+        assert!(
+            snap.texts.iter().any(|t| t.s == "01:18:57"),
+            "当天的记录显示时:分:秒"
+        );
+        assert!(snap.texts.iter().any(|t| t.s == "0.8s"), "显示耗时 0.8s");
+    }
+
+    /// 历史列表要紧凑（一屏能看到多条），并且一直填满到页面底部，不再留大截空白
+    #[test]
+    fn history_list_fills_the_remaining_space_down_to_bottom() {
+        // 默认窗口高度是 900（见 main::window_geometry 的 clamp 上限）
+        let snap = probe(full_cfg(), 580.0, 900.0, |shared| {
+            for i in 0..12 {
+                shared.history().record(
+                    history::now_local_timestamp(),
+                    Duration::from_millis(800),
+                    format!("第 {i} 条测试记录内容"),
+                );
+            }
+        });
+        // 紧凑单行后，一屏（900 高窗口）至少能看到 5 条以上
+        let visible = snap.texts.iter().filter(|t| t.s == "复制").count();
+        assert!(
+            visible >= 5,
+            "900 高窗口里历史列表至少要显示 5 条记录，实际只看到 {visible} 条"
+        );
+        // 最底下一条记录的位置要贴近页脚上方，而不是停在半空
+        let footer_top = snap.h - BOTTOM_RESERVED;
+        let lowest = snap
+            .texts
+            .iter()
+            .filter(|t| t.y < footer_top)
+            .map(|t| t.y + t.h)
+            .fold(0.0f32, f32::max);
+        assert!(
+            lowest > footer_top - 50.0,
+            "历史列表应填满到页面底部：最下面内容在 {lowest:.1}，页脚上沿约 {footer_top:.1}"
+        );
+    }
+
+    /// 最窄窗口（520）下，历史记录里的超长文字截断不撑破卡片和窗口；
+    /// 记录多到出现滚动条时也不能溢出
+    #[test]
+    fn history_section_fits_the_narrowest_window() {
+        for w in [580.0, 520.0] {
+            let long = "这是一条特别特别长的识别结果".repeat(20);
+            let snap = probe(full_cfg(), w, 780.0, move |shared| {
+                for i in 0..9 {
+                    shared.history().record(
+                        history::now_local_timestamp(),
+                        Duration::from_millis(500),
+                        format!("第 {i} 条普通记录"),
+                    );
+                }
+                // 最后记的排最前，超长这条在可见区里
+                shared.history().record(
+                    history::now_local_timestamp(),
+                    Duration::from_millis(800),
+                    long.clone(),
+                );
+            });
+            assert!(
+                snap.texts.iter().any(|t| t.s == "共 10 条"),
+                "总条数要如实显示（不因列表滚动而少算）"
+            );
+            let mut bad = Vec::new();
+            for t in &snap.texts {
+                if t.y < snap.h - BOTTOM_RESERVED && t.x + t.w > snap.w - 4.0 {
+                    bad.push(format!("x={:.1} w={:.1}：{:?}", t.x, t.w, t.s));
+                }
+            }
+            assert!(
+                bad.is_empty(),
+                "{w} 宽时历史记录有文字超出窗口：\n{}",
+                bad.join("\n")
+            );
+        }
+    }
+
+    /// 点「清空」只是打开确认框，不会立刻删记录；没确认前记录必须还在
+    #[test]
+    fn history_clear_does_not_delete_until_confirmed() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let p = Palette::of(false);
+        let mut app = test_util::app(full_cfg(), |shared| {
+            shared.history().record(
+                history::now_local_timestamp(),
+                Duration::from_millis(800),
+                "不能被误删的一句".into(),
+            );
+        });
+        // 模拟点了「清空」按钮：只打开确认框
+        app.history_clear_confirm = true;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.history_clear_dialog(ui.ctx(), &p);
+        });
+        assert!(app.history_clear_confirm, "还没确认，确认框不能自己消失");
+        assert_eq!(
+            app.shared.history().entries().len(),
+            1,
+            "没点确认之前一条记录都不能删"
+        );
     }
 
     /// 快捷键设得很长时，品牌栏和通用页都不能出问题：副标题**截断**（不换行、

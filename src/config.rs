@@ -482,25 +482,12 @@ fn clamp_sound_volume(cfg: &mut Config) -> bool {
 }
 
 fn dir() -> Result<PathBuf> {
-    dirs::config_dir().context("无法定位系统配置目录")
-}
-
-/// 原子写用的临时文件路径：文件名带上进程 id。
-///
-/// 为什么必须带 pid：以前固定叫 `config.json.tmp`，两个实例同时保存（或同一实例里
-/// 启动时的迁移写回与设置窗保存撞在一起）会互相覆盖这一个临时文件，可能把对方写到
-/// 一半的半截内容改名成正式配置 —— 配置损坏、API Key 丢失。带上 pid 后各写各的。
-fn temp_path(path: &std::path::Path) -> PathBuf {
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("config");
-    path.with_file_name(format!("{stem}.{}.tmp", std::process::id()))
+    crate::storage::data_dir().context("无法定位系统配置目录")
 }
 
 /// 返回 (配置, 是否首次运行即配置文件不存在)
 pub fn load_or_default() -> Result<(Config, bool)> {
-    Ok(load_from(&dir()?.join("BBVoxi").join("config.json")))
+    Ok(load_from(&dir()?.join("config.json")))
 }
 
 /// 从指定文件读配置（`load_or_default` 的实现，**单独抽出来是为了能单测**：
@@ -601,31 +588,12 @@ fn backup_unreadable(file: &std::path::Path, why: &str) {
 
 impl Config {
     pub fn save(&self) -> Result<()> {
-        self.save_to(&dir()?.join("BBVoxi").join("config.json"))
+        self.save_to(&dir()?.join("config.json"))
     }
 
     pub fn save_to(&self, path: &std::path::Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)?;
-        // 原子写：先写同目录下的临时文件，成功后再改名覆盖目标。
-        // 直接覆盖写的话，写到一半崩溃/断电会留下半截坏文件，下次启动只能
-        // 静默回退默认配置（凭据全丢）。同卷内的改名是原子的：要么旧文件，
-        // 要么完整的新文件，不会出现"半截"状态。
-        let tmp = temp_path(path);
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            std::io::Write::write_all(&mut f, json.as_bytes())?;
-            // 先落盘再改名：只改名不落盘的话，断电时"改名成功、数据还在缓存里"，
-            // 留下的就是一个 0 字节的正式配置（凭据全丢）。
-            f.sync_all()?;
-        }
-        if let Err(e) = std::fs::rename(&tmp, path) {
-            // 改名失败不能把临时文件留在盘上：里面是明文 API Key
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.into());
-        }
+        crate::storage::atomic_write(path, json.as_bytes())?;
         Ok(())
     }
 
@@ -1362,13 +1330,16 @@ mod tests {
             ..Default::default()
         };
         original.save_to(&path).unwrap();
-        assert!(!temp_path(&path).exists(), "保存成功后不该留下临时文件");
+        assert!(
+            !crate::storage::temp_path(&path).exists(),
+            "保存成功后不该留下临时文件"
+        );
         let before = std::fs::read_to_string(&path).unwrap();
 
         // 制造写入失败：在临时文件该在的位置放一个同名目录，写它必然失败。
         // 临时路径必须用 temp_path 算（带进程 id）：否则造出的障碍位置和程序真正
         // 写的位置对不上，这条测试就退化成"永远通过"，再坏也发现不了。
-        std::fs::create_dir(temp_path(&path)).unwrap();
+        std::fs::create_dir(crate::storage::temp_path(&path)).unwrap();
         let broken = Config {
             provider: Provider::Tencent,
             ..Default::default()
@@ -1384,10 +1355,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 临时文件名必须带上进程 id。
-    ///
-    /// 守的是"两个实例同时保存不会互相覆盖临时文件"：固定名字下，一方可能把另一方
-    /// 写到一半的半截内容改名成正式配置（配置损坏、API Key 丢失）。
     /// 接口地址校验：合法 https/wss 放行，缺主机名/协议头/含空白要拦下
     #[test]
     fn endpoint_validation_catches_typos_before_recording() {
@@ -1407,10 +1374,12 @@ mod tests {
         assert!(!cfg.credentials_ready());
     }
 
+    /// 临时文件名必须带上进程 id：两个实例同时保存时不会互相覆盖临时文件，
+    /// 也就不会把对方写到一半的半截内容改名成正式配置（配置损坏、API Key 丢失）。
     #[test]
     fn temp_path_carries_process_id() {
         let path = std::path::Path::new("config.json");
-        let tmp = temp_path(path);
+        let tmp = crate::storage::temp_path(path);
         assert_eq!(
             tmp.file_name().unwrap().to_str().unwrap(),
             format!("config.{}.tmp", std::process::id())

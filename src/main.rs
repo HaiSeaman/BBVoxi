@@ -5,12 +5,15 @@ mod audio;
 mod autostart;
 mod clipboard;
 mod config;
+mod history;
 mod hotkey;
 mod injector;
 mod log;
 mod overlay;
 mod session;
 mod sound;
+mod stats;
+mod storage;
 mod typer;
 mod ui;
 mod update;
@@ -21,7 +24,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use config::Config;
 use session::{Cmd, Shared};
@@ -378,7 +381,14 @@ impl App {
         } else {
             "BBVoxi 启动（静默后台，不弹窗）"
         });
-        let shared = Arc::new(Shared::new(cc.egui_ctx.clone()));
+        // 正式运行用持久化统计与历史：启动时从 {配置目录}/BBVoxi/ 下的
+        // stats.json / history.json 读出来，每次正式识别成功立刻写回
+        // （单测里的 Shared::new 只用内存，不碰真实文件）
+        let shared = Arc::new(Shared::with_storage(
+            cc.egui_ctx.clone(),
+            stats::Stats::load_default(),
+            history::History::load_default(),
+        ));
         let cfg_shared = Arc::new(Mutex::new(cfg.clone()));
         let cmd_tx = session::spawn(cfg_shared.clone(), shared.clone());
         let paused = Arc::new(AtomicBool::new(false));
@@ -453,6 +463,8 @@ impl App {
         menu.append(&self.quit_item)?;
         Ok(TrayIconBuilder::new()
             .with_menu(Box::new(menu))
+            // 默认左键也会弹菜单；这里关掉，左键留给「直接打开设置窗」，右键才弹这组菜单
+            .with_menu_on_left_click(false)
             .with_tooltip("BBVoxi 语音输入法")
             .with_icon(icon_for(TrayState::Idle))
             .build()?)
@@ -461,6 +473,8 @@ impl App {
     /// 弹出设置窗。焦点下一帧再抢：刚显示的窗口立刻 SetForegroundWindow
     /// 在 Windows 上经常失败，表现为"窗口开了但压在其他窗口下面"。
     fn show_settings(&mut self, ctx: &egui::Context) {
+        // 每次重新亮出设置窗，先收起上次没关掉的临时确认框（比如清空历史确认框）
+        self.settings.dismiss_transient_dialogs();
         // 静默启动时窗口是建在屏幕外的（见 HIDDEN_POS），第一次露脸要先搬回居中。
         // 只在第一次搬：之后主人把它拖到哪儿，下次打开就还在哪儿。
         if !self.ever_shown {
@@ -487,6 +501,7 @@ impl App {
     /// 收起窗口到托盘（进程继续在后台跑）
     fn hide_window(&mut self, ctx: &egui::Context) {
         self.shown = false;
+        self.settings.dismiss_transient_dialogs();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
@@ -715,7 +730,20 @@ impl eframe::App for App {
             }
         }
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::DoubleClick { .. } = event {
+            let opens_settings = match event {
+                TrayIconEvent::Click {
+                    button,
+                    button_state,
+                    ..
+                } => tray_click_opens_settings(button, Some(button_state)),
+                // Windows 双击会先发单击再发双击；这里兜住只收到双击的情况
+                TrayIconEvent::DoubleClick { button, .. } => {
+                    tray_click_opens_settings(button, None)
+                }
+                _ => false,
+            };
+            if opens_settings {
+                log::log("托盘：左键点击图标，直接打开设置窗");
                 self.show_settings(ctx);
             }
         }
@@ -757,6 +785,14 @@ impl eframe::App for App {
     }
 }
 
+/// 托盘鼠标事件是否该直接打开设置窗。
+///
+/// 左键松开（或左键双击）→ 打开整个软件界面；右键/中键、以及左键按下那一刻都不抢：
+/// 右键要留给系统弹托盘菜单，按下就弹窗会在拖动/误触时提前把窗口叫出来。
+fn tray_click_opens_settings(button: MouseButton, state: Option<MouseButtonState>) -> bool {
+    button == MouseButton::Left && state != Some(MouseButtonState::Down)
+}
+
 fn icon_for(state: TrayState) -> Icon {
     let bytes = match state {
         TrayState::Idle => ICON_IDLE,
@@ -796,5 +832,30 @@ mod tests {
         WakeEvent::signal_running_instance();
         assert!(first.poll(), "第二实例置位后，第一实例应能轮询到唤醒");
         assert!(!first.poll(), "自动复位：一次唤醒只应弹出一次设置窗");
+    }
+
+    /// 托盘左键单击直接开设置窗；右键留给托盘菜单，按下那一刻也不抢
+    #[test]
+    fn left_tray_click_opens_settings_and_right_click_is_left_for_menu() {
+        assert!(tray_click_opens_settings(
+            MouseButton::Left,
+            Some(MouseButtonState::Up)
+        ));
+        assert!(
+            tray_click_opens_settings(MouseButton::Left, None),
+            "左键双击也要能打开设置窗"
+        );
+        assert!(
+            !tray_click_opens_settings(MouseButton::Left, Some(MouseButtonState::Down)),
+            "左键按下那一刻不弹，松开再打开"
+        );
+        assert!(
+            !tray_click_opens_settings(MouseButton::Right, Some(MouseButtonState::Up)),
+            "右键要留给托盘菜单"
+        );
+        assert!(!tray_click_opens_settings(
+            MouseButton::Middle,
+            Some(MouseButtonState::Up)
+        ));
     }
 }

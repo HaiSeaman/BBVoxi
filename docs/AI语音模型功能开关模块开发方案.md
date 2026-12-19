@@ -29,6 +29,13 @@
 > 悬浮条 UI 重做（留白对称 + 彩虹计时），并完成一轮全量审查修复（豆包最后一包丢字、多条未定稿片段、会话收尾等）。
 > 详见 [悬浮条重做与提示音实现报告-v1.6.1.md](./悬浮条重做与提示音实现报告-v1.6.1.md) 与 [RELEASE_v1.6.1.md](./RELEASE_v1.6.1.md)；
 > 测试为 **302 条通过 / 0 失败 / 8 ignored**。
+>
+> **v1.6.2（2026-12-20）补充**：本版**没有任何 ASR 模型参数变化**（三家请求参数、鉴权与端点保持 1.6.1 现状，配置版本仍为 3）。
+> 新增使用统计 `src/stats.rs`（右上角统计胶囊：时长按分钟向下取整 / 条数 / 字数，独立 `stats.json`，只统计正式使用成功识别）、
+> 识别历史记录 `src/history.rs`（个人词典下方最多 500 条、单行紧凑、复制与清空确认、独立 `history.json`）、
+> 公共存储工具 `src/storage.rs`（配置/统计/历史共用原子写盘），并重做头部胶囊与托盘左键交互（左键打开设置、右键弹菜单）；
+> 同时完成一轮全量审查修复 9 项。详见 [统计与历史记录实现报告-v1.6.2.md](./统计与历史记录实现报告-v1.6.2.md) 与 [RELEASE_v1.6.2.md](./RELEASE_v1.6.2.md)；
+> 测试为 **328 条通过 / 0 失败 / 8 ignored**。
 
 ---
 
@@ -63,7 +70,7 @@
 
 ## 二、软件现状：代码与可调功能盘点
 
-### 2.1 软件整体模块（17 个源文件，一句话一个）
+### 2.1 软件整体模块（21 个源文件，一句话一个）
 
 | 模块 | 文件 | 一句话职责 |
 |---|---|---|
@@ -80,8 +87,11 @@
 | 全局快捷键 | `hotkey.rs` | 低级键盘钩子、按住/松开识别、改键捕捉；**v1.6.0 起** 录音中 Esc 取消 |
 | 悬浮录音条 | `overlay.rs` | **v1.6.0 新增**：录音中屏幕底部圆角彩虹波形 + 大号等宽计时、拖动记住位置、锁定穿透、三档大小；同进程 deferred 视口、Win32 圆角窗口区域、不抢焦点；**v1.6.1** 留白对称重做、计时彩虹色、三档尺寸重排 |
 | 提示音 | `sound.rs` | **v1.6.1 新增**：运行时长弦波合成提示音（开始录音「咚」G5 / 识别出文字「叮」G6）、0~200% 音量分档缓存、`PlaySoundW` 异步播放；与模型无关 |
-| 设置界面 | `ui.rs` | 五个页签（语音服务 / 识别选项 / 高级 / 通用 / 悬浮条）、所有开关、键帽式快捷键、状态条、"测试识别"；v1.6.0 起「极光青春」深/浅配色 |
-| 配置 | `config.rs` | 配置结构、默认值、版本迁移、原子写盘 |
+| 设置界面 | `ui.rs` | 五个页签（语音服务 / 识别选项 / 高级 / 通用 / 悬浮条）、所有开关、键帽式快捷键、状态条、"测试识别"；v1.6.0 起「极光青春」深/浅配色；**v1.6.2** 顶部统计/状态胶囊重设计、个人词典下方识别历史列表与清空确认框 |
+| 使用统计 | `stats.rs` | **v1.6.2 新增**：累计录音毫秒 / 识别条数 / 识别字数，`stats.json` 加载与原子写盘（与模型无关） |
+| 识别历史 | `history.rs` | **v1.6.2 新增**：最多 500 条识别记录（时间/耗时/文字），`history.json` 加载与原子写盘、记录/清空写锁、时间与耗时格式化（与模型无关） |
+| 公共存储 | `storage.rs` | **v1.6.2 新增**：数据目录 `%APPDATA%\BBVoxi` 与原子写盘工具，配置 / 统计 / 历史 / 日志共用 |
+| 配置 | `config.rs` | 配置结构、默认值、版本迁移、原子写盘（v1.6.2 起统一走 `storage::atomic_write`） |
 | 开机自启 | `autostart.rs` | 注册表自启项 |
 | 自动更新 | `update.rs` | 查 GitHub 最新版、下载、校验、替换自身 |
 | 日志 | `log.rs` | 写本地日志文件（排障唯一的窗口）|
@@ -121,6 +131,7 @@
 | 高精度模式（豆包专属） | `doubao.high_accuracy` | — | 切 `bigmodel_nostream` + `StreamMode=1` ✅ | — |
 | 录音悬浮条 / 锁定 / 大小 / 位置（v1.6.0 起） | `show_recording_pill` / `overlay_locked` / `overlay_size` / `overlay_pos` | 纯客户端行为（与模型无关） | 同左 | 同左 |
 | 提示音开关 / 音量 0~200%（v1.6.1 起） | `sound_enabled` / `sound_volume` | 纯客户端行为（`sound.rs`，与模型无关） | 同左 | 同左 |
+| 使用统计 / 识别历史（v1.6.2 起） | 无配置字段（独立 `stats.json` / `history.json`） | 纯客户端行为（`stats.rs` / `history.rs`，与模型无关） | 同左 | 同左 |
 | 麦克风 / 主题 / 快捷键 / 开机自启 | 其余字段 | 与模型无关 | — | — |
 
 **写死在代码里、界面没有的**（本次要评估是否放出来）：
@@ -772,3 +783,48 @@ HMAC-SHA1 签名；而 **腾讯云 TokenHub 大模型服务平台**的语音识�
 - `cargo clippy --all-targets -- -D warnings` 零警告；`cargo build --release` 成功（rustc 1.97.1）。
 - 发布产物：`dist\BBVoxi-1.6.0.exe`，8,934,400 字节，SHA-256 `8C5B0B8C1D39E269C239679389B03CC301C30DD9CBBED030FCDF190C2972F30F`。
 - 详见 [RELEASE_v1.6.0.md](./RELEASE_v1.6.0.md)。
+
+---
+
+## 十四、v1.6.2 补充：使用统计、识别历史、公共存储与头部/托盘重做（2026-12-20，当前实现）
+
+### 14.1 模型相关结论：无任何 ASR 参数变化
+
+- 三家服务商的请求参数、鉴权、端点与模型开关保持 1.6.1 现状；配置结构未改，配置版本仍为 `3`。
+- 本版新增功能全部是客户端行为（统计、历史、界面、托盘、存储），与模型无关。
+
+### 14.2 新增模块与职责
+
+| 模块 | 职责 |
+|---|---|
+| `src/stats.rs` | `Stats`：`AtomicU64` 累加 `total_ms` / `count` / `chars`；`load_default()` 读 `%APPDATA%\BBVoxi\stats.json`，`record(duration, chars)` 饱和累加并原子写盘；文件缺失/损坏从 0 开始 |
+| `src/history.rs` | `History`：`RwLock<Arc<Vec<Entry>>>` 保存最多 500 条记录（`at` / `ms` / `text`，最新在前）；`write_lock` 串行化记录/清空与写盘；`display_time` / `display_duration` 纯函数格式化 |
+| `src/storage.rs` | `data_dir()` = `%APPDATA%\BBVoxi`；`temp_path()` = `{stem}.{pid}.tmp`；`atomic_write()` 写入 + `sync_all` + `rename`，失败清理临时文件；配置/统计/历史/日志共用 |
+
+### 14.3 统计口径与界面
+
+- **只统计正式使用**：`session::run_session` 在 `test == false`、未取消、无中途失败、最终文本非空且 `deliver_result` 交付后，记录：
+  - `recorded = recording_start.elapsed()`（从「请说话」计时起点到松手/结束那一刻，不含等结果时间）；
+  - `shared.stats().record(recorded, char_count)`，其中 `char_count = text.chars().count()`（标点算 1 个）；
+  - `shared.history().record(history::now_local_timestamp(), recorded, text.clone())`；随后 `shared.repaint()`。
+- 统计时长按毫秒存、界面按整分钟向下取整（`stats_minutes = total_ms / 60000`）；条数每次 +1；字数累加。
+- 顶部统计胶囊：高 32px、圆角 16、内边距 11、徽章 22px、标签 12px、数字 14.5px（叠画 0.35px 加粗）；第一段淡珊瑚麦克风徽章 + `时长 Nmin ｜ 条数 N`，第二段蓝紫 T 徽章 + `识别 N`；状态胶囊同步 32px 高 / 13px 字 / 8px 圆点；头部间距 10px，副标题只保留 `按住 <快捷键> 说话`。
+
+### 14.4 历史记录界面
+
+- 位于「语音服务」页个人词典下方；单行紧凑：`时钟 + 时间 + 耗时 + 单行省略正文 + 48×22 复制按钮`（去掉「转写结果」标签，复制按钮在局部 scope 把 `interact_size.y` 压到 22）。
+- 列表高度 `(ui.available_height() - 14).max(120)`，自动填满页面剩余高度；记录多时滚动条按需出现；复制走 `clipboard::write_text_verified` 并回读核对；清空先弹 Modal 确认。
+- 时间显示当天 `HH:MM:SS`、今年更早 `MM-DD HH:MM`、跨年 `YYYY-MM-DD HH:MM`；耗时不足 1 分钟 `0.8s`，更长 `X分YY秒`。
+
+### 14.5 托盘与审查修复
+
+- 托盘图标使用 `with_menu_on_left_click(false)`：左键松开（或左键双击）直接打开设置窗并置前；右键只弹菜单；左键按下时不触发。纯函数 `tray_click_opens_settings` 有单测。
+- 全量审查修复：历史并发写盘顺序错乱（`write_lock`）、共享配置被整份覆盖冲掉未保存配置（`patch_shared_cfg` 只改对应字段）、三处重复原子写盘合并到 `storage.rs` 且失败清理临时文件、隐藏后残留清空确认框（`dismiss_transient_dialogs`）、锁中毒静默跳过、悬浮条圆角区域失败漏释放 GDI 句柄、删除多余包装 `end_orphaned_hold`、`text_width` 复用 `measure_font`、修正测试注释。
+- 依赖检查：18 个直接依赖与 windows 12 个特性全部在用；`clippy --all-targets` 零警告。
+
+### 14.6 测试与产物（v1.6.2）
+
+- 单元测试 **328 通过 / 0 失败 / 8 ignored**（较 1.6.1 增加 26 条：统计 4、历史 8、存储 2、界面与托盘等 12）。
+- `cargo clippy --all-targets` 零警告；`cargo build --release` 成功（rustc 1.97.1 / cargo 1.97.1）。
+- 发布产物：`dist\BBVoxi-1.6.2.exe`，9,049,600 字节，SHA-256 `6CFF06E17B0FCE518AD87FE93039ADE54300929C5A268145542DB06AC237DA2A`。
+- 详见 [统计与历史记录实现报告-v1.6.2.md](./统计与历史记录实现报告-v1.6.2.md) 与 [RELEASE_v1.6.2.md](./RELEASE_v1.6.2.md)。

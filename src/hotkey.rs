@@ -644,12 +644,6 @@ pub fn spawn(
     Ok(())
 }
 
-/// 把"还按着的那次 hold"收掉：交给 [`reset_hold`]（它同时负责清干净四个字段
-/// 和"真的发一个 Stop"）。
-fn end_orphaned_hold(ctx: &HookCtx) {
-    reset_hold(ctx);
-}
-
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let Some(ctx) = CTX.get() else {
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
@@ -712,7 +706,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         // ——松开的是 Win 时那一支会直接 return，收尾就被跳过了，而默认组合
         // 就是 Ctrl+Win，先松 Win 再松 Ctrl 太常见了。
         if ctx.armed.load(Ordering::Relaxed) {
-            end_orphaned_hold(ctx);
+            reset_hold(ctx);
         }
         if classify_modifier(vk) == Some(ModKind::Win) {
             // 捕捉期间 Win 的按下和松开**一律吞掉**（不管当前快捷键里有没有它）。

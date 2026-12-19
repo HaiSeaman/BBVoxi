@@ -9,6 +9,8 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::asr::AsrClient;
 use crate::config::Config;
+use crate::history::{self, History};
+use crate::stats::Stats;
 use crate::{audio, clipboard, log, typer};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,16 +85,49 @@ pub struct Shared {
     level: Arc<AtomicU32>,
     /// 是否正在录音的原子镜像：给键盘钩子判断「按 Esc 要不要取消」用（钩子里不能抢锁）
     recording_flag: Arc<AtomicBool>,
+    /// 使用统计（累计时长/条数/字数），正式识别成功时由会话线程累加
+    stats: Stats,
+    /// 识别历史记录（时间/耗时/文字），正式识别成功时由会话线程追加
+    history: History,
 }
 
 impl Shared {
+    /// 只带内存统计/历史的实例（单测用：不读也不写主人真实的 stats.json、history.json）
+    #[cfg(test)]
     pub fn new(ctx: egui::Context) -> Self {
+        Self::with_storage(ctx, Stats::memory(), History::memory())
+    }
+
+    /// 正式运行用的实例：统计与历史各自从配置目录加载并持久化
+    pub fn with_storage(ctx: egui::Context, stats: Stats, history: History) -> Self {
         Self {
             inner: Mutex::new(Snapshot::default()),
             ctx,
             level: Arc::new(AtomicU32::new(0f32.to_bits())),
             recording_flag: Arc::new(AtomicBool::new(false)),
+            stats,
+            history,
         }
+    }
+
+    /// 使用统计（界面读右上角数字、会话线程记账都走它）
+    pub fn stats(&self) -> &Stats {
+        &self.stats
+    }
+
+    /// 识别历史（设置页「历史记录」列表读它，识别成功时会话线程往里写）
+    pub fn history(&self) -> &History {
+        &self.history
+    }
+
+    /// 右上角要显示的三项数字：(累计毫秒, 条数, 字数)
+    pub fn stats_summary(&self) -> (u64, u64, u64) {
+        self.stats.summary()
+    }
+
+    /// 只请求重绘：统计/历史由会话线程更新，界面靠这一下立刻刷新
+    pub fn repaint(&self) {
+        self.ctx.request_repaint();
     }
 
     /// 实时音量发布位置（交给 `audio::start` 写）
@@ -396,7 +431,8 @@ async fn run_session(
 
     // 界面上的计时也从这个时刻起算，和上面那 5 秒同一个起跑线：
     // 否则测试窗口会显示"录音中 00:07"却只录了 5 秒，看着像坏了。
-    shared.update(|s| s.started = Some(Instant::now()));
+    let recording_start = Instant::now();
+    shared.update(|s| s.started = Some(recording_start));
 
     // 会话是不是中途失败的。**失败不能直接 return** —— 那会跳过"给服务端发结束
     // 指令、松手后等最终结果的窗口、发关闭帧"三件事，而服务端很可能已经把主人
@@ -488,6 +524,10 @@ async fn run_session(
             } => break,
         }
     }
+
+    // 本次实际录音时长：在松手/结束时立刻量好。后面发结束指令、等识别结果
+    // 的时间不算「使用语音时长」（只统计真正按住说话的这段时间）。
+    let recorded = recording_start.elapsed();
 
     // 用户取消：立刻收工，不进正常收尾（不取结果、不写剪贴板、不报错）。
     // 已经实时打进去的预览文字要退格删掉，否则屏幕上会留下半句话。
@@ -765,7 +805,8 @@ async fn run_session(
         discard_tail_commands(rx, shared);
         return;
     }
-    log::log(format!("识别完成（{} 字）", text.chars().count()));
+    let char_count = text.chars().count();
+    log::log(format!("识别完成（{char_count} 字）"));
 
     if test {
         // 测试模式：结果只回显在设置窗里。既不能注入（会打进设置窗背后的程序），
@@ -800,6 +841,14 @@ async fn run_session(
         // 注入失败：错误照报，但结果已经放进剪贴板了（理由同上）
         Delivery::Failed(message) => shared.fail(message),
     }
+    // 记账：只统计正式使用的成功识别（测试识别、Esc 取消、中途失败的会话
+    // 都在前面提前返回了，走不到这里）。放在交付之后写盘：既不耽误文字立刻
+    // 打进光标处，又保证哪怕注入失败（结果已在剪贴板/「最近识别」里）也算数。
+    shared.stats().record(recorded, char_count);
+    shared
+        .history()
+        .record(history::now_local_timestamp(), recorded, text.clone());
+    shared.repaint();
     // 函数结束前的最后一道清队列：发关闭帧、交付文字的那几秒里主人又按下的快捷键，
     // 同样不能被 worker 当成一次新会话（见 `discard_tail_commands`）。
     discard_tail_commands(rx, shared);

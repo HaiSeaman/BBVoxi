@@ -49,12 +49,7 @@ static LAST_ROTATE_FAIL: AtomicU64 = AtomicU64::new(0);
 const ROTATE_BACKOFF_MS: u64 = 60_000;
 
 fn log_path() -> Option<PathBuf> {
-    Some(
-        dirs::config_dir()?
-            .join("BBVoxi")
-            .join("logs")
-            .join("bbvoxi.log"),
-    )
+    Some(crate::storage::data_dir()?.join("logs").join("bbvoxi.log"))
 }
 
 /// 在 `log()` 的任意出口（含提前 return）自动清掉重入标记
