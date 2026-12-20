@@ -33,6 +33,11 @@ pub fn releases_page() -> String {
     format!("https://github.com/{REPO}/releases/latest")
 }
 
+/// 项目主页（界面「项目地址」按钮用），与 `REPO` 保持同一来源
+pub fn project_url() -> String {
+    format!("https://github.com/{REPO}")
+}
+
 /// 查版本 / 建连的超时。国内直连 GitHub 实测 1.5~4 秒，这里留足余量。
 const TIMEOUT_CONNECT: Duration = Duration::from_secs(10);
 const TIMEOUT_QUERY: Duration = Duration::from_secs(20);
@@ -80,10 +85,26 @@ pub fn is_newer(current: &str, latest: &str) -> bool {
     let (Some(cur), Some(new)) = (parse_version(current), parse_version(latest)) else {
         return false;
     };
-    new > cur
+    compare_versions(&new, &cur) == std::cmp::Ordering::Greater
 }
 
-/// 解析成可比较的形式：`(各段数字, 是不是正式版)`。
+/// 预发布标识符的一段（语义化版本）：数字段按数值比，字母段按字典序比；
+/// 数字段永远低于字母段。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum PrePart {
+    Numeric(u64),
+    Text(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Version {
+    nums: Vec<u64>,
+    /// 预发布后缀（如 `rc.1`）；正式版为空
+    pre: Vec<PrePart>,
+    release: bool,
+}
+
+/// 解析成可比较的形式。
 ///
 /// 按语义化版本的规矩：
 /// - 段数不固定（`1.4` == `1.4.0` == `1.4.0.0`）：先按段取数字，再把**末尾的 0 去掉**，
@@ -95,16 +116,16 @@ pub fn is_newer(current: &str, latest: &str) -> bool {
 ///
 /// 以前只取前三段（`take(3)`），于是 `1.5.0.1` 会被当成 `1.5.0` —— 如果主人哪天
 /// 用四段版本号发版，更新会**永远说"已是最新"**，而界面上看不出任何异常。
-fn parse_version(text: &str) -> Option<(Vec<u64>, bool)> {
+fn parse_version(text: &str) -> Option<Version> {
     let text = text.trim();
     let text = text.strip_prefix('v').unwrap_or(text);
     if text.is_empty() {
         return None;
     }
     let text = text.split('+').next().unwrap_or(text);
-    let (core, is_release) = match text.split_once('-') {
-        Some((core, _)) => (core, false),
-        None => (text, true),
+    let (core, pre_text) = match text.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (text, None),
     };
     let mut nums: Vec<u64> = Vec::new();
     for part in core.split('.') {
@@ -118,7 +139,32 @@ fn parse_version(text: &str) -> Option<(Vec<u64>, bool)> {
     while nums.len() > 1 && nums.last() == Some(&0) {
         nums.pop();
     }
-    Some((nums, is_release))
+    let mut pre = Vec::new();
+    if let Some(pre_text) = pre_text {
+        for part in pre_text.split('.') {
+            if part.is_empty() {
+                return None;
+            }
+            match part.parse::<u64>() {
+                Ok(n) => pre.push(PrePart::Numeric(n)),
+                Err(_) => pre.push(PrePart::Text(part.to_ascii_lowercase())),
+            }
+        }
+    }
+    Some(Version {
+        nums,
+        pre,
+        release: pre_text.is_none(),
+    })
+}
+
+fn compare_versions(a: &Version, b: &Version) -> std::cmp::Ordering {
+    a.nums.cmp(&b.nums).then_with(|| match (a.release, b.release) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => a.pre.cmp(&b.pre),
+    })
 }
 
 /// 从 GitHub 的 `releases/latest` 返回体里取出我们要的东西。
@@ -455,14 +501,16 @@ pub fn install(downloaded: &Path) -> Result<()> {
     // 先留一份旧版本备份。`self_replace` 第一步就把当前 exe 改名让位，之后任何一步
     // 失败（小助手起不来、磁盘满、临时文件改名失败）它都**不会回滚** —— 原路径上
     // 会空着，主人关掉程序就找不到 BBVoxi.exe 了，只能重新去 GitHub 下载。
-    let backed_up = std::fs::copy(&exe, backup_path(&exe)).is_ok();
-    if !backed_up {
-        crate::log::log("更新前没能留下旧版本备份（目录可能只读），替换失败时无法自动回滚");
+    // 备份必须先完整写好再换名成 `.bak.exe`：直接 copy 到最终文件名时中途失败会留半截，
+    // 后面回滚会把坏备份盖回原路径。备份做不出来就中止更新，绝不冒险替换。
+    if let Err(e) = write_exe_backup(&exe) {
+        let _ = std::fs::remove_file(downloaded);
+        return Err(e.context("更新前备份旧版本失败，为安全起见没有替换程序"));
     }
 
     let outcome = self_replace::self_replace(downloaded)
         .context("替换程序文件失败（可能被杀软/别的程序占用，或目录没有写权限）");
-    if outcome.is_err() && backed_up && !exe.exists() {
+    if outcome.is_err() && !exe.exists() {
         restore_backup(&exe, "替换程序文件失败");
     }
     // 下载的那份**不管成没成都删掉**：成了的话内容已经拷进去了，留着只会让主人
@@ -475,6 +523,22 @@ pub fn install(downloaded: &Path) -> Result<()> {
 /// 旧版本备份的路径：与程序同目录的 `BBVoxi.bak.exe`
 fn backup_path(exe: &Path) -> PathBuf {
     exe.with_extension("bak.exe")
+}
+
+/// 把当前 exe 完整复制到同目录临时文件，再改名成正式备份；任何一步失败都清掉临时文件。
+fn write_exe_backup(exe: &Path) -> Result<PathBuf> {
+    let backup = backup_path(exe);
+    let tmp = backup.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp);
+    if let Err(e) = std::fs::copy(exe, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).context("复制旧版本到临时备份失败");
+    }
+    if let Err(e) = std::fs::rename(&tmp, &backup) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).context("备份文件改名失败");
+    }
+    Ok(backup)
 }
 
 /// 把备份的旧版本放回原路径（会覆盖掉装坏的新文件）。成功返回 true。
@@ -524,10 +588,25 @@ pub fn cleanup_stale_backup() {
 /// 发现新进程已经死了就把错误抛回去，让老进程继续好好活着。
 pub fn restart() -> Result<()> {
     let exe = std::env::current_exe().context("定位当前程序路径失败")?;
-    let mut child = std::process::Command::new(&exe)
+    let mut child = match std::process::Command::new(&exe)
         .args(["--updated", "--settings"])
         .spawn()
-        .context("启动新版本失败，请手动双击 BBVoxi.exe")?;
+    {
+        Ok(child) => child,
+        Err(e) => {
+            // 新文件根本起不来（损坏/被杀软拦截）：把旧版本放回原路径再报错，
+            // 否则主人下次双击原路径运行的是这个起不来的新文件。
+            let restored = restore_backup(&exe, &format!("新版本启动失败（{e}）"));
+            bail!(
+                "启动新版本失败（{e}）：{}",
+                if restored {
+                    "已把旧版本放回原路径，请手动双击 BBVoxi.exe"
+                } else {
+                    "请手动双击 BBVoxi.exe 试试"
+                }
+            )
+        }
+    };
     std::thread::sleep(RESTART_SMOKE_WAIT);
     match child.try_wait() {
         Ok(None) => {
@@ -548,7 +627,17 @@ pub fn restart() -> Result<()> {
                 }
             )
         }
-        Err(e) => bail!("无法确认新版本是否启动（{e}）：请手动双击 BBVoxi.exe 试试"),
+        Err(e) => {
+            let restored = restore_backup(&exe, &format!("无法确认新版本是否启动（{e}）"));
+            bail!(
+                "无法确认新版本是否启动（{e}）：{}",
+                if restored {
+                    "已把旧版本放回原路径，请手动双击 BBVoxi.exe"
+                } else {
+                    "请手动双击 BBVoxi.exe 试试"
+                }
+            )
+        }
     }
 }
 
@@ -586,6 +675,47 @@ mod tests {
         );
         assert!(!is_newer("1.4.0", ""), "空 tag 不能崩，也不能当成有更新");
         assert!(!is_newer("乱七八糟", "1.5.0"), "本机版本读不懂时同样不许动");
+    }
+
+    /// 同号预发布版要按语义化版本比较：rc.2 > rc.1、rc.10 > rc.2、beta < rc、rc < rc.1 < 正式版
+    #[test]
+    fn prerelease_identifiers_compare_in_semver_order() {
+        assert!(is_newer("1.5.0-rc.1", "1.5.0-rc.2"), "rc.2 应比 rc.1 新");
+        assert!(is_newer("1.5.0-rc.2", "1.5.0-rc.10"), "数字段按数值比：10 > 2");
+        assert!(!is_newer("1.5.0-rc.10", "1.5.0-rc.2"), "不能按字符串把 rc.2 判成更新");
+        assert!(is_newer("1.5.0-alpha", "1.5.0-beta"), "字母段按字典序");
+        assert!(is_newer("1.5.0-beta.1", "1.5.0-rc.1"), "beta 早于 rc");
+        assert!(is_newer("1.5.0-rc", "1.5.0-rc.1"), "同一前缀多一段更具体，排后面");
+        assert!(is_newer("1.5.0-rc.1", "1.5.0"), "同号正式版比预发布版新");
+        assert!(!is_newer("1.5.0", "1.5.0-rc.1"), "正式版不能被降级成同号预发布版");
+        assert!(!is_newer("1.5.0-rc.1+build5", "1.5.0-rc.1+build9"), "构建元数据不参与比较");
+    }
+
+    /// 更新前备份必须完整：先写临时文件再改名；失败时不留半截文件、旧备份不被破坏。
+    #[test]
+    fn exe_backup_is_complete_and_never_leaves_partial_target() {
+        let dir = std::env::temp_dir().join(format!("bbvoxi_backup_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("BBVoxi.exe");
+        std::fs::write(&exe, b"old-version-1").unwrap();
+        let backup = write_exe_backup(&exe).expect("首次备份应成功");
+        assert_eq!(backup, dir.join("BBVoxi.bak.exe"));
+        assert_eq!(std::fs::read(&backup).unwrap(), b"old-version-1");
+        assert!(!dir.join("BBVoxi.bak.tmp").exists(), "临时备份文件不能残留");
+
+        // 第二次备份要覆盖成最新完整副本，同样不留临时文件
+        std::fs::write(&exe, b"old-version-2").unwrap();
+        let backup2 = write_exe_backup(&exe).expect("再次备份应成功");
+        assert_eq!(backup2, backup);
+        assert_eq!(std::fs::read(&backup).unwrap(), b"old-version-2");
+        assert!(!dir.join("BBVoxi.bak.tmp").exists());
+
+        // 源文件不存在：返回错误且不产生半截备份/临时文件
+        let missing = dir.join("missing.exe");
+        assert!(write_exe_backup(&missing).is_err());
+        assert!(!dir.join("missing.bak.exe").exists());
+        assert!(!dir.join("missing.bak.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 解析 GitHub 的真实返回结构（字段名照抄线上，指纹也是 1.4.0 的真实值）

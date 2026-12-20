@@ -48,6 +48,23 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// 给已存在但读不出来/解析失败的数据文件留一份不覆盖旧备份的副本（`.json.bad`、`.json.bad.2`…）。
+pub fn backup_bad_file(path: &Path) -> std::io::Result<PathBuf> {
+    let first = path.with_extension("json.bad");
+    let mut backup = first.clone();
+    if backup.exists() {
+        for n in 2..=9999u32 {
+            let candidate = path.with_extension(format!("json.bad.{n}"));
+            if !candidate.exists() {
+                backup = candidate;
+                break;
+            }
+        }
+    }
+    std::fs::copy(path, &backup)?;
+    Ok(backup)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

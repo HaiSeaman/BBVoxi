@@ -362,6 +362,12 @@ struct HookCtx {
     /// 已被收编进本次「按住说话」的 Win 键（0 = 没有）：组合凑齐了，
     /// 它就是这次快捷键的一部分，松开照吞、绝不补发（补发就等于弹开始菜单）。
     session_win: AtomicU32,
+    /// 已经作为 Win+X 补发给系统、但物理键还按着的 Win 键码（0 = 没有）：
+    /// 它的长按自动重复只许吞掉，松手必须放行（让系统抬起补发的那次 Win↓）。
+    replayed_win: AtomicU32,
+    /// 已经作为 Win+X 补发给系统、但物理键还按着的主键码（0 = 没有）；
+    /// 自动重复同样吞掉、松手放行以抬起注入的主键↓。
+    replayed_vk: AtomicU32,
 }
 
 static CTX: OnceLock<HookCtx> = OnceLock::new();
@@ -399,6 +405,8 @@ fn reset_hold(ctx: &HookCtx) {
     ctx.held_vk.store(0, Ordering::Relaxed);
     ctx.pending_win.store(0, Ordering::Relaxed);
     ctx.session_win.store(0, Ordering::Relaxed);
+    ctx.replayed_win.store(0, Ordering::Relaxed);
+    ctx.replayed_vk.store(0, Ordering::Relaxed);
     if was_armed {
         // 无界通道、发送不阻塞，在钩子回调里发是安全的（和发 Trigger 同一套规矩）
         let _ = ctx.tx.send(Cmd::Stop);
@@ -500,11 +508,15 @@ enum ReplayJob {
         scan: u16,
         extended: bool,
     },
+    /// 物理键在补发执行前就松开了：按同一队列顺序排在 WinThenKey 之后补抬注入键
+    ReleaseKey { vk: u32, scan: u16, extended: bool },
 }
 
 /// 补发通道。由 [`spawn`] 建立；钩子回调只往里塞任务（`std::sync::mpsc` 的
 /// `send` 不阻塞，回调里用它是安全的）。
 static REPLAY_TX: OnceLock<std::sync::mpsc::Sender<ReplayJob>> = OnceLock::new();
+/// 是否有 Win+主键 的「按下补发」还没执行完（用于拦住提前到达的物理松开，按队列顺序补抬）。
+static REPLAY_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// 钩子上报的扩展键标记（`KBDLLHOOKSTRUCT.flags`）
 const LLKHF_EXTENDED: u32 = 0x01;
@@ -537,7 +549,14 @@ fn replay_worker(rx: std::sync::mpsc::Receiver<ReplayJob>) {
                 scan,
                 extended,
             } => crate::injector::win_then_key(win, vk, scan, extended),
+            ReplayJob::ReleaseKey { vk, scan, extended } => {
+                crate::injector::release_key(vk, scan, extended)
+            }
         };
+        if matches!(job, ReplayJob::WinThenKey { .. }) {
+            // 无论本次注入成败，按下补发这一步已经结束；迟到/提前的松开由 ReleaseKey 善后。
+            REPLAY_PENDING.store(false, Ordering::Release);
+        }
         if let Err(e) = outcome {
             crate::log::log(format!(
                 "Win 键补发失败（{job:?}）：{e:#} —— 前台若是管理员权限窗口，注入会被系统\
@@ -595,6 +614,8 @@ pub fn spawn(
             held_vk: AtomicU32::new(0),
             pending_win: AtomicU32::new(0),
             session_win: AtomicU32::new(0),
+            replayed_win: AtomicU32::new(0),
+            replayed_vk: AtomicU32::new(0),
         })
         .is_err()
     {
@@ -685,6 +706,8 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         // 这时要保留钩子自己的记账，否则「先 Win 后 Ctrl」会被校准坏。
         if ctx.pending_win.load(Ordering::Relaxed) != 0
             || ctx.session_win.load(Ordering::Relaxed) != 0
+            || ctx.replayed_win.load(Ordering::Relaxed) != 0
+            || ctx.replayed_vk.load(Ordering::Relaxed) != 0
         {
             physical.win = true;
         }
@@ -717,6 +740,8 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             // 留着的记账会在捕捉结束后拿着一次早已过期的 Win 去补发。
             ctx.pending_win.store(0, Ordering::Relaxed);
             ctx.session_win.store(0, Ordering::Relaxed);
+            ctx.replayed_win.store(0, Ordering::Relaxed);
+            ctx.replayed_vk.store(0, Ordering::Relaxed);
             return LRESULT(1);
         }
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
@@ -761,12 +786,22 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             held_vk: ctx.held_vk.load(Ordering::Relaxed),
             pending_win: ctx.pending_win.load(Ordering::Relaxed),
             session_win: ctx.session_win.load(Ordering::Relaxed),
+            replayed_win: ctx.replayed_win.load(Ordering::Relaxed),
+            replayed_vk: ctx.replayed_vk.load(Ordering::Relaxed),
         };
         let decision = decide(current(), mods, vk, down, hold);
+        // Win+X 的补发按下还在队列里/执行中，物理松开就先到了：不能直接放行（那样系统先
+        // 收到抬起、后收到注入的按下，键会卡住），而是吞掉原始松开、把抬起排到同一队列后面。
+        let releasing_injected = !down
+            && vk != 0
+            && (hold.replayed_win == vk || hold.replayed_vk == vk)
+            && REPLAY_PENDING.load(Ordering::Acquire);
         ctx.armed.store(decision.armed, Ordering::Relaxed);
         ctx.held_vk.store(decision.held_vk, Ordering::Relaxed);
         ctx.pending_win.store(decision.pending_win, Ordering::Relaxed);
         ctx.session_win.store(decision.session_win, Ordering::Relaxed);
+        ctx.replayed_win.store(decision.replayed_win, Ordering::Relaxed);
+        ctx.replayed_vk.store(decision.replayed_vk, Ordering::Relaxed);
 
         // 还账：Win 的按下被我们接管了，主人真正想干的那件事交给**补发线程**去做
         // （见 `ReplayJob` 与 `replay_worker`）。
@@ -778,10 +813,30 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         // 注入出来的事件被这个钩子重新收到时，看到的已经是落定的状态。
         if let Some(job) = replay_job(decision.replay, vk, kb.flags.0, kb.scanCode as u16) {
             if let Some(tx) = REPLAY_TX.get() {
+                let is_win_then_key = matches!(job, ReplayJob::WinThenKey { .. });
+                if is_win_then_key {
+                    REPLAY_PENDING.store(true, Ordering::Release);
+                }
                 // `std::sync::mpsc::Sender::send` 不阻塞（无界队列），回调里用它是安全的
-                let _ = tx.send(job);
+                if tx.send(job).is_err() && is_win_then_key {
+                    REPLAY_PENDING.store(false, Ordering::Release);
+                }
             }
         }
+        let swallow_replayed_release = if releasing_injected {
+            REPLAY_TX
+                .get()
+                .is_some_and(|tx| {
+                    tx.send(ReplayJob::ReleaseKey {
+                        vk,
+                        scan: kb.scanCode as u16,
+                        extended: kb.flags.0 & LLKHF_EXTENDED != 0,
+                    })
+                    .is_ok()
+                })
+        } else {
+            false
+        };
 
         match decision.trigger {
             Some(Trigger::Start) => {
@@ -796,7 +851,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             }
             None => {}
         }
-        if decision.swallow {
+        if decision.swallow || swallow_replayed_release {
             return LRESULT(1);
         }
     }
@@ -953,6 +1008,10 @@ pub struct Hold {
     pub pending_win: u32,
     /// 已被收编进本次「按住说话」的 Win 键（0 = 没有）：松开照吞、不补发
     pub session_win: u32,
+    /// 已经作为 Win+X 补发给系统、物理键还按着的 Win 键（0 = 没有）
+    pub replayed_win: u32,
+    /// 已经作为 Win+X 补发给系统、物理键还按着的主键（0 = 没有）
+    pub replayed_vk: u32,
 }
 
 /// 需要钩子替主人补发的事件。
@@ -991,6 +1050,10 @@ pub struct Decision {
     pub pending_win: u32,
     /// 处理之后收编进本次按住的 Win 键（0 = 没有，见 [`Hold::session_win`]）
     pub session_win: u32,
+    /// 处理之后已补发且仍按着的 Win 键（0 = 没有，见 [`Hold::replayed_win`]）
+    pub replayed_win: u32,
+    /// 处理之后已补发且仍按着的主键（0 = 没有，见 [`Hold::replayed_vk`]）
+    pub replayed_vk: u32,
     /// 需要补发的事件（不补就等于把主人的 Win 按键吃掉了）
     pub replay: Replay,
 }
@@ -1012,6 +1075,8 @@ fn after_keyup(after: Hold, swallow: bool, trigger: Option<Trigger>, replay: Rep
         held_vk: after.held_vk,
         pending_win: after.pending_win,
         session_win: after.session_win,
+        replayed_win: after.replayed_win,
+        replayed_vk: after.replayed_vk,
         replay,
     }
 }
@@ -1045,6 +1110,16 @@ pub fn decide(hk: Hotkey, mods: Mods, vk: u32, down: bool, hold: Hold) -> Decisi
     let is_win = classify_modifier(vk) == Some(ModKind::Win);
 
     if down {
+        // Win+X 已经补发出去、物理 Win 还按着：之后的 Win keydown 只是系统自动重复，
+        // 吞掉即可 —— 不能再记成一次新的 pending/收编，否则松手会多弹开始菜单，
+        // 或把系统里那次补发的 Win↓ 的抬起吞掉，让 Win 永远卡在按下状态。
+        if owns_win && is_win && vk != 0 && hold.replayed_win == vk {
+            return keep(hold, true, Replay::None);
+        }
+        // Win+X 的主键补发后同理：自动重复继续吞，不能放出去多打字符或重复触发组合键。
+        if vk != 0 && hold.replayed_vk == vk {
+            return keep(hold, true, Replay::None);
+        }
         let hit = if hk.is_pure_modifiers() {
             is_modifier(vk) && mods_ok
         } else {
@@ -1074,6 +1149,8 @@ pub fn decide(hk: Hotkey, mods: Mods, vk: u32, down: bool, hold: Hold) -> Decisi
                 },
                 pending_win: 0,
                 session_win,
+                replayed_win: hold.replayed_win,
+                replayed_vk: hold.replayed_vk,
                 replay: Replay::None,
             };
         }
@@ -1117,6 +1194,8 @@ pub fn decide(hk: Hotkey, mods: Mods, vk: u32, down: bool, hold: Hold) -> Decisi
             return keep(
                 Hold {
                     pending_win: 0,
+                    replayed_win: hold.pending_win,
+                    replayed_vk: vk,
                     ..hold
                 },
                 true,
@@ -1137,6 +1216,13 @@ pub fn decide(hk: Hotkey, mods: Mods, vk: u32, down: bool, hold: Hold) -> Decisi
     }
     if vk != 0 && hold.session_win == vk {
         after.session_win = 0;
+    }
+    // 已补发 Win+X 的那次 Win：物理松开必须放行，系统才会抬起注入的 Win↓。
+    if vk != 0 && hold.replayed_win == vk {
+        after.replayed_win = 0;
+    }
+    if vk != 0 && hold.replayed_vk == vk {
+        after.replayed_vk = 0;
     }
 
     // 单独一次 Win 的按下被我们接管了，现在主人松开了它 —— 他就是想打开开始菜单
@@ -1213,6 +1299,8 @@ mod tests {
             held_vk: AtomicU32::new(0x5B),
             pending_win: AtomicU32::new(0),
             session_win: AtomicU32::new(0x5B),
+            replayed_win: AtomicU32::new(0x5B),
+            replayed_vk: AtomicU32::new(0x45),
         };
 
         reset_hold(&ctx);
@@ -1220,6 +1308,8 @@ mod tests {
         assert!(!ctx.armed.load(Ordering::Relaxed));
         assert_eq!(ctx.held_vk.load(Ordering::Relaxed), 0);
         assert_eq!(ctx.session_win.load(Ordering::Relaxed), 0);
+        assert_eq!(ctx.replayed_win.load(Ordering::Relaxed), 0);
+        assert_eq!(ctx.replayed_vk.load(Ordering::Relaxed), 0);
         assert!(
             matches!(rx.try_recv(), Ok(Cmd::Stop)),
             "刚才确实在录音，必须补一个 Stop，否则麦克风停不下来"
@@ -1244,6 +1334,8 @@ mod tests {
             held_vk: AtomicU32::new(0),
             pending_win: AtomicU32::new(0),
             session_win: AtomicU32::new(0),
+            replayed_win: AtomicU32::new(0),
+            replayed_vk: AtomicU32::new(0),
         };
 
         reset_hold(&ctx);
@@ -1502,6 +1594,8 @@ mod tests {
             held_vk: d.held_vk,
             pending_win: d.pending_win,
             session_win: d.session_win,
+            replayed_win: d.replayed_win,
+            replayed_vk: d.replayed_vk,
         }
     }
 
@@ -1666,6 +1760,82 @@ mod tests {
         let win_up = decide(hk, NONE, 0x5B, false, next(e_up));
         assert!(!win_up.swallow, "外壳看过完整的 Win 按键，松开必须放行");
         assert_eq!(win_up.replay, Replay::None, "再补发一次就会多弹开始菜单");
+    }
+
+    /// 回归：Win+E 补发后继续按住 Win，自动重复不能被当成新的 Win 按下；
+    /// 物理松开 Win 必须放行（抬起注入的 Win↓）且不再补发开始菜单。
+    #[test]
+    fn win_repeat_after_combo_replay_never_leaks_or_sticks_win() {
+        let hk = parse("ctrl+win").unwrap();
+        let down = decide(hk, WIN_ONLY, 0x5B, true, idle());
+        let key = decide(hk, WIN_ONLY, 0x45, true, next(down));
+        assert_eq!(key.replay, Replay::WinThenCurrentKey(0x5B));
+        assert_eq!(key.replayed_win, 0x5B, "补发后要记住物理 Win 还按着");
+
+        // 继续按住 Win：系统自动重复多帧
+        let mut hold = next(key);
+        for _ in 0..5 {
+            let rep = decide(hk, WIN_ONLY, 0x5B, true, hold);
+            assert!(rep.swallow, "已补发 Win 的自动重复要继续吞掉");
+            assert_eq!(rep.pending_win, 0, "自动重复不能重新攒一笔 Win 账");
+            assert_eq!(rep.session_win, 0, "不能把已补发的 Win 收编成按住状态");
+            assert_eq!(rep.replayed_win, 0x5B, "仍要记得物理 Win 按着");
+            assert_eq!(rep.replay, Replay::None, "自动重复绝不能再次补发");
+            assert_eq!(rep.trigger, None);
+            hold = next(rep);
+        }
+
+        // 直接松开 Win：放行给系统抬起注入的 Win↓，不补发 WinPress（不会弹开始菜单）
+        let up = decide(hk, NONE, 0x5B, false, hold);
+        assert!(!up.swallow, "补发的 Win↓ 必须靠这次放行的 keyup 抬起来");
+        assert_eq!(up.replay, Replay::None, "多补一次 Win 按键会凭空弹开始菜单");
+        assert_eq!(up.replayed_win, 0, "松手后清账");
+        assert_eq!(up.trigger, None);
+
+        // 另一种后续：自动重复之后又按下 Ctrl 凑成快捷键，松 Win 仍必须放行
+        let ctrl = decide(hk, CTRL_WIN, 0xA2, true, hold);
+        assert_eq!(ctrl.trigger, Some(Trigger::Start));
+        assert_eq!(
+            ctrl.session_win, 0,
+            "已补发的 Win 不能收编（收编会让它的 keyup 被吞、系统里 Win 卡住）"
+        );
+        let ctrl_up = decide(hk, WIN_ONLY, 0xA2, false, next(ctrl));
+        assert_eq!(ctrl_up.trigger, Some(Trigger::Stop));
+        let win_up = decide(hk, NONE, 0x5B, false, next(ctrl_up));
+        assert!(!win_up.swallow, "Win 的物理松开必须放行，否则注入的 Win↓ 卡住");
+        assert_eq!(win_up.replay, Replay::None);
+        assert_eq!(win_up.replayed_win, 0);
+    }
+
+    /// 回归：Win+E 补发后继续按住 E，主键的自动重复也要吞掉；
+    /// 松开 E 必须放行（抬起注入的 E↓）并清账，先松 Win 再松 E 顺序同样成立。
+    #[test]
+    fn replayed_main_key_repeat_is_swallowed_and_keyup_passes() {
+        let hk = parse("ctrl+win").unwrap();
+        let win = decide(hk, WIN_ONLY, 0x5B, true, idle());
+        let key = decide(hk, WIN_ONLY, 0x45, true, next(win));
+        assert_eq!(key.replay, Replay::WinThenCurrentKey(0x5B));
+        assert_eq!(key.replayed_vk, 0x45, "要记住被补发的主键 E");
+
+        let mut hold = next(key);
+        for _ in 0..4 {
+            let rep = decide(hk, WIN_ONLY, 0x45, true, hold);
+            assert!(rep.swallow, "补发主键的自动重复要继续吞掉，不能多打 e");
+            assert_eq!(rep.trigger, None);
+            assert_eq!(rep.replay, Replay::None);
+            assert_eq!(rep.replayed_vk, 0x45);
+            hold = next(rep);
+        }
+        // 先松 Win：Win 抬起放行并清 replayed_win，E 的记录还在
+        let win_up = decide(hk, NONE, 0x5B, false, hold);
+        assert!(!win_up.swallow);
+        assert_eq!(win_up.replayed_win, 0);
+        assert_eq!(win_up.replayed_vk, 0x45);
+        // 再松 E：放行以抬起注入的 E↓，清账
+        let e_up = decide(hk, NONE, 0x45, false, next(win_up));
+        assert!(!e_up.swallow, "E 的物理松开必须放行，否则注入的 E↓ 卡住");
+        assert_eq!(e_up.replayed_vk, 0);
+        assert_eq!(e_up.replay, Replay::None);
     }
 
     /// 长按 Win 的自动重复不能把记账冲掉：松开时仍要补发一次完整的 Win 按键

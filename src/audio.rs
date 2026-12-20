@@ -135,8 +135,10 @@ impl Capture {
     /// 它比直接 `drop(capture)` 好：`rx` 仍留在调用方手里，缓冲里已录下的帧
     /// 还能读完，不会把尾巴（往往正是主人松手前的那几个字）一起丢掉。
     pub fn stop(&self) {
-        self.stopped.store(true, Ordering::Release);
-        self.level.store(0f32.to_bits(), Ordering::Release);
+        // 顺序一致：避免「回调刚写完旧 RMS、此时读到的 stopped 还是旧值」与
+        // 「停止线程清 0」交错后，旧 RMS 又落到 0 之后（见 `push_checked`）。
+        self.stopped.store(true, Ordering::SeqCst);
+        self.level.store(0f32.to_bits(), Ordering::SeqCst);
     }
 
     /// 残留尾帧补发完了吗（见 `Feed::push` 开头）。
@@ -160,8 +162,7 @@ impl Drop for Capture {
     /// 轮询、麦克风一直被占着（Windows 的"正在使用麦克风"一直亮）到进程结束。
     /// 这一行把"忘了 stop"这条路整个收掉。
     fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Release);
-        self.level.store(0f32.to_bits(), Ordering::Release);
+        self.stop();
     }
 }
 
@@ -492,21 +493,22 @@ impl LevelMeter {
         self.count += 1;
         if self.count >= self.need {
             let rms = (self.sum_sq / self.count as f32).sqrt();
-            self.out.store(rms.to_bits(), Ordering::Relaxed);
+            self.out.store(rms.to_bits(), Ordering::SeqCst);
             self.sum_sq = 0.0;
             self.count = 0;
         }
     }
 
     /// 采集线程用：发布前后都检查停止标志，堵住「刚判完没停、stop 随即清零、
-    /// 回调又把旧 RMS 写回去」的交错；Release/Acquire 保证看到停止就一定能清回 0。
+    /// 回调又把旧 RMS 写回去」的交错；四处都用顺序一致（SeqCst），
+    /// 连写缓冲导致的「旧 RMS 晚于清零落地」也能封死。
     fn push_checked(&mut self, sample: f32, stopped: &AtomicBool) {
-        if stopped.load(Ordering::Acquire) {
+        if stopped.load(Ordering::SeqCst) {
             return;
         }
         self.push(sample);
-        if stopped.load(Ordering::Acquire) {
-            self.out.store(0f32.to_bits(), Ordering::Release);
+        if stopped.load(Ordering::SeqCst) {
+            self.out.store(0f32.to_bits(), Ordering::SeqCst);
         }
     }
 }

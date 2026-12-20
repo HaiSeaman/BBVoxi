@@ -695,6 +695,10 @@ impl eframe::App for App {
                 log::log("更新重启被拦下：等待期间又开始了录音或识别");
                 self.show_settings(ctx);
                 self.settings.warn_restart_busy();
+            } else if self.settings.has_unsaved_changes() {
+                log::log("更新重启被拦下：等待期间又产生了未保存的改动");
+                self.show_settings(ctx);
+                self.settings.warn_restart_unsaved();
             } else {
                 log::log("更新完成，退出本进程交给新版本");
                 self.tray = None;
@@ -744,6 +748,10 @@ impl eframe::App for App {
                     log::log("托盘退出被拦下：正在录音或识别");
                     self.show_settings(ctx);
                     self.settings.warn_busy_before_quit();
+                } else if self.settings.update_in_progress() {
+                    log::log("托盘退出被拦下：更新正在下载/安装/重启");
+                    self.show_settings(ctx);
+                    self.settings.warn_update_before_quit();
                 } else if self.settings.has_unsaved_changes() {
                     log::log("托盘退出被拦下：设置里有未保存的改动");
                     self.show_settings(ctx);

@@ -888,3 +888,28 @@ HMAC-SHA1 签名；而 **腾讯云 TokenHub 大模型服务平台**的语音识�
 - 全量测试：**372 条中 363 通过 / 0 失败 / 9 ignored**（8 条原真机/联网手动项 + 1 条新增隐藏窗口毛玻璃集成测试；后者已单独 `--ignored` 跑通）。
 - `cargo clippy --all-targets -- -D warnings` 零警告；`cargo build --release` 成功（rustc 1.97.1）。
 - 发布产物：`dist\BBVoxi-1.6.6.exe`，9,204,224 字节，SHA-256 `78043C256E8B9D104521AC3D20F5BEEA1C6B9A2042DB6E7273348CEC2471CF1D`。
+
+---
+
+## 十七、v1.6.7 补充：上下双向音量竖条、玻璃外观恢复与全量审查优化（2026-12-21，当前实现）
+
+### 17.1 模型相关结论：ASR 参数、模型、地址、鉴权均未改变
+
+- 千问、豆包、腾讯云的接口地址、默认模型、请求参数与开关判定本版没有变化；配置版本仍为 `3`，无新增/修改配置字段。
+- 与语音模型链路相关的唯一安全收紧：`src/config.rs` 的 `credentials_ready()` 对千问只接受 `wss://`，拒绝明文 `ws://`（避免 `Authorization: Bearer <API Key>` 明文传输）；测试 `endpoint_validation_catches_typos_before_recording` 已补 `ws://example.com/ws` 必须判定未配置的断言。
+- 其余 ASR/会话修复见实现报告：`asr/doubao.rs` 空定稿快照可撤回旧文字、整段 `result.text` 作为定稿快照替换；`session.rs` 收尾全阶段响应当前队列里的 Cancel、服务端 done 后不发尾音频、失败会话识别文字写入历史；`audio.rs` 电平原子操作顺序一致、`Capture::Drop` 复用 `stop()`。
+- 悬浮条/界面/更新/数据安全变动与本模块的语音模型开关参数无关，不改变任何模型能力判定。
+
+### 17.2 本版实现摘要
+
+- **悬浮条音符**（`src/overlay.rs`）：删除 `dy` 上下位移与横向行波，改为固定钟形权重 `[0.32,0.50,0.66,0.80,0.91,0.98,1.00,…]` 的上下双向圆头胶囊竖条；静止 4.1px 小圆点，满声中心 24/25/26px（小/中/大）、两端约 10.5~11px，宽 4.1px 固定不重叠；`LEVEL_ATTACK_SECS=0.035` / `LEVEL_RELEASE_SECS=0.170` 指数平滑，约 60fps 重绘；连接/识别/淡出静止圆点。
+- **外观恢复**：毛玻璃 `#D0DAEB` 82% 不透明 + 磨砂强度 5.0；四层虹彩原光晕、圆点柔光 0.55px/58、计时数字与冒号两笔底影全部恢复；色值未改。
+- **全量审查修复**：更新前备份原子化（失败中止替换）、语义化预发布版本比较、更新中拦截托盘退出、统计/历史坏文件先备份 `.bad`（失败不落盘）、历史写盘失败提示、失败会话写历史、千问只认 `wss://`、Win+键补发 FIFO 补抬、主键自动重复吞掉、标签组字前缀保留、粘贴前缀拼接、测试识别对比度修复。
+- **精简**：删除 `Metrics.tracking`、重复静音公式/兜底 RGB 重复、测试专用 helper 的 `#[allow(dead_code)]`、重复 `.gitignore` 规则、两张无引用 v1.0 旧截图与空 `.screenshots`；19 个直接依赖全部在用无增删。
+
+### 17.3 测试与产物（v1.6.7）
+
+- 全量测试：**386 通过 / 0 失败 / 9 ignored**（隐藏窗口毛玻璃测试单独 `--ignored` 通过）。
+- `cargo clippy --all-targets -- -D warnings` 零警告；`cargo build --release` 成功（Rust 1.97.1）。
+- 发布产物：`dist\BBVoxi-1.6.7.exe`，9,220,096 字节，SHA-256 `f9543152fe06e08a5e563bdc6be8702003733a38e41909af0e9df67f445f8334`。
+- 开发文档：新增 [RELEASE_v1.6.7.md](./RELEASE_v1.6.7.md)、[v1.6.7-版本简介.md](./v1.6.7-版本简介.md)、[GITHUB发布文案-v1.6.7.md](./GITHUB发布文案-v1.6.7.md)、[GITHUB_RELEASE_v1.6.7_EN.md](./GITHUB_RELEASE_v1.6.7_EN.md)、[悬浮条音符柱与全量审查优化实现报告-v1.6.7.md](./悬浮条音符柱与全量审查优化实现报告-v1.6.7.md)；同步 README 与版本历史。

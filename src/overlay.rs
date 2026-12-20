@@ -3,8 +3,9 @@
 //!
 //! 设计取舍（为什么这样做）：
 //! - **固定区域、绝不抖动**：宽高与各段尺寸按档位写死（左留白 18 → 波形 80~84
-//!   → 间距 14 → 时间 52~54 → 右留白 18）；音量只让圆点整体轻微放大/变亮，
-//!   不改变容器宽度，也不会推动右侧时间。
+//!   → 间距 14 → 时间 52~54 → 右留白 18）；音量只驱动圆点从中心向上、向下对称
+//!   拉长成圆头竖条（两头小、中间最大），圆心始终在水平中线上不动；不改变圆点
+//!   间距、容器宽度，也不会推动右侧时间。
 //! - **真毛玻璃铺在独立下层窗口**：Windows 10 的系统模糊不服从圆角窗口区域，
 //!   直接给前景 OpenGL 窗口加模糊会露出方角。这里用独立的无重定向表面弹出窗口
 //!   （`WS_EX_NOREDIRECTIONBITMAP`，不接收鼠标），由 Haze 用系统合成器的
@@ -15,14 +16,14 @@
 //!   裁剪后的开源圆体 M PLUS Rounded 1c ExtraBold（数字与冒号，约 3KB，SIL OFL 1.1），
 //!   五段粉彩从粉→奶黄→薄荷→天蓝→淡紫，冒号是两颗圆点，并垫不到 1px 的深蓝柔影，
 //!   保证在浅玻璃上仍看得清。坐标吸附到物理像素，Per-Monitor V2 DPI 实时矢量绘制。
-//! - **只有波形和时间**：没有状态文字、关闭按钮、麦克风图标；连接中/识别中圆点
-//!   轻微呼吸，识别完成直接隐藏，Esc 取消 0.18 秒快速淡出（只淡前景的圆点与计时，
+//! - **只有波形和时间**：没有状态文字、关闭按钮、麦克风图标；连接中/识别中保持
+//!   安静小圆点，识别完成直接隐藏，Esc 取消 0.18 秒快速淡出（只淡前景的圆点与计时，
 //!   不淡玻璃本身，保持原有淡出节奏）。
 //! - **收尾帧不留空**：视口窗口要等主窗口注销后才会销毁（最多 100ms），这期间继续画
 //!   上一帧；玻璃下层窗口与前景同帧收尾，前景清屏保持全透明，不铺黑底也不留白块。
 //! - **音量来自音频回调**：`audio::start` 在原有回调里顺手算 RMS 写进原子值，
-//!   这里只做取值、平滑和绘制，不加锁、不做 FFT、不改音频采集链路；圆点在不同
-//!   音量下保持同样的圆形，只整体微调直径与明暗。
+//!   这里只做取值、平滑和绘制，不加锁、不做 FFT、不改音频采集链路；圆点静止时
+//!   是一排小圆点，说话时按真实音量与固定钟形权重从中心上下双向拉长、快起慢落。
 //! - **不抢焦点**：视口初始不激活 + 鼠标点击穿透（锁定/识别中/淡出）+ Win32 补上
 //!   `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`；下层玻璃窗口同样不激活、不进任务栏、
 //!   并且始终鼠标穿透。
@@ -69,8 +70,6 @@ pub struct Metrics {
     pub timer_w: f32,
     /// 计时数字字号（16~18）
     pub font: f32,
-    /// 计时数字字距（0.5~1px）
-    pub tracking: f32,
     /// 胶囊圆角半径（恒等于高度的一半）
     pub radius: f32,
 }
@@ -94,7 +93,6 @@ pub fn metrics(size: OverlaySize) -> Metrics {
         gap,
         timer_w,
         font,
-        tracking: 0.5,
         radius: h / 2.0,
     }
 }
@@ -128,11 +126,15 @@ fn layout(m: &Metrics) -> Layout {
 /// 波形圆点根数（参考图固定 13 个圆点，左右对称）
 const BAR_COUNT: usize = 13;
 
-/// 圆点基准直径（参考图 45px / 10.3 倍 ≈ 4.3px；随音量只做整体轻微缩放）
+/// 圆点基准直径 = 静止圆点直径 = 竖条固定宽度（4.1px）；说话时只沿竖直方向拉长。
 const DOT_D: f32 = 4.1;
 
 /// 圆点间距（按圆心距算 6px，满足 5~6px；13 个点总宽 3.8+12×6=75.8 ≤ 80）
 const DOT_PITCH: f32 = 6.0;
+
+/// 圆点/竖条边缘的粉彩柔光：外扩 0.55px、低透明度
+const DOT_GLOW: f32 = 0.55;
+const DOT_GLOW_ALPHA: f32 = 58.0;
 
 /// Esc 取消后快速淡出的时长（秒）
 const FADE_SECS: f32 = 0.18;
@@ -146,7 +148,8 @@ const GLASS_BLUR_PX: f32 = 5.0;
 
 /// 系统毛玻璃不可用时，前景自绘的浅冰青乳白兜底底（接近参考图平均底色）。
 fn glass_fallback_color() -> Color32 {
-    Color32::from_rgba_unmultiplied(0xD0, 0xDA, 0xEB, 232)
+    let [r, g, b] = GLASS_TINT_RGB;
+    Color32::from_rgba_unmultiplied(r, g, b, 232)
 }
 
 /// 波形圆点的几何参数
@@ -155,6 +158,8 @@ struct WaveGeom {
     center_x: f32,
     dot_d: f32,
     pitch: f32,
+    /// 满音量时正中间竖条的最大高度（档位越高胶囊越高，留白各边 8px）
+    max_height: f32,
 }
 
 fn wave_geom(l: &Layout) -> WaveGeom {
@@ -162,43 +167,36 @@ fn wave_geom(l: &Layout) -> WaveGeom {
         center_x: l.wave_center_x,
         dot_d: DOT_D,
         pitch: DOT_PITCH,
+        max_height: (l.capsule.height() - 16.0).max(DOT_D),
     }
 }
 
-/// 一个圆点在这一帧的形态：始终是圆形，`dy` 是相对水平中线的上下跳动（负数向上）。
+/// 一个圆点/竖条在这一帧的形态：圆心钉在水平中线，宽度固定，只有高度随声音上下对称变化。
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct DotPose {
-    diameter: f32,
-    dy: f32,
+    height: f32,
 }
 
+/// 13 颗圆点固定的音量权重：左右对称、两头小中间大，正中间浮动最大。
+/// 说话时整排按同一实时音量上下双向拉长，但各点按权重高矮不同（不是行波、不轮流变化）。
+const BAR_WEIGHTS: [f32; BAR_COUNT] = [
+    0.32, 0.50, 0.66, 0.80, 0.91, 0.98, 1.00, 0.98, 0.91, 0.80, 0.66, 0.50, 0.32,
+];
+
 /// 第 `i` 个圆点的动态形态。
-/// - 录音中：真实音量越大，圆点上下跳动越大、直径变化越大、亮度越高；
-///   两路不同速度的行波（约 2.1Hz + 3.3Hz）叠加，跟真实音量一起「震」起来。
-///   静音时回到一条平线附近（只保留极轻的余动）。
-/// - 连接中/识别中/淡出：缓慢呼吸并轻微上下浮动，保持圆点形状。
-fn wave_dot_pose(g: &WaveGeom, i: usize, level: f32, view: View, phase: f32) -> DotPose {
-    let u = i as f32 / (BAR_COUNT - 1) as f32;
-    let fi = i as f32;
-    // 中间圆点动得略大、两端略收，整排像一条有弹性的音频波浪
-    // sin(π) 在 f32 里会带极小负数，直接 powf(0.8) 会变 NaN，必须先夹回非负
-    let env = 0.45 + 0.55 * (std::f32::consts::PI * u).sin().max(0.0).powf(0.8);
+/// - 录音中：中心始终钉在水平中线上，高度 = 静止直径 + 最大可增长量 × 固定权重 × 音量；
+///   从圆点向上、向下同时等量拉长（宽度不变），声音越大越长，静音时回到小圆点。
+/// - 连接中/识别中/淡出：保持同样大小的安静小圆点，不做假动画。
+fn wave_dot_pose(g: &WaveGeom, i: usize, level: f32, view: View) -> DotPose {
     match view {
         View::Recording { .. } => {
             let energy = (level * 1.35).clamp(0.0, 1.0);
-            // 主波 + 快速小波：比原来的单一缩放明显得多；安静时自动收住，不做假动画
-            let ripple = 0.72 * (phase * 13.0 - fi * 0.78).sin()
-                + 0.28 * (phase * 21.0 + fi * 1.17).sin();
-            let dy = env * energy * 5.8 * ripple;
-            let beat = 0.5 + 0.5 * (phase * 15.0 - fi * 0.82 + 0.8).sin();
-            let diameter = g.dot_d * (0.86 + 0.16 * energy + 0.27 * energy * env * beat);
-            DotPose { diameter, dy }
+            let weight = BAR_WEIGHTS[i.min(BAR_COUNT - 1)];
+            let height = g.dot_d + (g.max_height - g.dot_d) * weight * energy;
+            DotPose { height }
         }
         View::Connecting | View::Recognizing { .. } | View::Fading { .. } => {
-            let breathe = 0.5 + 0.5 * (phase * 4.5 - fi * 0.55).sin();
-            let diameter = g.dot_d * (0.93 + 0.11 * env * breathe);
-            let dy = env * (0.20 + 0.65 * breathe) * 0.55 * (phase * 3.1 - fi * 0.48).sin();
-            DotPose { diameter, dy }
+            DotPose { height: g.dot_d }
         }
     }
 }
@@ -220,6 +218,22 @@ const DOT_COLORS: [(u8, u8, u8); BAR_COUNT] = [
     (198, 166, 255),
     (222, 162, 255),
 ];
+
+/// 音量包络平滑时间常数（秒）：快起慢落——有声音迅速拉长，声音变小后平滑回落。
+const LEVEL_ATTACK_SECS: f32 = 0.035;
+const LEVEL_RELEASE_SECS: f32 = 0.170;
+
+/// 对真实音量做帧率无关的指数平滑：上升用短时间常数（约 35ms），下降用长时间常数（约 170ms）。
+fn smooth_level(current: f32, target: f32, dt: f32) -> f32 {
+    let tau = if target > current {
+        LEVEL_ATTACK_SECS
+    } else {
+        LEVEL_RELEASE_SECS
+    };
+    let dt = dt.clamp(0.0, 0.1);
+    let alpha = 1.0 - (-dt / tau).exp();
+    current + (target - current) * alpha
+}
 
 /// 把原始 RMS（0~1）映射成适合绘制的 0~1 音量。
 ///
@@ -996,10 +1010,12 @@ impl OverlayBridge {
         if st.saw_recognizing {
             st.saw_recognizing = false;
         }
-        // 2) 录音/连接中直接被取消（Esc）：快速淡出，不闪亮
+        // 2) 确认是 Esc 取消才快速淡出；正常快速完成/出错直接隐藏，别误判成取消
         if st.saw_recording {
             st.saw_recording = false;
-            st.fading = Some(Instant::now());
+            if self.shared.take_cancelled() {
+                st.fading = Some(Instant::now());
+            }
         }
         if let Some(t0) = st.fading {
             let t = t0.elapsed().as_secs_f32();
@@ -1151,7 +1167,7 @@ impl OverlayBridge {
         let win_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(m.w, m.h));
         let painter = ui.painter().with_clip_rect(win_rect);
 
-        // —— 音量平滑与动画相位 ——
+        // —— 音量平滑与动画相位（快起慢落：声音一来迅速长高，静下来平滑缩回）——
         let now = Instant::now();
         let (mut level, mut phase, dt) = {
             let st = self.ui.lock().unwrap_or_else(|e| e.into_inner());
@@ -1162,12 +1178,7 @@ impl OverlayBridge {
             (st.level, st.phase, dt)
         };
         let target = normalize_level(self.shared.level_now());
-        let k = if target > level {
-            (dt * 36.0).min(1.0)
-        } else {
-            (dt * 12.0).min(1.0)
-        };
-        level += (target - level) * k;
+        level = smooth_level(level, target, dt);
         phase = (phase + dt) % 1000.0;
         {
             let mut st = self.ui.lock().unwrap_or_else(|e| e.into_inner());
@@ -1242,7 +1253,7 @@ impl OverlayBridge {
             }
         }
 
-        // 录音中约 60fps 重绘（让音量驱动的跳动更跟手），其余状态 30fps；
+        // 录音中约 60fps 重绘（让音量驱动的尺寸起伏更顺滑），其余状态 30fps；
         // 只在悬浮条存活期间有开销，收尾帧不主动请求重绘。
         if !closing {
             let frame_ms = if matches!(res.view, View::Recording { .. }) {
@@ -1277,11 +1288,11 @@ impl Resolved {
 /// 悬浮条当前要画的画面（由会话状态决定）
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum View {
-    /// 已按下、麦克风还没启动：00:00 + 柔和呼吸波
+    /// 已按下、麦克风还没启动：00:00 + 安静小圆点
     Connecting,
-    /// 录音中：真实音量驱动的粉彩波形 + 实时计时
+    /// 录音中：真实音量驱动的粉彩音符竖条（上下双向拉长）+ 实时计时
     Recording { elapsed: Duration },
-    /// 松手等识别结果：计时冻结 + 柔和呼吸波
+    /// 松手等识别结果：计时冻结 + 安静小圆点
     Recognizing { elapsed: Duration },
     /// Esc 取消后的快速淡出
     Fading { elapsed: Duration },
@@ -1319,39 +1330,30 @@ const COLON_EXTRA_EM: f32 = 0.54;
 const COLON_DOT_R_EM: f32 = 0.088;
 const COLON_DOT_GAP_EM: f32 = 0.188;
 
-/// 中间音频波形：13 个同样形状的圆点，颜色照参考图实测渐变；音量只让圆点整体
-/// 微微变大变亮，静音压暗，不再拉成长短不一的柱子。
-fn draw_wave(
-    painter: &egui::Painter,
-    l: &Layout,
-    level: f32,
-    phase: f32,
-    view: View,
-) {
+/// 中间音频波形：13 颗圆点的颜色保持参考图实测马卡龙渐变；圆心水平排在中线上不动，
+/// 宽度固定 4.1px、高度随音量上下对称拉长成圆头竖条（静音时高度=宽度即圆点）。
+fn draw_wave(painter: &egui::Painter, l: &Layout, level: f32, view: View, quiet: f32) {
     let g = wave_geom(l);
     let ppp = painter.pixels_per_point().max(0.5);
     let snap = |v: f32| (v * ppp).round() / ppp;
-    let quiet = if matches!(view, View::Recording { .. }) {
-        1.0 - (level / 0.12).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
     let dim = 1.0 - 0.38 * quiet;
     for (i, &(r, gr, b)) in DOT_COLORS.iter().enumerate() {
-        let pose = wave_dot_pose(&g, i, level, view, phase);
+        let pose = wave_dot_pose(&g, i, level, view);
         // 吸附到物理像素，高分屏下圆点边缘利落
-        let w = snap(pose.diameter).max(2.0 / ppp);
+        let w = snap(g.dot_d).max(2.0 / ppp);
+        let h = snap(pose.height).max(w);
         let cx = g.center_x + (i as f32 - (BAR_COUNT - 1) as f32 * 0.5) * g.pitch;
-        let center = Pos2::new(snap(cx), snap(l.cy + pose.dy));
-        // 参考图圆点边缘有一圈很轻的粉彩柔光，半径只多 0.55px，避免糊成光团
-        painter.circle_filled(
-            center,
-            w * 0.5 + 0.55,
-            Color32::from_rgba_unmultiplied(r, gr, b, (58.0 * dim).round() as u8),
+        // 圆心 Y 永远钉在中线上：以中心为基准向上下同时等量伸展
+        let center = Pos2::new(snap(cx), snap(l.cy));
+        // 255 会被渲染器自动夹到短边的一半：高度=宽度时是正圆，长高后是上下圆头的竖条
+        painter.rect_filled(
+            Rect::from_center_size(center, Vec2::new(w + 2.0 * DOT_GLOW, h + 2.0 * DOT_GLOW)),
+            CornerRadius::same(255),
+            Color32::from_rgba_unmultiplied(r, gr, b, (DOT_GLOW_ALPHA * dim).round() as u8),
         );
-        painter.circle_filled(
-            center,
-            w * 0.5,
+        painter.rect_filled(
+            Rect::from_center_size(center, Vec2::new(w, h)),
+            CornerRadius::same(255),
             Color32::from_rgba_unmultiplied(r, gr, b, (255.0 * dim).round() as u8),
         );
     }
@@ -1431,11 +1433,7 @@ fn draw_timer(
         for sign in [-1.0_f32, 1.0] {
             let p = Pos2::new(snap(cc.x), snap(cc.y + sign * gap));
             for (dx, dy) in [(0.0, 0.75), (0.45, 0.30)] {
-                painter.circle_filled(
-                    p + Vec2::new(dx, dy),
-                    radius + 0.25,
-                    shadow_color,
-                );
+                painter.circle_filled(p + Vec2::new(dx, dy), radius + 0.25, shadow_color);
             }
             painter.circle_filled(
                 p,
@@ -1713,7 +1711,7 @@ fn draw_pill(
         0.0
     };
 
-    draw_wave(&fg, &l, level, phase, view);
+    draw_wave(&fg, &l, level, view, quiet);
     draw_timer(&fg, m, l.timer_center, view.elapsed(), quiet);
 }
 
@@ -1767,7 +1765,6 @@ mod tests {
             assert!((80.0..=84.0).contains(&x.wave_w), "波形容器固定宽 80~84");
             assert!((50.0..=54.0).contains(&x.timer_w), "时间容器固定宽 50~54");
             assert!((16.0..=18.0).contains(&x.font), "计时字号 16~18");
-            assert!((0.5..=1.0).contains(&x.tracking), "字距 0.5~1px");
             assert!((x.radius - x.h / 2.0).abs() < 1e-3, "全圆角 = 高度的一半");
             assert!(
                 (x.w - (x.pad * 2.0 + x.wave_w + x.gap + x.timer_w)).abs() < 1e-3,
@@ -1836,12 +1833,12 @@ mod tests {
         }
     }
 
-    /// 新底色按参考图：冰白青乳雾 `#D0DAEB`、82% 不透明、轻磨砂；三档都为半高全圆头。
+    /// 原来的浅色玻璃：冰白青乳雾 `#D0DAEB`、82% 不透明、磨砂强度 5.0；三档都为半高全圆头。
     #[test]
     fn glass_style_matches_light_icy_reference_and_full_round_ends() {
         assert_eq!(GLASS_TINT_RGB, [0xD0, 0xDA, 0xEB]);
-        assert!((GLASS_OPACITY - 0.82).abs() < 1e-6, "浅色乳雾底约 82% 不透明");
-        assert!((GLASS_BLUR_PX - 5.0).abs() < 1e-6, "轻磨砂强度应为 5");
+        assert!((GLASS_OPACITY - 0.82).abs() < 1e-6, "浅色乳雾底应为 82% 不透明");
+        assert!((GLASS_BLUR_PX - 5.0).abs() < 1e-6, "磨砂强度应为 5.0");
         let fallback = glass_fallback_color();
         let [r, g, b, a] = fallback.to_array();
         assert_eq!(a, 232, "兜底底 alpha=232（约 91% 不透明），保证没有毛玻璃时也是浅冰底");
@@ -1900,10 +1897,26 @@ mod tests {
         }
     }
 
-    /// 核心回归：录音中圆点必须随音量明显上下跳动、大小变化，安静时收住；
-    /// 仍保持圆形参考风格，不再出现“几乎不动”的摆设波形。
+    /// 权重：左右对称、中间最大、向两端严格递减，两头小中间大。
     #[test]
-    fn wave_dots_visibly_bounce_and_scale_with_volume() {
+    fn bar_weights_are_symmetric_with_largest_center() {
+        assert_eq!(BAR_WEIGHTS.len(), BAR_COUNT);
+        assert_eq!(BAR_WEIGHTS[6], 1.0, "正中间权重最大");
+        for i in 0..BAR_COUNT {
+            assert_eq!(BAR_WEIGHTS[i], BAR_WEIGHTS[BAR_COUNT - 1 - i], "权重左右对称");
+        }
+        for i in 0..BAR_COUNT / 2 {
+            assert!(
+                BAR_WEIGHTS[i] < BAR_WEIGHTS[i + 1],
+                "从中点向两端权重应严格递减：{BAR_WEIGHTS:?}"
+            );
+        }
+    }
+
+    /// 核心回归：圆点静止是 4.1px 小圆点；说话时按固定钟形权重从中心上下双向拉长，
+    /// 中间浮动最大（满声约 24~26px）、两头最小，声音越大越长，静音回到圆点。
+    #[test]
+    fn wave_capsules_grow_with_volume_and_bell_weights() {
         for size in all_sizes() {
             let m = metrics(size);
             let l = layout(&m);
@@ -1911,75 +1924,320 @@ mod tests {
             let rec = View::Recording {
                 elapsed: Duration::ZERO,
             };
-            let silent = wave_dot_pose(&g, 6, 0.0, rec, 0.0);
-            assert!((silent.diameter - g.dot_d * 0.86).abs() < 1e-4);
-            assert_eq!(silent.dy, 0.0, "{size:?} 无声时不应假装在震动");
-
-            let (mut dy_min, mut dy_max) = (f32::MAX, f32::MIN);
-            let (mut d_min, mut d_max) = (f32::MAX, f32::MIN);
-            let mut phase = 0.0_f32;
-            while phase < std::f32::consts::TAU {
-                let p = wave_dot_pose(&g, 6, 1.0, rec, phase);
-                dy_min = dy_min.min(p.dy);
-                dy_max = dy_max.max(p.dy);
-                d_min = d_min.min(p.diameter);
-                d_max = d_max.max(p.diameter);
-                assert!(p.dy.abs() <= 6.0, "{size:?} 大声跳动不能越出胶囊");
-                assert!((3.4..=5.4).contains(&p.diameter), "{size:?} 圆点尺寸越界");
-                phase += 0.04;
-            }
             assert!(
-                dy_max - dy_min >= 7.0,
-                "{size:?} 最大声上下跳动峰峰值只有 {:.2}px，必须明显可见",
-                dy_max - dy_min
+                (g.max_height - (m.h - 16.0)).abs() < 1e-4,
+                "{size:?} 最大高度应留出上下各 8px 余量"
             );
             assert!(
-                d_max - d_min >= 0.8,
-                "{size:?} 最大声圆点大小变化只有 {:.2}px，大小变化要加大",
-                d_max - d_min
+                (24.0..=26.0).contains(&g.max_height),
+                "{size:?} 中间满声最大高度约 24~26px：{}",
+                g.max_height
             );
 
-            // 中等音量也要看得出来在动（约 3~4px 的上下摆幅）
-            let (mut mid_min, mut mid_max) = (f32::MAX, f32::MIN);
-            let mut phase = 0.0_f32;
-            while phase < std::f32::consts::TAU {
-                let p = wave_dot_pose(&g, 6, 0.5, rec, phase);
-                mid_min = mid_min.min(p.dy);
-                mid_max = mid_max.max(p.dy);
-                phase += 0.04;
-            }
-            assert!(
-                mid_max - mid_min >= 3.0,
-                "{size:?} 正常说话音量下摆动峰峰值只有 {:.2}px，太小",
-                mid_max - mid_min
-            );
-
-            // 同一帧里各圆点相位错开，形成波浪而不是整排一起上下弹
-            let a = wave_dot_pose(&g, 5, 0.8, rec, 0.7);
-            let b = wave_dot_pose(&g, 6, 0.8, rec, 0.7);
-            assert!((a.dy - b.dy).abs() > 0.15, "{size:?} 相邻圆点应有相位差");
-
+            // 静音：全排同样大小的小圆点（高度=宽度），不做假动画
             for i in 0..BAR_COUNT {
-                let p = wave_dot_pose(&g, i, 0.7, rec, 0.33);
-                assert!(p.dy.is_finite() && p.diameter.is_finite());
-                assert!(p.dy.abs() <= 6.0 && (3.4..=5.4).contains(&p.diameter));
+                let p = wave_dot_pose(&g, i, 0.0, rec);
+                assert!(
+                    (p.height - g.dot_d).abs() < 1e-4,
+                    "{size:?} i={i} 静音应是 4.1px 小圆点，实际高度 {}",
+                    p.height
+                );
             }
 
-            let idle = View::Recognizing {
-                elapsed: Duration::from_secs(1),
-            };
-            let a = wave_dot_pose(&g, 6, 0.0, idle, 0.0);
-            let b = wave_dot_pose(&g, 6, 0.0, idle, 0.4);
-            assert!(
-                (a.diameter - b.diameter).abs() > 0.01,
-                "{size:?} 识别中圆点应随时间呼吸"
-            );
+            // 满音量：中间最高、两头最矮，且严格按权重分布
+            let full: Vec<f32> = (0..BAR_COUNT)
+                .map(|i| wave_dot_pose(&g, i, 1.0, rec).height)
+                .collect();
             for i in 0..BAR_COUNT {
-                let p = wave_dot_pose(&g, i, 0.0, idle, 0.4);
-                assert!(p.diameter >= g.dot_d * 0.93 && p.diameter <= g.dot_d * 1.04);
-                assert!(p.dy.abs() <= 0.5);
+                let want = g.dot_d + (g.max_height - g.dot_d) * BAR_WEIGHTS[i];
+                assert!(
+                    (full[i] - want).abs() < 1e-4,
+                    "{size:?} i={i} 高度 {} 不等于权重高度 {want}",
+                    full[i]
+                );
+            }
+            assert!((full[6] - g.max_height).abs() < 1e-4, "{size:?} 正中应长到最大高度");
+            assert!(
+                (full[0] - full[12]).abs() < 1e-4,
+                "{size:?} 两端高度必须对称"
+            );
+            assert!(
+                full[6] - full[0] >= 12.0,
+                "{size:?} 中间和两端的最大高度差只有 {:.2}px，中间必须明显更高",
+                full[6] - full[0]
+            );
+            assert!(
+                full[6] - g.dot_d >= 19.0,
+                "{size:?} 正中从静音到满声只长高 {:.2}px，浮动要更大",
+                full[6] - g.dot_d
+            );
+            assert!(
+                full[0] > g.dot_d + 5.0,
+                "{size:?} 两端也要随声音长高，不能完全不动"
+            );
+
+            // 每颗圆点都随真实音量增大而单调变高，范围不越界
+            for i in 0..BAR_COUNT {
+                let mut prev = 0.0_f32;
+                for level in [0.0_f32, 0.2, 0.4, 0.6, 0.8, 1.0] {
+                    let h = wave_dot_pose(&g, i, level, rec).height;
+                    assert!(h.is_finite());
+                    assert!(
+                        h >= prev - 1e-6,
+                        "{size:?} i={i} 音量变大高度反而变小：{prev} → {h}"
+                    );
+                    assert!(
+                        (g.dot_d - 1e-5..=g.max_height + 1e-4).contains(&h),
+                        "{size:?} i={i} level={level} 高度越界：{h}"
+                    );
+                    prev = h;
+                }
+            }
+
+            // 正常说话（音量映射 0.5）就已经有明显拉长：中间明显高出、两端明显更矮
+            let mid_center = wave_dot_pose(&g, 6, 0.5, rec).height;
+            let mid_end = wave_dot_pose(&g, 0, 0.5, rec).height;
+            assert!(
+                mid_center - g.dot_d >= 10.0,
+                "{size:?} 正常说话中间只长高 {:.2}px，太小",
+                mid_center - g.dot_d
+            );
+            assert!(
+                mid_center - mid_end >= 6.0,
+                "{size:?} 正常说话中间只比两端高 {:.2}px，不够中间大两头小",
+                mid_center - mid_end
+            );
+
+            // 连接中/识别中/淡出：保持同样大小的安静小圆点，不做假动画
+            for view in [
+                View::Connecting,
+                View::Recognizing {
+                    elapsed: Duration::from_secs(1),
+                },
+                View::Fading {
+                    elapsed: Duration::from_secs(1),
+                },
+            ] {
+                for i in 0..BAR_COUNT {
+                    let h = wave_dot_pose(&g, i, 1.0, view).height;
+                    assert!(
+                        (h - g.dot_d).abs() < 1e-4,
+                        "{size:?} {view:?} i={i} 非录音状态应保持安静小圆点"
+                    );
+                }
             }
         }
+    }
+
+    /// 平滑曲线：起得快、落得慢，回落过程清晰可见且最终落回静音；与帧率无关。
+    #[test]
+    fn level_smoothing_attacks_fast_and_releases_smoothly() {
+        let dt = 0.016_f32;
+        let up = smooth_level(0.0, 1.0, dt);
+        let down = 1.0 - smooth_level(1.0, 0.0, dt);
+        assert!(
+            up > down * 2.0,
+            "上升应明显快于回落：up={up} down={down}"
+        );
+        // 声音一来约 80ms（5 帧）内就应基本长到位
+        let mut level = 0.0_f32;
+        for _ in 0..5 {
+            level = smooth_level(level, 1.0, dt);
+        }
+        assert!(level > 0.85, "声音一来应快速拉长：{level}");
+        let peak = level;
+        // 声音停下约 160ms（10 帧）还在回落途中——肉眼能看到“回落”，不是瞬间塌掉
+        for _ in 0..10 {
+            level = smooth_level(level, 0.0, dt);
+        }
+        assert!(
+            level > peak * 0.25 && level < peak * 0.6,
+            "回落应平滑可见：{level}/{peak}"
+        );
+        // 静音足够久后落回小圆点
+        for _ in 0..50 {
+            level = smooth_level(level, 0.0, dt);
+        }
+        assert!(level < 0.01, "静音足够久后应落回小圆点：{level}");
+        assert!((smooth_level(0.42, 0.42, dt) - 0.42).abs() < 1e-5);
+        // 帧率无关：一个 32ms 步长 ≈ 两个 16ms 步长
+        let one = smooth_level(0.0, 1.0, 0.032);
+        let two = smooth_level(smooth_level(0.0, 1.0, 0.016), 1.0, 0.016);
+        assert!((one - two).abs() < 0.01, "平滑应与帧率无关：{one} vs {two}");
+    }
+
+    /// 边界回归：任何档位、音量下竖条都不能越出胶囊/固定波形容器、不能撞到右侧计时；
+    /// 宽度固定 4.1px 小于间距 6px，相邻不会重叠；高度始终不小于静止直径。
+    #[test]
+    fn wave_capsules_stay_inside_capsule_and_never_overlap() {
+        for size in all_sizes() {
+            let m = metrics(size);
+            let l = layout(&m);
+            let g = wave_geom(&l);
+            let rec = View::Recording {
+                elapsed: Duration::ZERO,
+            };
+            let wave_left = l.capsule.left() + m.pad;
+            let wave_right = wave_left + m.wave_w;
+            let timer_left = wave_right + m.gap;
+            let half_w = g.dot_d * 0.5 + DOT_GLOW;
+            assert!(
+                g.dot_d < g.pitch - 0.1,
+                "{size:?} 竖条宽度 {} 必须小于间距 {}，不能重叠",
+                g.dot_d,
+                g.pitch
+            );
+            for i in 0..BAR_COUNT {
+                let cx = g.center_x + (i as f32 - (BAR_COUNT - 1) as f32 * 0.5) * g.pitch;
+                for level in [0.0_f32, 0.2, 0.4, 0.6, 0.8, 1.0] {
+                    let p = wave_dot_pose(&g, i, level, rec);
+                    assert!(p.height >= g.dot_d - 1e-5, "{size:?} i={i} 高度不能小于圆点");
+                    let half_h = p.height * 0.5 + DOT_GLOW;
+                    assert!(
+                        l.cy - half_h >= l.capsule.top() + 2.0
+                            && l.cy + half_h <= l.capsule.bottom() - 2.0,
+                        "{size:?} i={i} level={level} 竖条越出胶囊上下边"
+                    );
+                    assert!(
+                        cx - half_w >= wave_left - 1e-3 && cx + half_w <= wave_right + 1e-3,
+                        "{size:?} i={i} 竖条越出固定波形容器"
+                    );
+                    assert!(
+                        cx + half_w < timer_left - 8.0,
+                        "{size:?} 竖条不能靠近/撞到右侧计时文字"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 真正画出来验证：所有竖条圆心 Y 完全相同、X 位置固定且宽度不变；
+    /// 静音是 4.1px 小圆点，有声音时高度上下对称增长（中心最高、两端最矮）。
+    #[test]
+    fn drawn_capsules_keep_centers_and_grow_vertically_both_directions() {
+        let ctx = test_ctx();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 200.0))),
+            ..Default::default()
+        };
+        let m = metrics(OverlaySize::Medium);
+        let l = layout(&m);
+        let g = wave_geom(&l);
+        let wave_left = m.pad;
+        let wave_right = m.pad + m.wave_w;
+        let mut xs_by_level: Vec<Vec<f32>> = Vec::new();
+
+        for level in [0.0_f32, 0.5, 1.0] {
+            let output = ctx.run_ui(input.clone(), |ui| {
+                draw_pill(
+                    ui.painter(),
+                    &m,
+                    level,
+                    1.3,
+                    View::Recording {
+                        elapsed: Duration::from_secs(1),
+                    },
+                    1.0,
+                    false,
+                );
+            });
+            // 波形容器里的矩形只有 13 颗圆点各自的柔光底 + 本体（计时冒号是圆形且在右侧）
+            let mut rects: Vec<Rect> = Vec::new();
+            for clipped in &output.shapes {
+                if let egui::Shape::Rect(r) = &clipped.shape {
+                    if r.rect.center().x >= wave_left && r.rect.center().x <= wave_right {
+                        assert_eq!(r.corner_radius, CornerRadius::same(255), "应是全圆头胶囊");
+                        rects.push(r.rect);
+                    }
+                }
+            }
+            assert_eq!(
+                rects.len(),
+                BAR_COUNT * 2,
+                "应画出 13 根竖条各自的光晕与本体（level={level}）"
+            );
+            // 本体比柔光底窄：按宽度选出 13 个本体
+            let body_w = rects
+                .iter()
+                .map(|r| r.width())
+                .fold(f32::MAX, f32::min);
+            let mut bodies: Vec<Rect> = rects
+                .iter()
+                .copied()
+                .filter(|r| (r.width() - body_w).abs() < 1e-3)
+                .collect();
+            assert_eq!(bodies.len(), BAR_COUNT, "应有 13 个本体（level={level}）");
+            bodies.sort_by(|a, b| a.center().x.total_cmp(&b.center().x));
+            let y0 = bodies[6].center().y;
+            for b in &bodies {
+                assert!(
+                    (b.center().y - y0).abs() < 1e-4,
+                    "所有竖条圆心必须钉在同一条水平中线上（level={level}）"
+                );
+                assert!(
+                    b.height() >= body_w - 1e-4,
+                    "高度不能小于宽度（level={level}）：{b:?}"
+                );
+                // 上下对称：圆心到上下边距离相等
+                assert!(
+                    ((b.center().y - b.top()) - (b.bottom() - b.center().y)).abs() < 1e-4,
+                    "必须以上下对称方式从中心伸展"
+                );
+            }
+            // 宽度固定、位置固定
+            let snapped_dot = (g.dot_d * ctx.pixels_per_point()).round() / ctx.pixels_per_point();
+            for b in &bodies {
+                assert!(
+                    (b.width() - snapped_dot).abs() < 1e-3,
+                    "竖条宽度必须固定为圆点直径：{} vs {snapped_dot}",
+                    b.width()
+                );
+            }
+            xs_by_level.push(bodies.iter().map(|b| b.center().x).collect());
+
+            if level == 0.0 {
+                for b in &bodies {
+                    assert!(
+                        (b.height() - b.width()).abs() < 1e-3,
+                        "静音时高度=宽度，是正圆点：{b:?}"
+                    );
+                }
+            } else if level == 1.0 {
+                let heights: Vec<f32> = bodies.iter().map(|b| b.height()).collect();
+                assert!(
+                    heights[6] > heights[0] + 10.0,
+                    "满声时中间应明显比两端高：{heights:?}"
+                );
+                assert!(
+                    (heights[0] - heights[12]).abs() < 1e-3,
+                    "两端高度应对称：{heights:?}"
+                );
+                assert!(heights[0] > body_w + 4.0, "两端也要明显长高：{heights:?}");
+                assert!(
+                    ((heights[6] - bodies[6].width()) * 0.5) >= 9.0,
+                    "正中应向上、向下各伸出至少约 9px：{heights:?}"
+                );
+                // 两端小、往中间逐个变高
+                for i in 0..BAR_COUNT / 2 {
+                    assert!(
+                        heights[i] <= heights[i + 1] + 0.6,
+                        "从中点向两端高度应递减：{heights:?}"
+                    );
+                }
+            }
+        }
+        // 不同音量下每颗圆点的水平位置完全不变
+        for pair in xs_by_level.windows(2) {
+            for (a, b) in pair[0].iter().zip(pair[1].iter()) {
+                assert!((a - b).abs() < 1e-3, "音量变化不能让竖条左右移动：{a} vs {b}");
+            }
+        }
+        let center = xs_by_level[0].iter().sum::<f32>() / BAR_COUNT as f32;
+        assert!(
+            (center - l.wave_center_x).abs() < 1e-3,
+            "整排必须保持水平居中：{center} vs {}",
+            l.wave_center_x
+        );
     }
 
     /// 圆点按参考图彩虹顺序，但整体更亮更鲜（13 个色标，不再灰蒙蒙）。
@@ -2142,7 +2400,7 @@ mod tests {
     }
 
     /// 参考图关键元素都要真实画出来：玻璃渐变 1 片 + 4 层虹彩边（都是渐变网格）、
-    /// 13 个圆点各 1 个光晕 + 1 个本体（圆形），计时为浅粉彩圆体文字，
+    /// 13 个圆点各 1 个光晕 + 1 个本体（全圆头圆角矩形，静音是圆、说话时拉长），计时为浅粉彩圆体文字，
     /// 且玻璃就绪时不再画整块不透明矩形。
     #[test]
     fn reference_look_has_gradient_rim_round_dots_and_round_timer() {
@@ -2168,6 +2426,7 @@ mod tests {
             });
             let mut meshes = 0;
             let mut circles = 0;
+            let mut dot_shapes = 0;
             let mut has_timer_color = false;
             let mut has_dot_color = false;
             let dot0 = Color32::from_rgba_unmultiplied(255, 168, 188, 255);
@@ -2177,17 +2436,25 @@ mod tests {
             for clipped in &output.shapes {
                 match &clipped.shape {
                     egui::Shape::Mesh(_) => meshes += 1,
-                    egui::Shape::Circle(c) => {
+                    egui::Shape::Circle(_) => {
                         circles += 1;
-                        if c.fill == dot0 {
-                            has_dot_color = true;
-                        }
                     }
                     egui::Shape::Rect(r) => {
                         assert!(
                             !(r.rect.width() >= 180.0 && r.rect.height() >= 40.0),
                             "{size:?} 真毛玻璃就绪时不应画整块不透明矩形"
                         );
+                        if r.rect.width() <= 8.0 {
+                            dot_shapes += 1;
+                            assert_eq!(
+                                r.corner_radius,
+                                CornerRadius::same(255),
+                                "{size:?} 圆点必须是全圆头圆角"
+                            );
+                            if r.fill == dot0 {
+                                has_dot_color = true;
+                            }
+                        }
                     }
                     egui::Shape::Text(t) => {
                         let colors: Vec<Color32> =
@@ -2218,8 +2485,12 @@ mod tests {
             }
             assert!(meshes >= 5, "{size:?} 应画出玻璃渐变 + 4 层虹彩边（实际 {meshes} 片网格）");
             assert!(
-                circles >= 32,
-                "{size:?} 应有 13 个圆点（光晕+本体 26 个圆）与冒号圆点（实际 {circles} 个圆）"
+                dot_shapes == BAR_COUNT * 2,
+                "{size:?} 应有 13 个圆点各 1 个光晕底 + 1 个本体（实际 {dot_shapes} 个）"
+            );
+            assert!(
+                circles == 6,
+                "{size:?} 冒号应有 2 颗圆点（各 2 层底影 + 本体，共 6 个圆，实际 {circles} 个）"
             );
             assert!(has_dot_color, "{size:?} 第一颗粉彩圆点的实测色没画出来");
             assert!(has_timer_color, "{size:?} 第一位的浅粉红计时数字没画出来");
@@ -2269,7 +2540,7 @@ mod tests {
         let m = metrics(OverlaySize::Medium);
         let backdrop = GlassBackdrop::new(&m).expect("隐藏窗口应能创建并附着圆角毛玻璃");
         assert!((backdrop.haze.style().radius - m.radius).abs() < 1e-6);
-        assert!((backdrop.haze.style().tint - 0.82).abs() < 1e-6);
+        assert!((backdrop.haze.style().tint - GLASS_OPACITY).abs() < 1e-6);
         assert!((backdrop.haze.style().strength - GLASS_BLUR_PX).abs() < 1e-6);
         assert_eq!(backdrop.haze.style().tint_color, GLASS_TINT_RGB);
         // 只检查窗口仍有效；不移动、不显示。
@@ -2334,6 +2605,46 @@ mod tests {
         );
     }
 
+    /// 回归：正常完成太快（悬浮条两次采样之间就结束了）或录音直接失败时，
+    /// 都不是 Esc 取消，必须直接隐藏，不能误播 0.18 秒取消淡出。
+    #[test]
+    fn fast_completion_or_failure_hides_without_fake_cancel_fade() {
+        let ctx = egui::Context::default();
+        let shared = Arc::new(Shared::new(ctx.clone()));
+        let bridge = OverlayBridge::new(shared.clone(), Arc::new(Mutex::new(Config::default())));
+        shared.update(|s| {
+            s.recording = true;
+            s.started = Some(Instant::now());
+        });
+        assert!(matches!(
+            bridge.resolve().expect("录音中应显示").view,
+            View::Recording { .. }
+        ));
+        // 没采样到 Recognizing 就直接结束（正常完成，没有取消标记）
+        shared.update(|s| s.recording = false);
+        assert!(
+            bridge.resolve().is_none(),
+            "非取消的快速完成应直接隐藏，不能被当成 Esc 取消"
+        );
+        assert!(bridge.ui.lock().unwrap().fading.is_none(), "不能误播取消淡出");
+
+        // 录音直接失败同样不是取消，直接隐藏
+        let shared2 = Arc::new(Shared::new(ctx));
+        let bridge2 =
+            OverlayBridge::new(shared2.clone(), Arc::new(Mutex::new(Config::default())));
+        shared2.update(|s| {
+            s.recording = true;
+            s.started = Some(Instant::now());
+        });
+        assert!(bridge2.resolve().is_some());
+        shared2.update(|s| {
+            s.recording = false;
+            s.error = Some("麦克风异常：设备被拔掉".into());
+        });
+        assert!(bridge2.resolve().is_none(), "失败结束应直接隐藏");
+        assert!(bridge2.ui.lock().unwrap().fading.is_none());
+    }
+
     /// 收尾帧（resolve 已返回 None、主窗口尚未注销视口）沿用上一帧前景，不再铺不透明黑底。
     /// 真毛玻璃下层由 `frame()` 与前景同帧释放；这里验证前景兜底底为浅冰青，并非空帧。
     #[test]
@@ -2365,13 +2676,19 @@ mod tests {
                             && t.galley.text().chars().all(|c| c.is_ascii_digit())
                 )
             });
-            let has_round_colon_or_dots = out
+            let has_dots = out
                 .shapes
                 .iter()
-                .filter(|cs| matches!(cs.shape, egui::Shape::Circle(_)))
+                .filter(|cs| {
+                    matches!(
+                        &cs.shape,
+                        egui::Shape::Rect(r)
+                            if r.rect.width() <= 8.0 && r.rect.height() <= 8.0
+                    )
+                })
                 .count()
-                >= 32;
-            has_digits && has_round_colon_or_dots
+                >= BAR_COUNT * 2;
+            has_digits && has_dots
         };
 
         // 第一帧：识别中，正常画出胶囊（paint 内部会记下最后一帧）
@@ -2412,7 +2729,8 @@ mod tests {
         assert!(matches!(r.view, View::Recording { .. }));
         assert_eq!(r.fade, 1.0);
 
-        // 直接取消（recording=false，没经过 recognizing）
+        // 直接取消（会话侧先标记取消，recording 随即变 false，没经过 recognizing）
+        shared.mark_cancelled();
         shared.update(|s| s.recording = false);
         let r = bridge.resolve().expect("取消后应先进入淡出");
         assert!(matches!(r.view, View::Fading { .. }), "Esc 取消应走淡出态");

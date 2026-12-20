@@ -71,22 +71,33 @@ impl History {
 
     /// 从指定文件加载（单独抽出来便于单测）
     pub fn load_from(path: PathBuf) -> Self {
-        let entries = match std::fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str::<Disk>(&text) {
-                Ok(disk) => disk.entries,
-                Err(e) => {
-                    crate::log::log(format!("历史记录格式不对，已按空历史启动：{e}"));
-                    Vec::new()
+        let backup_or_disable = |why: String| -> Option<PathBuf> {
+            match crate::storage::backup_bad_file(&path) {
+                Ok(backup) => {
+                    crate::log::log(format!(
+                        "历史记录无法使用（{why}）：原文件已另存为 {}，本次按空历史启动",
+                        backup.display()
+                    ));
+                    Some(path.clone())
                 }
-            },
-            // 第一次用还没有这个文件：正常，静默从空开始
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => {
-                crate::log::log(format!("读取历史记录失败，已按空历史启动：{e}"));
-                Vec::new()
+                Err(e) => {
+                    crate::log::log(format!(
+                        "历史记录无法使用（{why}），且另存备份失败（{e}）：本次不写盘，避免覆盖原文件"
+                    ));
+                    None
+                }
             }
         };
-        Self::from_entries(entries, Some(path))
+        let (entries, persist_path) = match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str::<Disk>(&text) {
+                Ok(disk) => (disk.entries, Some(path.clone())),
+                Err(e) => (Vec::new(), backup_or_disable(format!("格式不对：{e}"))),
+            },
+            // 第一次用还没有这个文件：正常，静默从空开始
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), Some(path.clone())),
+            Err(e) => (Vec::new(), backup_or_disable(format!("读取失败：{e}"))),
+        };
+        Self::from_entries(entries, persist_path)
     }
 
     /// 当前所有历史（最新在最前面）
@@ -98,9 +109,20 @@ impl History {
     }
 
     /// 记一条历史：插到最前面、超过上限就删最旧的，并立刻写盘
+    #[cfg(test)]
     pub fn record(&self, at: String, duration: Duration, text: String) {
+        let _ = self.record_checked(at, duration, text);
+    }
+
+    /// 同 [`Self::record`]，但把写盘失败如实返回给调用方（会话线程据此提示主人）。
+    pub fn record_checked(
+        &self,
+        at: String,
+        duration: Duration,
+        text: String,
+    ) -> Result<(), String> {
         if text.is_empty() {
-            return;
+            return Ok(());
         }
         let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
         // 整段「改内存 + 写盘」都串行，避免和清空交错后把旧记录写回磁盘
@@ -112,23 +134,32 @@ impl History {
             next.truncate(MAX_ENTRIES);
             *guard = Arc::new(next);
         }
-        self.persist();
+        self.persist()
     }
 
-    /// 清空全部历史并立刻写盘
-    pub fn clear(&self) {
+    /// 清空全部历史并立刻写盘。写盘失败时把内存恢复原状并返回错误，
+    /// 不能界面报“已清空”而磁盘上旧记录还在（重启又全回来）。
+    pub fn clear(&self) -> Result<(), String> {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        {
+        let old = {
             let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+            let old = guard.clone();
             *guard = Arc::new(Vec::new());
+            old
+        };
+        if let Err(e) = self.persist() {
+            let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+            *guard = old;
+            crate::log::log(format!("清空历史记录写盘失败，已保留内存中的原记录：{e}"));
+            return Err(e);
         }
-        self.persist();
+        Ok(())
     }
 
     /// 写盘（调用方必须持有 `write_lock`，保证磁盘顺序与内存一致）
-    fn persist(&self) {
+    fn persist(&self) -> Result<(), String> {
         let Some(path) = &self.path else {
-            return;
+            return Ok(());
         };
         let disk = Disk {
             entries: (*self.entries()).clone(),
@@ -137,13 +168,15 @@ impl History {
             Ok(j) => j,
             Err(e) => {
                 crate::log::log(format!("序列化历史记录失败：{e}"));
-                return;
+                return Err(format!("序列化历史记录失败：{e}"));
             }
         };
         if let Err(e) = crate::storage::atomic_write(path, json.as_bytes()) {
             // 写盘失败不能中断识别流程：内存里的历史照常更新，下次记录会再写
             crate::log::log(format!("保存历史记录失败（不影响识别）：{e}"));
+            return Err(format!("{e:#}"));
         }
+        Ok(())
     }
 }
 
@@ -268,7 +301,7 @@ mod tests {
         let list = reloaded.entries();
         assert_eq!(list.len(), 2, "重启后历史记录必须还在");
         assert_eq!(list[0].text, "世界");
-        reloaded.clear();
+        reloaded.clear().expect("清空写盘应成功");
         let after_clear = History::load_from(path.clone()).entries();
         assert!(after_clear.is_empty(), "清空后重启不能又冒出来");
         assert!(
@@ -289,6 +322,93 @@ mod tests {
             History::load_from(path.clone()).entries().is_empty(),
             "文件坏了要从空列表开始，不能报错退出"
         );
+        cleanup(&dir);
+    }
+
+    /// 清空时写盘失败：必须报错并把内存恢复原状，不能骗主人“已清空”。
+    #[test]
+    fn failed_clear_keeps_entries_in_memory_and_reports_error() {
+        let dir = test_dir("clear_fail");
+        let path = dir.join("history.json");
+        let history = History::load_from(path.clone());
+        history
+            .record_checked(
+                "2026-12-20 01:00:00".into(),
+                Duration::from_millis(500),
+                "不能丢的记录".into(),
+            )
+            .expect("首次写入应成功");
+        // 先正常写入，再把文件路径换成同名目录，之后的清空写盘必然失败
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        assert_eq!(history.entries().len(), 1);
+        assert!(
+            history.clear().is_err(),
+            "写盘失败必须把错误交给界面，绝不能报成功"
+        );
+        assert_eq!(
+            history.entries().len(),
+            1,
+            "写盘失败后内存里的旧记录要恢复，界面不能显示成已清空"
+        );
+        cleanup(&dir);
+    }
+
+    /// 已有历史文件损坏/读不出来：先另存 `.bad`，之后的新记录才能覆盖原路径，旧数据不丢。
+    #[test]
+    fn corrupt_history_is_backed_up_before_new_record() {
+        let dir = test_dir("corrupt_backup");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.json");
+        std::fs::write(&path, "不是 JSON 的历史").unwrap();
+        let history = History::load_from(path.clone());
+        assert!(history.entries().is_empty(), "坏文件按空历史启动");
+        let backup = path.with_extension("json.bad");
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            "不是 JSON 的历史",
+            "原文件必须先原样另存为 .bad"
+        );
+        history
+            .record_checked(
+                "2026-12-20 01:00:00".into(),
+                Duration::from_millis(500),
+                "新记录".into(),
+            )
+            .expect("备份完成后可以正常写新历史");
+        let reloaded = History::load_from(path);
+        assert_eq!(reloaded.entries().len(), 1);
+        assert_eq!(reloaded.entries()[0].text, "新记录");
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            "不是 JSON 的历史",
+            "新写入不能损坏 .bad 备份"
+        );
+        cleanup(&dir);
+    }
+
+    /// 写盘失败时 record_checked 必须把错误交给调用方（会话据此提示主人），不能假装保存成功。
+    #[test]
+    fn failed_record_reports_error() {
+        let dir = test_dir("record_fail");
+        let path = dir.join("history.json");
+        let history = History::load_from(path.clone());
+        history
+            .record_checked(
+                "2026-12-20 01:00:00".into(),
+                Duration::from_millis(500),
+                "第一条".into(),
+            )
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        let result = history.record_checked(
+            "2026-12-20 01:01:00".into(),
+            Duration::from_millis(500),
+            "第二条".into(),
+        );
+        assert!(result.is_err(), "写盘失败必须返回错误");
+        assert_eq!(history.entries()[0].text, "第二条", "内存里仍保留刚记的内容");
         cleanup(&dir);
     }
 
@@ -342,7 +462,7 @@ mod tests {
             let h = history.clone();
             threads.push(std::thread::spawn(move || {
                 for _ in 0..4 {
-                    h.clear();
+                    let _ = h.clear();
                     std::thread::yield_now();
                 }
             }));

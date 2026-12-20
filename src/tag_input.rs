@@ -56,6 +56,8 @@ pub struct DictionaryTagInput {
     pub input: String,
     /// 当前帧是否处于输入法组字（preedit）状态
     ime_composing: bool,
+    /// 开始组字前输入框里已经提交好的文字；取消组字时只恢复这一段，不能把前缀一起删掉
+    ime_prefix: Option<String>,
 }
 
 impl DictionaryTagInput {
@@ -71,6 +73,7 @@ impl DictionaryTagInput {
         self.tags.clear();
         self.input.clear();
         self.ime_composing = false;
+        self.ime_prefix = None;
         self.push_words(csv);
     }
 
@@ -129,7 +132,11 @@ impl DictionaryTagInput {
     pub fn cancel_composition(&mut self) {
         if self.ime_composing {
             self.ime_composing = false;
-            self.input.clear();
+            if let Some(prefix) = self.ime_prefix.take() {
+                self.input = prefix;
+            } else {
+                self.input.clear();
+            }
         }
     }
 
@@ -170,9 +177,20 @@ impl DictionaryTagInput {
                     if let egui::Event::Ime(ime) = ev {
                         match ime {
                             egui::ImeEvent::Preedit { text, .. } => {
-                                self.ime_composing = !text.is_empty();
+                                if text.is_empty() {
+                                    self.ime_composing = false;
+                                    self.ime_prefix = None;
+                                } else {
+                                    if !self.ime_composing {
+                                        self.ime_prefix = Some(self.input.clone());
+                                    }
+                                    self.ime_composing = true;
+                                }
                             }
-                            egui::ImeEvent::Commit(_) => self.ime_composing = false,
+                            egui::ImeEvent::Commit(_) => {
+                                self.ime_composing = false;
+                                self.ime_prefix = None;
+                            }
                             _ => {}
                         }
                     }
@@ -197,11 +215,13 @@ impl DictionaryTagInput {
             if pastes.iter().any(|p| has_separator(p)) {
                 ui.ctx()
                     .input_mut(|inp| inp.events.retain(|e| !matches!(e, egui::Event::Paste(_))));
-                let cur = std::mem::take(&mut self.input);
-                changed |= self.push_words(&cur);
+                // 输入框已有半截文字时，粘贴内容应接在它后面一起按分隔符切分，
+                // 不能把前缀先单独收成一个被拆开的标签。
+                let mut joined = std::mem::take(&mut self.input);
                 for p in &pastes {
-                    changed |= self.push_words(p);
+                    joined.push_str(p);
                 }
+                changed |= self.push_words(&joined);
             }
 
         }
@@ -229,6 +249,11 @@ impl DictionaryTagInput {
                             }
                         }
                         egui::Event::Text(t) if !t.is_empty() => typed_text = true,
+                        // 粘贴和输入法上屏也会往输入框里写字；同帧紧跟退格时不能误删上一个标签
+                        egui::Event::Paste(t) if !t.is_empty() => typed_text = true,
+                        egui::Event::Ime(egui::ImeEvent::Commit(t)) if !t.is_empty() => {
+                            typed_text = true;
+                        }
                         _ => {}
                     }
                 }
@@ -475,6 +500,7 @@ mod tests {
             tags: vec!["已有词".into()],
             input: "baokemeng".into(),
             ime_composing: true,
+            ..Default::default()
         };
         c.cancel_composition();
         assert!(!c.is_composing());
@@ -486,6 +512,22 @@ mod tests {
         c.input = "半截正常词".into();
         c.cancel_composition();
         assert_eq!(c.input, "半截正常词");
+    }
+
+    /// 回归：已提交前缀 + 输入法组字被打断时，只丢没上屏的拼音，已打好的前缀要保留。
+    #[test]
+    fn cancel_composition_keeps_committed_prefix() {
+        let mut c = DictionaryTagInput {
+            input: "已有".into(),
+            ..Default::default()
+        };
+        // 模拟开始组字：快照保存已提交前缀，随后组字原文被输入法写进 input
+        c.ime_prefix = Some(c.input.clone());
+        c.ime_composing = true;
+        c.input.push_str("pinyin");
+        c.cancel_composition();
+        assert!(!c.is_composing());
+        assert_eq!(c.input, "已有", "只应丢掉未上屏的拼音，保留已提交前缀");
     }
 
     /// 点击标签右侧的 `×` 要真的能删掉那个标签（自定义绘制的芯片也要能点）
@@ -675,5 +717,119 @@ mod tests {
             1.0,
         );
         assert_eq!(comp.tags.last().map(String::as_str), Some("敏感词"));
+    }
+
+    /// 回归：同一帧里粘贴/输入法上屏文字 + 退格，不能把上一个已有标签删掉。
+    #[test]
+    fn same_frame_paste_or_ime_commit_with_backspace_keeps_previous_tag() {
+        let ctx = egui::Context::default();
+        crate::ui::setup_style(&ctx);
+        let mut comp = DictionaryTagInput {
+            tags: vec!["已有词".into()],
+            ..Default::default()
+        };
+        fn run(
+            ctx: &egui::Context,
+            comp: &mut DictionaryTagInput,
+            focused_once: &mut bool,
+            events: Vec<egui::Event>,
+            time: f64,
+        ) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(520.0, 220.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                if !*focused_once {
+                    *focused_once = true;
+                    let id = DictionaryTagInput::widget_id(ui, "test");
+                    ui.ctx().memory_mut(|m| m.request_focus(id));
+                }
+                comp.ui(ui, "test", "输入", true);
+            });
+        }
+        let mut focused_once = false;
+        run(&ctx, &mut comp, &mut focused_once, vec![], 0.0);
+
+        // 同帧：粘贴普通文字（不含分隔符）+ 退格
+        let mut ev = vec![egui::Event::Paste("abc".into())];
+        ev.extend(key_events(egui::Key::Backspace));
+        run(&ctx, &mut comp, &mut focused_once, ev, 0.1);
+        assert_eq!(
+            comp.tags,
+            vec!["已有词"],
+            "粘贴文字并退格不能误删上一个已有标签"
+        );
+
+        // 同帧：输入法提交文字 + 退格
+        comp.input.clear();
+        let mut ev = vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: String::new(),
+                active_range_chars: None,
+            }),
+            egui::Event::Ime(egui::ImeEvent::Commit("新词".into())),
+        ];
+        ev.extend(key_events(egui::Key::Backspace));
+        run(&ctx, &mut comp, &mut focused_once, ev, 0.2);
+        assert_eq!(
+            comp.tags,
+            vec!["已有词"],
+            "输入法上屏并退格不能误删上一个已有标签"
+        );
+
+        // 对照：输入框真的为空时，单独退格仍整体删除最后一个标签
+        comp.input.clear();
+        run(
+            &ctx,
+            &mut comp,
+            &mut focused_once,
+            key_events(egui::Key::Backspace),
+            0.3,
+        );
+        assert!(comp.tags.is_empty(), "空输入框单独退格应删掉最后一个标签");
+    }
+
+    /// 回归：输入框已有半截文字时粘贴带分隔符的词表，前缀应与粘贴第一项拼接，
+    /// 不能把半截词单独拆成一个标签。
+    #[test]
+    fn paste_with_separator_joins_pending_prefix() {
+        let ctx = egui::Context::default();
+        crate::ui::setup_style(&ctx);
+        let mut comp = DictionaryTagInput {
+            input: "abc".into(),
+            ..Default::default()
+        };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 160.0));
+        let mut focused_once = false;
+        let mut run = |events: Vec<egui::Event>, time: f64| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                if !focused_once {
+                    focused_once = true;
+                    let id = DictionaryTagInput::widget_id(ui, "test");
+                    ui.ctx().memory_mut(|m| m.request_focus(id));
+                }
+                comp.ui(ui, "test", "输入", true);
+            });
+        };
+        run(vec![], 0.0);
+        run(vec![egui::Event::Paste("def,ghi".into())], 0.1);
+        assert_eq!(
+            comp.tags,
+            vec!["abcdef", "ghi"],
+            "已有半截文字应与粘贴第一项拼在一起，再按分隔符拆开"
+        );
+        assert!(comp.input.is_empty(), "含分隔符的整段粘贴提交后输入框应为空");
     }
 }

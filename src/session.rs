@@ -73,6 +73,9 @@ pub struct Shared {
     level: Arc<AtomicU32>,
     /// 是否正在录音的原子镜像：给键盘钩子判断「按 Esc 要不要取消」用（钩子里不能抢锁）
     recording_flag: Arc<AtomicBool>,
+    /// 最近一次会话是不是被用户取消（Esc）结束的：悬浮条据此决定播不播快速淡出，
+    /// 不能只凭“上一帧看到在录音、这一帧没了”误把正常快速完成当取消。
+    cancelled: AtomicBool,
     /// 使用统计（累计时长/条数/字数），正式识别成功时由会话线程累加
     stats: Stats,
     /// 识别历史记录（时间/耗时/文字），正式识别成功时由会话线程追加
@@ -93,6 +96,7 @@ impl Shared {
             ctx,
             level: Arc::new(AtomicU32::new(0f32.to_bits())),
             recording_flag: Arc::new(AtomicBool::new(false)),
+            cancelled: AtomicBool::new(false),
             stats,
             history,
         }
@@ -149,6 +153,16 @@ impl Shared {
         self.recording_flag.clone()
     }
 
+    /// 标记本次会话已被用户取消（Esc）
+    pub fn mark_cancelled(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    /// 取走并清掉“刚被用户取消”的标记
+    pub fn take_cancelled(&self) -> bool {
+        self.cancelled.swap(false, Ordering::AcqRel)
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         // 锁中毒（上一次拿锁的线程 panic 了）时也把里面的数据取回去，
         // **不能**退回默认值：中毒标记一旦置上就永不清除，退回默认值等于界面从
@@ -203,6 +217,7 @@ impl Shared {
     /// （见 `run_session` 里把 started 与 test_limit 对齐的说明），在会话开头
     /// 就算时间会把连接耗时吃进那 5 秒测试时限里。
     pub fn begin_session(&self) {
+        self.cancelled.store(false, Ordering::Release);
         self.reset_level();
         self.update(|s| {
             s.recording = true;
@@ -562,6 +577,11 @@ async fn run_session(
             },
         }
     }
+    // 尾帧可能早已补发完（while 一次没进），或最后一刻恰好补完：队列里仍可能压着
+    // 松手后立刻按下的 Esc 取消指令，必须在进入收尾发送前收下。
+    if !cancelled && drain_pending_commands(rx, shared) {
+        cancelled = true;
+    }
     if cancelled {
         drop(capture);
         return finish_cancelled(shared, rx, &mut typer, client);
@@ -588,10 +608,17 @@ async fn run_session(
     // 挂着 —— 界面看上去就是"软件死了"。注释里一直写的是"约 2 秒"，那就按 2 秒
     // 真的算，而不是只数帧数。
     //
-    // 链路已经坏掉时整段跳过：再往服务端灌只会白等一个超时，而主人已经在等了。
-    if !link_broken {
+    // 链路已经坏掉或服务端已经明确结束时整段跳过：再往服务端灌只会白等一个超时，
+    // 还可能在服务端已报错后制造一条假的“收尾发送失败”把真因盖掉。
+    let mut drain_budget_hit = false;
+    let mut drain_stopped_early = false;
+    if !link_broken && !client.state.done {
         let drain_deadline = tokio::time::Instant::now() + DRAIN_BUDGET;
         for _ in 0..20 {
+            if drain_pending_commands(rx, shared) {
+                cancelled = true;
+                break;
+            }
             let left = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
                 let remaining = capture.rx.len();
@@ -605,44 +632,79 @@ async fn run_session(
                         format!("收尾音频未发完（还有 {remaining} 帧），末尾可能缺几个字")
                     });
                 }
+                drain_budget_hit = true;
                 break;
             }
             let Ok(frame) = capture.rx.try_recv() else {
                 break;
             };
             let wait = left;
-            // 同样要收 Esc 取消（见上面「等尾巴」那段）；其余按键按收尾规矩丢弃
-            tokio::select! {
-                sent = tokio::time::timeout(wait, client.send_audio(&frame)) => match sent {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        log::log(format!("收尾发送残留音频失败：{e:#}"));
-                        failure.get_or_insert_with(|| {
-                            "收尾音频发送失败，末尾可能缺几个字".to_string()
-                        });
+            // 发送 future 必须固定在循环外：无关按键到达时只处理命令、继续等这一帧发完，
+            // 不能像以前那样被 select! 直接取消掉导致这一帧音频静默丢失。
+            let send_once = tokio::time::timeout(wait, client.send_audio(&frame));
+            tokio::pin!(send_once);
+            let mut send_failed = false;
+            let mut channel_closed = false;
+            loop {
+                tokio::select! {
+                    sent = &mut send_once => {
+                        match sent {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                log::log(format!("收尾发送残留音频失败：{e:#}"));
+                                failure.get_or_insert_with(|| {
+                                    "收尾音频发送失败，末尾可能缺几个字".to_string()
+                                });
+                                send_failed = true;
+                            }
+                            Err(_) => {
+                                log::log("收尾发送残留音频超时（网络不通）");
+                                failure.get_or_insert_with(|| {
+                                    "收尾音频发送超时，末尾可能缺几个字".to_string()
+                                });
+                                send_failed = true;
+                            }
+                        }
                         break;
                     }
-                    Err(_) => {
-                        log::log("收尾发送残留音频超时（网络不通）");
-                        failure.get_or_insert_with(|| {
-                            "收尾音频发送超时，末尾可能缺几个字".to_string()
-                        });
-                        break;
-                    }
-                },
-                cmd = rx.recv() => match cmd {
-                    Some(Cmd::Cancel) => {
-                        log::log("取消本次录音（收尾阶段按了 Esc：音频与结果作废）");
-                        cancelled = true;
-                        break;
-                    }
-                    Some(Cmd::Start) | Some(Cmd::Stop) => {
-                        log::log("收尾期间的按键已忽略（此时麦克风已释放，录不到内容）");
-                    }
-                    Some(Cmd::Test) => shared.notice("上一次识别还没结束，请稍后再点「测试识别」"),
-                    Some(Cmd::StartupFailure(msg)) => shared.report(msg),
-                    None => break,
-                },
+                    cmd = rx.recv() => match cmd {
+                        Some(Cmd::Cancel) => {
+                            log::log("取消本次录音（收尾阶段按了 Esc：音频与结果作废）");
+                            cancelled = true;
+                            break;
+                        }
+                        Some(Cmd::Start) | Some(Cmd::Stop) => {
+                            log::log("收尾期间的按键已忽略（此时麦克风已释放，录不到内容）");
+                        }
+                        Some(Cmd::Test) => shared.notice("上一次识别还没结束，请稍后再点「测试识别」"),
+                        Some(Cmd::StartupFailure(msg)) => shared.report(msg),
+                        None => {
+                            channel_closed = true;
+                            break;
+                        }
+                    },
+                }
+            }
+            if cancelled || send_failed || channel_closed {
+                drain_stopped_early = true;
+                break;
+            }
+        }
+        // 20 帧上限跑满但缓冲里还有（或收尾最后一刻又排进 Esc）：如实记账/取消，
+        // 不能悄悄丢掉尾巴，也不能把主人的取消吞掉。
+        if !cancelled && drain_pending_commands(rx, shared) {
+            cancelled = true;
+        }
+        if !cancelled && !drain_budget_hit && !drain_stopped_early {
+            let remaining = capture.rx.len();
+            if remaining > 0 {
+                log::log(format!(
+                    "收尾发送残留音频已达 20 帧上限，剩下的 {} 帧不再发送（末尾可能少几个字）",
+                    remaining
+                ));
+                failure.get_or_insert_with(|| {
+                    format!("收尾音频未发完（还有 {remaining} 帧），末尾可能缺几个字")
+                });
             }
         }
     }
@@ -681,7 +743,10 @@ async fn run_session(
     // 测试指令还排在命令队列里，必须按和等待循环相同的规矩消化掉 —— 否则会话结束后
     // worker 会把那条 Start 当成一次新会话启动，录到 0 音频再报「没有识别到内容」，
     // 还会把刚拿到的结果从界面上顶掉。
-    discard_tail_commands(rx, shared);
+    // 等同步识别/结束指令的这几秒里也可能压着之前按下的 Esc：先收下再交付。
+    if drain_pending_commands(rx, shared) {
+        return finish_cancelled(shared, rx, &mut typer, client);
+    }
 
     let deadline = tokio::time::Instant::now() + final_wait(link_broken);
     while !client.state.done {
@@ -691,8 +756,13 @@ async fn run_session(
             // 等本次会话结束后启动一个录到 0 音频的"幽灵会话"，报一句
             // "没有识别到内容"，并且会把刚显示出来的这一句结果从界面上顶掉。
             cmd = rx.recv() => match cmd {
-                Some(Cmd::Start) | Some(Cmd::Stop) | Some(Cmd::Cancel) => {
+                Some(Cmd::Start) | Some(Cmd::Stop) => {
                     log::log("收尾期间的按键已忽略（此时麦克风已释放，录不到内容）");
+                }
+                Some(Cmd::Cancel) => {
+                    log::log("取消本次录音（等待最终结果时按了 Esc：音频与结果作废）");
+                    cancelled = true;
+                    break;
                 }
                 Some(Cmd::Test) => {
                     // 测试请求同样没法插进来执行，但必须说一声 —— 按钮按下去
@@ -743,6 +813,10 @@ async fn run_session(
         }
     }
 
+    if cancelled {
+        return finish_cancelled(shared, rx, &mut typer, client);
+    }
+
     let text = client.take_result();
     // 识别出文字了：「叮」一声告诉主人结果出来了（没识别到内容、测试模式都不出声；
     // 开关关闭或音量为 0 时 sound 自己会静音）
@@ -785,7 +859,12 @@ async fn run_session(
     if let Some(reason) = failure {
         // 会话中途失败：**结果照样交付**（能打进光标处就打，打不了就进剪贴板），
         // 并把"为什么失败 + 结果在哪"合成一句话报出来
-        deliver_after_failure(shared, &cfg, &mut typer, test, &text, &reason).await;
+        // 服务端已给出明确错误时不能只报收尾阶段的次生错误，否则真正原因被盖掉。
+        let reason = match &asr_error {
+            Some(e) if !reason.contains(e.as_str()) => format!("{reason}；服务端提示：{e}"),
+            _ => reason,
+        };
+        deliver_after_failure(shared, &cfg, &mut typer, recorded, test, &text, &reason).await;
         discard_tail_commands(rx, shared);
         return;
     }
@@ -839,9 +918,14 @@ async fn run_session(
     // 都在前面提前返回了，走不到这里）。放在交付之后写盘：既不耽误文字立刻
     // 打进光标处，又保证哪怕注入失败（结果已在剪贴板里）也算数。
     shared.stats().record(recorded, char_count);
-    shared
-        .history()
-        .record(history::now_local_timestamp(), recorded, text.clone());
+    if let Err(e) = shared.history().record_checked(
+        history::now_local_timestamp(),
+        recorded,
+        text.clone(),
+    ) {
+        log::log(format!("历史记录保存失败：{e}"));
+        shared.notice(format!("本次识别成功，但历史记录保存失败：{e}"));
+    }
     shared.repaint();
     // 函数结束前的最后一道清队列：发关闭帧、交付文字的那几秒里主人又按下的快捷键，
     // 同样不能被 worker 当成一次新会话（见 `discard_tail_commands`）。
@@ -865,6 +949,26 @@ fn discard_tail_commands(rx: &mut UnboundedReceiver<Cmd>, shared: &Shared) {
     }
 }
 
+/// 收尾阶段把已经排队的命令取出来处理；只要其中有取消（Esc）就返回 true。
+/// 麦克风已释放，开始/停止等按键只能忽略，但取消在阶段切换的缝隙里也不能被吞掉。
+fn drain_pending_commands(rx: &mut UnboundedReceiver<Cmd>, shared: &Shared) -> bool {
+    let mut cancelled = false;
+    while let Ok(cmd) = rx.try_recv() {
+        match cmd {
+            Cmd::Cancel => {
+                log::log("取消本次录音（收尾阶段按了 Esc：音频与结果作废）");
+                cancelled = true;
+            }
+            Cmd::Start | Cmd::Stop => {
+                log::log("收尾期间的按键已忽略（此时麦克风已释放，录不到内容）");
+            }
+            Cmd::Test => shared.notice("上一次识别还没结束，请稍后再点「测试识别」"),
+            Cmd::StartupFailure(msg) => shared.report(msg),
+        }
+    }
+    cancelled
+}
+
 /// 取消本次录音的收尾：撤销已实时打进去的预览文字、释放连接、清空界面状态，
 /// 并丢掉此刻已经排进队列的按键（主人是按着 Esc 取消的，那一下 Esc 自己也在队列里）。
 fn finish_cancelled(
@@ -873,6 +977,7 @@ fn finish_cancelled(
     typer: &mut typer::LiveTyper,
     client: AsrClient,
 ) {
+    shared.mark_cancelled();
     typer.cancel(foreground_window());
     drop(client);
     shared.update(|s| {
@@ -1054,6 +1159,7 @@ async fn deliver_after_failure(
     shared: &Shared,
     cfg: &Config,
     typer: &mut typer::LiveTyper,
+    recorded: Duration,
     test: bool,
     text: &str,
     reason: &str,
@@ -1068,6 +1174,15 @@ async fn deliver_after_failure(
         // 测试模式：结果只回显在设置窗底部的状态行里，一个字都不许往外打
         shared.fail(format!("{reason}（已识别到的 {count} 字）"));
         return;
+    }
+    // 失败会话的文字也要能在「历史记录」里找回：交付提示会说“可在设置窗手动复制”，
+    // 剪贴板也可能随后被别的程序覆盖。只记历史，不计入成功统计。
+    if let Err(e) =
+        shared
+            .history()
+            .record_checked(history::now_local_timestamp(), recorded, text.to_string())
+    {
+        log::log(format!("失败会话的历史记录保存失败：{e}"));
     }
     match deliver_result(shared, cfg, typer, text).await {
         Delivery::Typed { clipboard } => {
@@ -1273,6 +1388,7 @@ mod tests {
             &shared,
             &cfg,
             &mut t,
+            Duration::from_millis(800),
             true,
             "你好世界",
             "麦克风异常：设备被独占",
@@ -1297,6 +1413,7 @@ mod tests {
             &shared,
             &cfg,
             &mut t,
+            Duration::from_millis(800),
             true,
             "   ",
             "发送音频超时（网络不通），已结束本次录音",
@@ -1337,6 +1454,30 @@ mod tests {
             _ => panic!("测试模式的收尾必须是「已交付」，不能是放弃输入或失败"),
         }
         assert!(shared.snapshot().error.is_none(), "交付成功不该报错");
+    }
+
+    /// 回归：失败收尾但已识别到文字时，文字要记进历史（提示让主人去历史里找回时要找得到），
+    /// 但失败会话不能计入成功统计。
+    #[tokio::test]
+    async fn failed_session_still_records_recognized_text_in_history() {
+        let shared = Shared::new(egui::Context::default());
+        let mut cfg = Config::default();
+        cfg.options.keep_on_clipboard = false; // 单测绝不动真实剪贴板
+        let mut t = typer::LiveTyper::muted();
+        deliver_after_failure(
+            &shared,
+            &cfg,
+            &mut t,
+            Duration::from_millis(500),
+            false,
+            "失败也识别到了这几个字",
+            "发送音频超时（网络不通）",
+        )
+        .await;
+        let history = shared.history().entries();
+        assert_eq!(history.len(), 1, "失败会话识别到的文字必须写入历史留底");
+        assert_eq!(history[0].text, "失败也识别到了这几个字");
+        assert_eq!(shared.stats().summary(), (0, 0, 0), "失败会话不计成功统计");
     }
 
     /// 读线程结束时怎么定性（回归，评审发现）：连接被中断以前被当成正常收场 ——
@@ -1400,5 +1541,27 @@ mod tests {
             .error
             .expect("钩子装不上必须写进界面状态");
         assert!(msg.contains("没能装上"), "原因要原样带到界面上：{msg}");
+    }
+
+    /// 收尾阶段队列里已经压着的 Esc 取消必须被收下，不能当普通按键丢掉。
+    #[test]
+    fn queued_cancel_during_wrapup_is_not_swallowed() {
+        let shared = Shared::new(egui::Context::default());
+        let (tx, mut rx) = unbounded_channel();
+        tx.send(Cmd::Start).unwrap();
+        assert!(
+            !drain_pending_commands(&mut rx, &shared),
+            "只有启动键时不能误判成取消"
+        );
+        tx.send(Cmd::Cancel).unwrap();
+        assert!(
+            drain_pending_commands(&mut rx, &shared),
+            "收尾队列里的取消必须生效"
+        );
+        tx.send(Cmd::Stop).unwrap();
+        assert!(
+            !drain_pending_commands(&mut rx, &shared),
+            "取消被消费后，后续普通按键不能再次触发取消"
+        );
     }
 }

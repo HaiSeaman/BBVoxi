@@ -60,22 +60,43 @@ impl Stats {
 
     /// 从指定文件加载（单独抽出来便于单测）
     pub fn load_from(path: PathBuf) -> Self {
-        let stats = match std::fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str::<DiskStats>(&text) {
-                Ok(d) => d,
-                Err(e) => {
-                    crate::log::log(format!("统计数据格式不对，已从 0 重新累计：{e}"));
-                    DiskStats::default()
+        // 读不出来/解析失败时若直接按 0 继续，下一次 record 会用空基础覆盖原文件。
+        // 先尽量备份原文件；备份失败就禁用本次落盘（path=None），宁可不记也不覆盖。
+        let backup_or_disable = |why: String| -> Option<PathBuf> {
+            match crate::storage::backup_bad_file(&path) {
+                Ok(backup) => {
+                    crate::log::log(format!(
+                        "使用统计无法使用（{why}）：原文件已另存为 {}，本次从 0 开始统计",
+                        backup.display()
+                    ));
+                    Some(path.clone())
                 }
-            },
-            // 第一次用还没有这个文件：正常，静默从 0 开始
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => DiskStats::default(),
-            Err(e) => {
-                crate::log::log(format!("读取统计数据失败，已从 0 重新累计：{e}"));
-                DiskStats::default()
+                Err(e) => {
+                    crate::log::log(format!(
+                        "使用统计无法使用（{why}），且另存备份失败（{e}）：本次不写盘，避免覆盖原文件"
+                    ));
+                    None
+                }
             }
         };
-        Self::from_disk(stats, Some(path))
+        let (stats, persist_path) = match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str::<DiskStats>(&text) {
+                Ok(d) => (d, Some(path.clone())),
+                Err(e) => (
+                    DiskStats::default(),
+                    backup_or_disable(format!("格式不对：{e}")),
+                ),
+            },
+            // 第一次用还没有这个文件：正常，静默从 0 开始
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                (DiskStats::default(), Some(path.clone()))
+            }
+            Err(e) => (
+                DiskStats::default(),
+                backup_or_disable(format!("读取失败：{e}")),
+            ),
+        };
+        Self::from_disk(stats, persist_path)
     }
 
     /// 当前的 (累计毫秒, 条数, 字数)
@@ -190,6 +211,20 @@ mod tests {
         std::fs::write(&path, "{ 这不是合法 JSON").unwrap();
         let corrupt = Stats::load_from(path.clone());
         assert_eq!(corrupt.summary(), (0, 0, 0), "统计文件坏了也要从 0 开始，不能报错退出");
+        let backup = path.with_extension("json.bad");
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            "{ 这不是合法 JSON",
+            "坏统计文件必须先原样另存，才能允许后续写入覆盖原路径"
+        );
+        corrupt.record(Duration::from_secs(10), 2);
+        let reloaded = Stats::load_from(path.clone());
+        assert_eq!(reloaded.summary(), (10_000, 1, 2), "备份后新统计应正常保存");
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            "{ 这不是合法 JSON",
+            "后续写入不能破坏 .bad 备份"
+        );
         cleanup(&dir);
     }
 

@@ -189,7 +189,8 @@ pub fn paste() -> Result<()> {
     match flush_all(&mut buf) {
         Ok(()) => Ok(()),
         Err(e) => {
-            best_effort_release_modifiers();
+            // 半途失败可能已经按下 V 而没来得及抬起：除了修饰键，V 也要补一次 KEYUP。
+            best_effort_release_keys(&[(VK_V, scan_code(VK_V), false)]);
             Err(e)
         }
     }
@@ -251,13 +252,14 @@ pub fn press_win(win: u32) -> Result<()> {
     match flush_all(&mut buf) {
         Ok(()) => Ok(()),
         Err(e) => {
-            best_effort_release_modifiers();
+            best_effort_release_keys(&[(VIRTUAL_KEY(win as u16), 0, true)]);
             Err(e)
         }
     }
 }
 
-/// 整批提交失败后的补救：**尽力**把所有修饰键再抬一次。
+/// 整批提交失败后的补救：**尽力**把所有修饰键再抬一次，并把这一批可能按下过的
+/// 普通键（V / 退格 / Win+X 的按键）逐个补一次抬起。
 ///
 /// 为什么必须有它：`paste` / `press_win` 的事件序列把"抬起修饰键"放在**末尾**，
 /// 而 `SendInput` 是可能只吃下一部分就返回的（被 UIPI 拦、桌面正在切换、输入队列
@@ -268,9 +270,22 @@ pub fn press_win(win: u32) -> Result<()> {
 ///
 /// 逐字注入那条路不需要它：它的修饰键重置在**开头**（见 `type_text_with`），
 /// 部分失败丢的是尾巴上的字符，不是抬起。
-fn best_effort_release_modifiers() {
-    let mut buf: Vec<INPUT> = Vec::with_capacity(crate::hotkey::MODIFIERS.len());
+fn release_events(keys: &[(VIRTUAL_KEY, u16, bool)]) -> Vec<INPUT> {
+    let mut buf: Vec<INPUT> =
+        Vec::with_capacity(crate::hotkey::MODIFIERS.len() + keys.len());
     push_modifier_reset(&mut buf);
+    for &(vk, scan, extended) in keys {
+        let mut flags = KEYEVENTF_KEYUP;
+        if extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        buf.push(keyboard_input(vk, scan, flags));
+    }
+    buf
+}
+
+fn best_effort_release_keys(keys: &[(VIRTUAL_KEY, u16, bool)]) {
+    let mut buf = release_events(keys);
     let _ = flush(&mut buf);
 }
 
@@ -293,7 +308,31 @@ fn win_press_events(buf: &mut Vec<INPUT>, win: u32) {
 pub fn win_then_key(win: u32, key_vk: u32, scan: u16, extended: bool) -> Result<()> {
     let mut buf: Vec<INPUT> = Vec::with_capacity(2);
     win_then_key_events(&mut buf, win, key_vk, scan, extended);
+    match flush_all(&mut buf) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // 只进去了 Win↓（或 Win↓+键↓）就失败：补发的按下绝不能留在系统里卡住。
+            best_effort_release_keys(&[
+                (VIRTUAL_KEY(win as u16), 0, true),
+                (VIRTUAL_KEY(key_vk as u16), scan, extended),
+            ]);
+            Err(e)
+        }
+    }
+}
+
+/// 只补一次指定按键的抬起（供 Win 补发异步竞态时，按队列顺序抬起注入的按下）。
+pub fn release_key(key_vk: u32, scan: u16, extended: bool) -> Result<()> {
+    let mut buf = release_key_events(key_vk, scan, extended);
     flush_all(&mut buf)
+}
+
+fn release_key_events(key_vk: u32, scan: u16, extended: bool) -> Vec<INPUT> {
+    let mut flags = KEYEVENTF_KEYUP;
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    vec![keyboard_input(VIRTUAL_KEY(key_vk as u16), scan, flags)]
 }
 
 /// 组装「Win 按下 + 当前键按下」的事件序列（与 `win_then_key` 分开，便于单测）
@@ -322,13 +361,20 @@ pub fn backspace(count: usize) -> Result<()> {
     }
     let mut buf: Vec<INPUT> = Vec::with_capacity(BATCH_CHARS * 2 + crate::hotkey::MODIFIERS.len());
     push_modifier_reset(&mut buf);
-    for _ in 0..count {
-        push_key_stroke(&mut buf, VK_BACK);
-        if buf.len() >= BATCH_CHARS * 2 + crate::hotkey::MODIFIERS.len() {
-            flush_all(&mut buf)?;
+    let result = (|| -> Result<()> {
+        for _ in 0..count {
+            push_key_stroke(&mut buf, VK_BACK);
+            if buf.len() >= BATCH_CHARS * 2 + crate::hotkey::MODIFIERS.len() {
+                flush_all(&mut buf)?;
+            }
         }
+        flush_all(&mut buf)
+    })();
+    if result.is_err() {
+        // 半途失败可能已经把某次 VK_BACK 的按下送进去、抬起却丢了：补一次 KEYUP。
+        best_effort_release_keys(&[(VK_BACK, scan_code(VK_BACK), false)]);
     }
-    flush_all(&mut buf)
+    result
 }
 
 fn push_unicode(buf: &mut Vec<INPUT>, scan: u16, keyup: bool) {
@@ -435,6 +481,45 @@ mod tests {
     fn key_of(input: &INPUT) -> (u16, u32) {
         let ki = unsafe { input.Anonymous.ki };
         (ki.wVk.0, ki.dwFlags.0)
+    }
+
+    /// 部分注入失败后的补救必须覆盖普通键（V / 退格 / Win+主键），不能只抬修饰键。
+    #[test]
+    fn partial_failure_release_covers_non_modifier_keys() {
+        let keys = [
+            (VK_V, scan_code(VK_V), false),
+            (VK_BACK, scan_code(VK_BACK), false),
+            (VIRTUAL_KEY(0x5B), 0, true),
+            (VIRTUAL_KEY(0x45), scan_code(VIRTUAL_KEY(0x45)), true),
+        ];
+        let events = release_events(&keys);
+        let pairs: Vec<(u16, u32)> = events.iter().map(key_of).collect();
+        for (vk, _, extended) in keys {
+            let want = KEYEVENTF_KEYUP.0 | if extended { KEYEVENTF_EXTENDEDKEY.0 } else { 0 };
+            assert!(
+                pairs.contains(&(vk.0, want)),
+                "补救事件缺少键 0x{:X} 的 KEYUP（flags=0x{want:X}）",
+                vk.0
+            );
+        }
+        assert!(
+            pairs.iter().all(|(_, f)| f & KEYEVENTF_KEYUP.0 != 0),
+            "补救事件必须全部是抬起，绝不能又按下去"
+        );
+    }
+
+    /// Win+X 异步补发竞态时，按队列顺序补抬注入键：只发 KEYUP，Win 必须带扩展键标记。
+    #[test]
+    fn replay_release_key_is_keyup_only_and_marks_extended_win() {
+        let win = release_key_events(0x5B, 0, true);
+        assert_eq!(win.len(), 1, "补抬只发一个 KEYUP，绝不能重复按下");
+        assert_eq!(
+            key_of(&win[0]),
+            (0x5B, KEYEVENTF_KEYUP.0 | KEYEVENTF_EXTENDEDKEY.0)
+        );
+        let e = release_key_events(0x45, 0x12, false);
+        assert_eq!(key_of(&e[0]), (0x45, KEYEVENTF_KEYUP.0));
+        assert_eq!(unsafe { e[0].Anonymous.ki.wScan }, 0x12, "扫描码要原样带上");
     }
 
     /// 左右修饰键都要重置，右键还要带扩展键标记（只发 VK_CONTROL 是无效的）

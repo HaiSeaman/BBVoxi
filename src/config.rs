@@ -504,8 +504,17 @@ pub fn load_or_default() -> Result<(Config, bool)> {
 /// 语义注意：只有"文件不存在"才算首次运行，**读失败不算** —— 拿读失败当首次运行，
 /// 会让界面显示成"全新安装"，主人以为自己的配置被清了。
 fn load_from(file: &std::path::Path) -> Result<(Config, bool)> {
-    if !file.exists() {
-        return Ok((Config::default(), true));
+    // 只有“确认不存在”（NotFound）才算首次运行；元数据查询失败（权限/IO）不能
+    // 当成文件不存在，否则会绕过备份保护、之后保存把原配置直接覆盖掉。
+    match file.try_exists() {
+        Ok(false) => return Ok((Config::default(), true)),
+        Ok(true) => {}
+        Err(e) => {
+            if !backup_unreadable(file, &format!("无法确认文件是否存在：{e}")) {
+                bail!("配置文件状态无法确认且无法先备份原文件，为避免覆盖原配置本次不启动：{e}");
+            }
+            return Ok((Config::default(), false));
+        }
     }
     // 读失败（文件被写坏成非法 UTF-8、权限被拒、被独占锁住等）也回退默认值，而不是把
     // 错误往上抛：main 里的 `?` 传播出去后，release 版是 windows_subsystem="windows"，
@@ -582,7 +591,7 @@ fn salvage_keys(text: &str) -> Config {
 /// 配置文件覆盖成空配置 —— API Key 全部永久丢失，而且毫无提示。
 /// 另存一份之后，最坏也能把它改回 `config.json` 救回来。
 fn backup_unreadable(file: &std::path::Path, why: &str) -> bool {
-    let backup = file.with_extension("json.bad");
+    let backup = bad_backup_path(file);
     let saved = std::fs::copy(file, &backup);
     match saved {
         Ok(_) => {
@@ -601,6 +610,22 @@ fn backup_unreadable(file: &std::path::Path, why: &str) -> bool {
             false
         }
     }
+}
+
+/// 坏配置备份文件名：第一次用 `config.json.bad`；若它已存在（之前坏过），
+/// 依次用 `.bad.2`、`.bad.3`…，绝不覆盖之前唯一可恢复的备份。
+fn bad_backup_path(file: &std::path::Path) -> std::path::PathBuf {
+    let first = file.with_extension("json.bad");
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..=9999u32 {
+        let candidate = file.with_extension(format!("json.bad.{n}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    file.with_extension(format!("json.bad.{}", std::process::id()))
 }
 
 /// 导入备份时把配置整理成当前版本该有的样子：老版本升级、音量夹回范围、
@@ -692,7 +717,8 @@ impl Config {
             Provider::Qwen => {
                 !self.qwen.api_key.trim().is_empty()
                     && !self.qwen.model.trim().is_empty()
-                    && valid_endpoint(&self.qwen.base_url, &["ws://", "wss://"])
+                    // 只认 wss：明文 ws 会把 Authorization: Bearer <API Key> 裸着发出去
+                    && valid_endpoint(&self.qwen.base_url, &["wss://"])
             }
             Provider::Doubao => {
                 !self.doubao.api_key.trim().is_empty() && !self.doubao.resource_id.trim().is_empty()
@@ -1280,6 +1306,24 @@ mod tests {
         );
         assert!(path.exists(), "原文件也不能删（主人可能还要自己看）");
 
+        // 1b) 再次写坏成另一份坏 JSON：不能覆盖第一次的备份，要另起 .bad.2
+        let broken2 = r#"{"provider":"qwen","qwen":{"api_key":"sk-第二次坏"#;
+        std::fs::write(&path, broken2).unwrap();
+        let (_, first_run2) = load_from(&path).expect("第二次坏 JSON 备份成功后应回退默认配置");
+        assert!(!first_run2);
+        let backup2 = path.with_extension("json.bad.2");
+        assert_eq!(
+            std::fs::read_to_string(&backup2).unwrap(),
+            broken2,
+            "第二次坏配置应另存为 .bad.2"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            broken,
+            "第一次坏配置的备份不能被覆盖丢失"
+        );
+        let _ = std::fs::remove_file(&backup2);
+
         // 2) 好文件：照常读出来，而且不该产生备份
         let _ = std::fs::remove_file(&backup);
         let good = Config {
@@ -1452,6 +1496,11 @@ mod tests {
         assert!(cfg.credentials_ready());
         cfg.qwen.base_url = "not-a-ws-url".into();
         assert!(!cfg.credentials_ready());
+        cfg.qwen.base_url = "ws://example.com/ws".into();
+        assert!(
+            !cfg.credentials_ready(),
+            "千问明文 ws:// 会把 API Key 明文发上网，不能算已配置"
+        );
     }
 
     /// 临时文件名必须带上进程 id：两个实例同时保存时不会互相覆盖临时文件，

@@ -107,6 +107,7 @@ impl Palette {
 // 只能靠这条公式说了算。
 
 /// sRGB 分量 → 线性值（WCAG 2.x 的定义，不是简单的平方）
+#[cfg(test)]
 fn linearize(c: u8) -> f64 {
     let c = c as f64 / 255.0;
     if c <= 0.03928 {
@@ -117,14 +118,15 @@ fn linearize(c: u8) -> f64 {
 }
 
 /// WCAG 相对亮度
+#[cfg(test)]
 fn relative_luminance(color: Color32) -> f64 {
     let [r, g, b, _] = color.to_array();
     0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
 }
 
 /// WCAG 对比度（1.0 ~ 21.0）。正文门槛 4.5:1，大字（18pt 粗体或 24px）3.0:1。
-#[allow(dead_code)] // 只有测试用得到它，但这就是它存在的意义
-pub fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+#[cfg(test)]
+fn contrast_ratio(a: Color32, b: Color32) -> f64 {
     let (la, lb) = (relative_luminance(a), relative_luminance(b));
     let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
     (hi + 0.05) / (lo + 0.05)
@@ -271,8 +273,8 @@ enum UpdateState {
     Downloading { version: String, done: u64, total: u64 },
     /// 已经装好，重启才生效
     Installed { version: String },
-    /// 正在起新版本（起完由 `main` 收尾退出）
-    Restarting,
+    /// 正在起新版本（起完由 `main` 收尾退出）；保留版本号，退出被拦下时恢复「已装好」弹窗
+    Restarting { version: String },
     /// 哪一步失败了（大白话原因）
     Failed(String),
 }
@@ -601,7 +603,9 @@ impl SettingsApp {
             // 已经收到最终消息（状态不再是"进行中"）时，断开是正常的收场
             if matches!(
                 self.update,
-                UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Restarting
+                UpdateState::Checking
+                    | UpdateState::Downloading { .. }
+                    | UpdateState::Restarting { .. }
             ) {
                 self.apply_update_msg(UpdateMsg::Failed(
                     "更新线程意外退出了（详情见日志），请再点一次「检查更新」".into(),
@@ -642,9 +646,15 @@ impl SettingsApp {
             // 不改状态的话紧接着的“通道断开”会被当成更新线程意外退出 → 报更新失败。
             UpdateMsg::RestartOk => {
                 crate::log::log("新版本进程已启动，本进程准备退出");
+                let version = match &self.update {
+                    UpdateState::Restarting { version } => version.clone(),
+                    _ => String::new(),
+                };
                 self.restart_requested = true;
                 self.update_rx = None;
-                self.update = UpdateState::Idle;
+                // 保留「已装好」弹窗：若 main 在退出前发现又忙了/有未保存改动，
+                // 主人还能在弹窗里看到原因并再点一次「立刻重启」。
+                self.update = UpdateState::Installed { version };
             }
             UpdateMsg::Failed(why) => {
                 crate::log::log(format!("更新失败：{why}"));
@@ -693,10 +703,14 @@ impl SettingsApp {
             self.set_status(false, why);
             return;
         }
+        let version = match &self.update {
+            UpdateState::Installed { version } => version.clone(),
+            _ => String::new(),
+        };
         self.restart_block = None;
         let (tx, rx) = std::sync::mpsc::channel();
         self.update_rx = Some(rx);
-        self.update = UpdateState::Restarting;
+        self.update = UpdateState::Restarting { version };
         std::thread::Builder::new()
             .name("bbvoxi-update-restart".into())
             .spawn(move || {
@@ -738,6 +752,22 @@ impl SettingsApp {
         self.set_status(false, "有改动还没保存：先点「保存」再退出，否则改动会丢");
     }
 
+    /// 是否正在下载/替换/重启更新：这期间退出可能把正在替换的 exe 留在半成品状态
+    pub fn update_in_progress(&self) -> bool {
+        matches!(
+            self.update,
+            UpdateState::Downloading { .. } | UpdateState::Restarting { .. }
+        )
+    }
+
+    /// 托盘「退出」被进行中的更新拦下时说明原因
+    pub fn warn_update_before_quit(&mut self) {
+        self.set_status(
+            false,
+            "正在下载或安装更新：等更新完成后再退出，免得程序文件只换了一半",
+        );
+    }
+
     /// 托盘「退出」被"正在录音/识别"拦下时：亮出设置窗并在底部状态条说明原因
     pub fn warn_busy_before_quit(&mut self) {
         self.set_status(false, "正在录音或识别：等这句话说完再退出，不然这次就白说了");
@@ -745,10 +775,16 @@ impl SettingsApp {
 
     /// 更新重启在等待确认期间主人又开始了录音：本次不退出，说明稍后再点一次重启
     pub fn warn_restart_busy(&mut self) {
-        self.set_status(
-            false,
-            "正在录音或识别：本次先不退出，等这句话说完再点一次「立刻重启」",
-        );
+        let why = "正在录音或识别：本次先不退出，等这句话说完再点一次「立刻重启」";
+        self.restart_block = Some(why.to_string());
+        self.set_status(false, why);
+    }
+
+    /// 更新重启在等待确认期间主人又改出了未保存内容：本次不退出，避免静默丢改动
+    pub fn warn_restart_unsaved(&mut self) {
+        let why = "有改动还没保存：先点「保存」，再点「立刻重启」，否则改动会丢";
+        self.restart_block = Some(why.to_string());
+        self.set_status(false, why);
     }
 
     /// 取走"该把窗口收起来了"这个请求（取走即清零，由 `main` 执行隐藏）
@@ -1537,10 +1573,15 @@ impl SettingsApp {
         }
         match choice {
             Some(Choice::Clear) => {
-                self.shared.history().clear();
                 self.shared.repaint();
                 self.history_clear_confirm = false;
-                self.set_status(true, "历史记录已清空");
+                match self.shared.history().clear() {
+                    Ok(()) => self.set_status(true, "历史记录已清空"),
+                    Err(e) => self.set_status(
+                        false,
+                        format!("清空历史记录失败，原记录仍在：{e}"),
+                    ),
+                }
             }
             Some(Choice::Cancel) => self.history_clear_confirm = false,
             None => {}
@@ -1841,6 +1882,9 @@ impl SettingsApp {
         if self.edit.options.overlay_size == size
             && self.saved.options.overlay_size == size
         {
+            // 之前切换失败过：共享配置还停在上一个没落盘的档位，而界面已经点回已保存档位。
+            // 这里补同步一次，否则运行时悬浮条大小和界面显示对不上。
+            patch_shared_cfg(&self.shared_cfg, |cfg| cfg.options.overlay_size = size);
             return;
         }
         self.edit.options.overlay_size = size;
@@ -2369,7 +2413,7 @@ impl SettingsApp {
             UpdateState::Installed { version } => {
                 Some((format!("v{version} 已装好，重启后生效"), p.ok))
             }
-            UpdateState::Restarting => Some(("正在启动新版本…".to_string(), p.text)),
+            UpdateState::Restarting { .. } => Some(("正在启动新版本…".to_string(), p.text)),
             // 失败**不在这里显示**：它已经作为一条状态消息说出去了（那条会自然退场），
             // 留在这里会把之后所有状态消息（保存成功、麦克风刷新…）永久压住。
             UpdateState::Failed(_) => None,
@@ -2387,22 +2431,24 @@ impl SettingsApp {
         if snap.recording || snap.recognizing {
             return None;
         }
-        let (mut text, color) = if let Some(err) = &snap.error {
-            (err.clone(), p.danger)
-        } else if let Some((line, color)) = self.update_line(p) {
-            // 更新进度紧跟"识别错误"之后、普通提示之前：主人刚点了按钮，
-            // 这是他此刻最关心的一句话（"正在下载 42%"）
+        let (mut text, color) = if let Some((line, color)) = self.update_line(p) {
+            // 更新进度优先于上一次识别留下的旧错误：主人刚点了按钮，
+            // 正在检查/下载/重启是他此刻最关心的一句话，不能被旧错误永久挡住。
             (line, color)
         } else if let Some(status) = &self.status {
-            // 界面操作的反馈（已保存 / 保存失败 / 已开始测试…）也走这条
+            // 界面刚产生的新反馈（已保存 / 保存失败 / 更新失败…）优先于旧识别错误
             let c = if status.ok { p.ok } else { p.danger };
             (status.text.clone(), c)
+        } else if let Some(err) = &snap.error {
+            (err.clone(), p.danger)
         } else if let Some(notice) = &snap.notice {
             // 结果已放进剪贴板（通常是录音途中切了窗口）。用提醒色而不是危险色：
             // 这不是故障，但主人得知道"这次的字没自动打出去，去 Ctrl+V 粘"。
             (notice.clone(), p.warn)
         } else if let Some(res) = &snap.test_result {
-            return Some((format!("测试识别：{res}"), p.teal));
+            // 状态行是小字正文，必须用已校验达到 4.5:1 的深色成功色；
+            // 原来的装饰用亮青在浅色底上只有约 3:1，看不清。
+            return Some((format!("测试识别：{res}"), p.ok));
         } else {
             return None;
         };
@@ -2487,12 +2533,12 @@ impl SettingsApp {
                 self.update,
                 UpdateState::Checking
                     | UpdateState::Downloading { .. }
-                    | UpdateState::Restarting
+                    | UpdateState::Restarting { .. }
             );
             let label = match self.update {
                 UpdateState::Checking => "检查中…",
                 UpdateState::Downloading { .. } => "下载中…",
-                UpdateState::Restarting => "重启中…",
+                UpdateState::Restarting { .. } => "重启中…",
                 _ => "检查更新",
             };
             if ui
@@ -3838,9 +3884,6 @@ fn take_main_key(events: &[egui::Event]) -> Option<egui::Key> {
     })
 }
 
-/// 项目地址（「项目地址」按钮打开的那个链接）
-const PROJECT_URL: &str = "https://github.com/HaiSeaman/BBVoxi";
-
 /// 用系统默认浏览器打开项目地址。
 ///
 /// **不能用 `egui::Context::open_url` 或 `egui::Hyperlink`**：那两个只是把
@@ -3851,7 +3894,7 @@ const PROJECT_URL: &str = "https://github.com/HaiSeaman/BBVoxi";
 /// 不会闪黑窗，也不需要额外的依赖。
 #[cfg(windows)]
 fn open_project_page() -> Result<(), String> {
-    open_url(PROJECT_URL)
+    open_url(&update::project_url())
 }
 
 /// 打开任意网址（更新失败时的「手动下载」也走这里，逻辑一份就够）
@@ -3883,7 +3926,7 @@ fn open_url(url: &str) -> Result<(), String> {
 
 #[cfg(not(windows))]
 fn open_project_page() -> Result<(), String> {
-    open_url(PROJECT_URL)
+    open_url(&update::project_url())
 }
 
 #[cfg(not(windows))]
@@ -4235,6 +4278,59 @@ mod tests {
         );
     }
 
+    /// 回归：旧的识别错误不能把正在进行的更新进度/新的界面反馈压得看不见。
+    #[test]
+    fn active_update_progress_and_fresh_status_beat_stale_recognition_error() {
+        let p = Palette::of(false);
+        let mut app = test_util::app(Config::default(), |shared| {
+            shared.report("旧的识别错误");
+        });
+        app.update = UpdateState::Downloading {
+            version: "1.5.0".into(),
+            done: 1024,
+            total: 4096,
+        };
+        let (line, _) = app
+            .status_line_content(&p)
+            .expect("下载中状态行应有内容");
+        assert!(
+            line.contains("下载") && line.contains("25%"),
+            "旧的识别错误挡住了下载进度：{line}"
+        );
+        // 更新失败后的新反馈同样不能被旧识别错误挡住
+        app.apply_update_msg(UpdateMsg::Failed("下载失败：等待超时".into()));
+        let (line, _) = app
+            .status_line_content(&p)
+            .expect("更新失败反馈应可见");
+        assert!(
+            line.contains("更新失败"),
+            "新的失败反馈被旧识别错误挡住：{line}"
+        );
+    }
+
+    /// 托盘退出只应在“会改动程序文件”的下载/替换/重启期间被拦下，其它状态正常放行。
+    #[test]
+    fn update_in_progress_blocks_exit_only_while_downloading_or_restarting() {
+        let mut app = test_util::app(Config::default(), |_| {});
+        assert!(!app.update_in_progress(), "空闲不拦退出");
+        app.update = UpdateState::Checking;
+        assert!(!app.update_in_progress(), "只是查询版本不写程序文件，不拦退出");
+        app.update = UpdateState::Installed {
+            version: "1.5.0".into(),
+        };
+        assert!(!app.update_in_progress(), "装好等重启不拦普通退出");
+        app.update = UpdateState::Downloading {
+            version: "1.5.0".into(),
+            done: 1,
+            total: 10,
+        };
+        assert!(app.update_in_progress(), "下载/替换期间退出会破坏 exe，必须拦下");
+        app.update = UpdateState::Restarting {
+            version: "1.5.0".into(),
+        };
+        assert!(app.update_in_progress(), "正在拉起新进程时退出必须拦下");
+    }
+
     /// 后台线程异常退出（panic/被杀）时通道会断开：界面必须把"更新中"收掉，
     /// 否则按钮永远灰着、主人以为程序卡死，只能重启 —— 而他明明什么都没做错。
     #[test]
@@ -4280,7 +4376,9 @@ mod tests {
         let mut app = test_util::app(Config::default(), |_| {});
         let (tx, rx) = std::sync::mpsc::channel::<UpdateMsg>();
         app.update_rx = Some(rx);
-        app.update = UpdateState::Restarting;
+        app.update = UpdateState::Restarting {
+            version: "1.5.0".into(),
+        };
         tx.send(UpdateMsg::RestartOk).unwrap();
         drop(tx);
 
@@ -4294,6 +4392,11 @@ mod tests {
         assert!(
             !matches!(app.update, UpdateState::Failed(_)),
             "重启成功被误报成更新失败：{:?}",
+            app.update
+        );
+        assert!(
+            matches!(&app.update, UpdateState::Installed { version } if version == "1.5.0"),
+            "确认退出前要保留「已装好」弹窗，被忙/未保存拦下时还能再点重启：{:?}",
             app.update
         );
     }
@@ -4371,7 +4474,7 @@ mod tests {
     #[test]
     #[ignore = "会真的打开浏览器；需要时手动跑：cargo test open_project_page -- --ignored"]
     fn open_project_page_reports_success() {
-        assert_eq!(PROJECT_URL, "https://github.com/HaiSeaman/BBVoxi");
+        assert_eq!(update::project_url(), "https://github.com/HaiSeaman/BBVoxi");
         open_project_page().expect("ShellExecuteW 应该能打开项目地址");
     }
 
@@ -4813,6 +4916,27 @@ mod tests {
         assert_eq!(disk.options.overlay_size, OverlaySize::Large);
         assert_eq!(disk.qwen.api_key, "sk-saved", "不能顺手写进未保存的 API Key");
         assert_ne!(disk, editing);
+    }
+
+    /// 回归：切到大号时写盘失败（saved 仍是中号、共享配置已变大号），再点回中号，
+    /// 必须把运行时共享配置同步回中号，不能界面显示中号、悬浮条却还是大号。
+    #[test]
+    fn switching_back_after_failed_overlay_size_write_resyncs_runtime_size() {
+        let mut app = test_util::app(Config::default(), |_| {});
+        app.saved.options.overlay_size = OverlaySize::Medium;
+        // 模拟上一次点「大号」：edit 与共享配置都已是 Large，但 saved 仍停在 Medium
+        app.edit.options.overlay_size = OverlaySize::Large;
+        patch_shared_cfg(&app.shared_cfg, |cfg| {
+            cfg.options.overlay_size = OverlaySize::Large
+        });
+        // 再点回「中号」：控件已把 edit 写成中号，与 saved 一致
+        app.edit.options.overlay_size = OverlaySize::Medium;
+        app.apply_overlay_size_now(OverlaySize::Medium);
+        assert_eq!(
+            app.shared_cfg.lock().unwrap().options.overlay_size,
+            OverlaySize::Medium,
+            "运行时共享配置必须同步回中号"
+        );
     }
 
     /// 回归：悬浮条拖动后的位置同步只改 edit，不碰 saved；写盘若失败，

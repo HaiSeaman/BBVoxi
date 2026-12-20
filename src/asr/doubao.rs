@@ -268,8 +268,9 @@ impl Doubao {
                 }
             }
         } else if let Some(text) = result["text"].as_str() {
-            // 未开 show_utterances 时退回整段文本
-            partial = text.trim().to_string();
+            // 没有 utterances 时 result.text 是整段文本快照：按定稿快照处理，
+            // 才能覆盖（或撤回成空）旧定稿，而不是当成尾巴拼到旧定稿后面。
+            definite = text.trim().to_string();
         }
 
         // 结束标记在帧头的 flags 里（服务端实测最后一包 flags=0b0011），JSON 里没有该字段
@@ -278,13 +279,17 @@ impl Doubao {
         }
         // 定稿快照和上次一样（重复帧）就不再上报：不重复是"多打一份字"的另一半保证
         let mut newly_final = String::new();
-        if !definite.is_empty() && definite != self.reported {
+        let mut final_snapshot_changed = false;
+        // 空快照也算变化：二遍识别可能把之前定稿的内容整段撤回，
+        // 只比"非空才更新"会让旧文字永远留着、或者和整段文本拼出重复。
+        if definite != self.reported {
             self.reported = definite.clone();
             newly_final = definite;
+            final_snapshot_changed = true;
         }
         // `finished` 必须跟着文本一起上报：最后一包可能同时带着新定稿的句子，
         // 只回文本的话会话就等不到结束（主人松手后白等 8 秒超时）。
-        if !newly_final.is_empty() {
+        if final_snapshot_changed {
             // 最后一包可能同时带着「新定稿」和「还没定稿的尾巴」：定稿会清空状态里
             // 上一帧的未定稿尾部，而这一包就是终点、不会再有下一帧把尾巴补回来 ——
             // 所以收尾时直接把尾巴接在定稿后面一起交出去，否则最后几个字会被吞掉。
@@ -852,6 +857,44 @@ mod tests {
         // 同一句话再上报一次：内容没变，不重复
         t.absorb(d.parse(server_frame(&b2.to_string())));
         assert_eq!(t.final_text, "你好，世界。", "重复上报不能多打一份字");
+    }
+
+    /// 回归：定稿快照被撤回成空、或没有 utterances 时整段 result.text 当成修订版，
+    /// 都必须替换旧定稿，不能留着已撤回内容，也不能把整段拼成重复。
+    #[test]
+    fn empty_snapshot_and_plain_text_revision_replace_old_final() {
+        use crate::asr::Transcript;
+
+        let mut d = Doubao::new(&cfg(), &Options::default());
+        let mut t = Transcript::default();
+        let b1 = json!({ "result": { "utterances": [ { "text": "甲", "definite": true } ] } });
+        t.absorb(d.parse(server_frame(&b1.to_string())));
+        assert_eq!(t.final_text, "甲");
+
+        // 定稿被整段撤回：空快照也要上报替换，旧文字不能留在结果里
+        let b2 = json!({ "result": { "utterances": [] } });
+        let parsed = d.parse(server_frame(&b2.to_string()));
+        assert!(
+            matches!(&parsed, Parsed::Text { kind: Kind::Final, text, .. } if text.is_empty()),
+            "空定稿快照应作为空定稿上报，实际：{parsed:?}"
+        );
+        t.absorb(parsed);
+        assert_eq!(t.final_text, "", "被撤回的定稿不能继续留着");
+        assert!(t.display_text().is_empty());
+
+        // 重新出定稿后再收到整段文本修订：应当替换而不是拼成“乙乙丙”
+        let b3 = json!({ "result": { "utterances": [ { "text": "乙", "definite": true } ] } });
+        t.absorb(d.parse(server_frame(&b3.to_string())));
+        assert_eq!(t.final_text, "乙");
+        let b4 = json!({ "result": { "utterances": [], "text": "乙丙" } });
+        let parsed = d.parse(server_frame(&b4.to_string()));
+        assert!(
+            matches!(&parsed, Parsed::Text { kind: Kind::Final, text, .. } if text == "乙丙"),
+            "整段文本应作为定稿快照上报，实际：{parsed:?}"
+        );
+        t.absorb(parsed);
+        assert_eq!(t.final_text, "乙丙", "整段文本必须替换旧定稿");
+        assert!(t.partial_text.is_empty(), "整段文本不能再当成尾巴拼在旧定稿后面");
     }
 
     /// 坏帧不能被整帧静默吞掉：先记日志，连续多次解不出来再上报错误。
