@@ -594,11 +594,17 @@ async fn run_session(
         for _ in 0..20 {
             let left = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
+                let remaining = capture.rx.len();
                 log::log(format!(
                     "收尾发送残留音频已到 {:?} 时间预算，剩下的 {} 帧不再发送（末尾可能少几个字）",
                     DRAIN_BUDGET,
-                    capture.rx.len()
+                    remaining
                 ));
+                if remaining > 0 {
+                    failure.get_or_insert_with(|| {
+                        format!("收尾音频未发完（还有 {remaining} 帧），末尾可能缺几个字")
+                    });
+                }
                 break;
             }
             let Ok(frame) = capture.rx.try_recv() else {
@@ -611,10 +617,16 @@ async fn run_session(
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
                         log::log(format!("收尾发送残留音频失败：{e:#}"));
+                        failure.get_or_insert_with(|| {
+                            "收尾音频发送失败，末尾可能缺几个字".to_string()
+                        });
                         break;
                     }
                     Err(_) => {
                         log::log("收尾发送残留音频超时（网络不通）");
+                        failure.get_or_insert_with(|| {
+                            "收尾音频发送超时，末尾可能缺几个字".to_string()
+                        });
                         break;
                     }
                 },

@@ -743,6 +743,14 @@ impl SettingsApp {
         self.set_status(false, "正在录音或识别：等这句话说完再退出，不然这次就白说了");
     }
 
+    /// 更新重启在等待确认期间主人又开始了录音：本次不退出，说明稍后再点一次重启
+    pub fn warn_restart_busy(&mut self) {
+        self.set_status(
+            false,
+            "正在录音或识别：本次先不退出，等这句话说完再点一次「立刻重启」",
+        );
+    }
+
     /// 取走"该把窗口收起来了"这个请求（取走即清零，由 `main` 执行隐藏）
     pub fn take_hide_request(&mut self) -> bool {
         std::mem::take(&mut self.hide_requested)
@@ -794,6 +802,18 @@ impl SettingsApp {
         self.handle_capture(ui.ctx());
         let p = Palette::of(ui.visuals().dark_mode);
         apply_widget_style(ui, &p);
+
+        // 输入框这帧不显示或被禁用时，不能把输入法的组字状态留到下一次保存：
+        // 先主动丢掉未上屏 preedit，避免“切页后保存一直被拒”或把拼音原文收成词条。
+        if self.tab != Tab::Service {
+            self.hotwords_input.cancel_composition();
+        }
+        let sensitive_hidden = self.tab != Tab::Options
+            || (self.edit.provider == Provider::Qwen
+                && qwen_model_is_message(&self.edit.qwen.model));
+        if sensitive_hidden {
+            self.sensitive_words_input.cancel_composition();
+        }
 
         // 关窗确认画在最上层（有没保存的改动时才会出现）
         self.close_confirm(ui.ctx(), &p);
@@ -1149,18 +1169,25 @@ impl SettingsApp {
     }
 
     /// 把两个标签输入框里还没按回车的半截文字收进配置（保存/导出前都要做）
-    fn flush_tag_inputs(&mut self) {
+    fn flush_tag_inputs(&mut self) -> bool {
+        if self.hotwords_input.is_composing() || self.sensitive_words_input.is_composing() {
+            self.set_status(false, "输入法还在选字：请先把候选词选好上屏，再保存或导出");
+            return false;
+        }
         if self.hotwords_input.commit_pending() {
             self.edit.options.hotwords = self.hotwords_input.to_csv();
         }
         if self.sensitive_words_input.commit_pending() {
             self.edit.options.sensitive_words = self.sensitive_words_input.to_csv();
         }
+        true
     }
 
     /// 把当前看到的全部配置导出到 exe 同目录的 `bbvoxi-backup.json`
     fn export_config(&mut self) {
-        self.flush_tag_inputs();
+        if !self.flush_tag_inputs() {
+            return;
+        }
         match backup::export(&self.edit) {
             Ok(path) => self.set_status(
                 true,
@@ -1742,14 +1769,12 @@ impl SettingsApp {
         });
     }
 
-    /// 悬浮条位置同步：悬浮条拖动后写进共享配置，这里把设置窗口的工作副本
-    /// （edit / saved）一起对齐，避免下次点「保存」把拖动结果盖回去。
+    /// 悬浮条位置同步：拖动后只刷新设置窗的工作副本（edit），**不能把 saved 也改掉**。
+    /// saved 只能由 `persist_overlay_pos` 真正写盘成功后更新；否则写盘失败时界面会误以为
+    /// 位置已保存，既不亮「未保存」，重启后位置又悄悄回到旧的。
     pub fn sync_overlay_pos(&mut self, pos: Option<[i32; 2]>) {
         if self.edit.options.overlay_pos != pos {
             self.edit.options.overlay_pos = pos;
-        }
-        if self.saved.options.overlay_pos != pos {
-            self.saved.options.overlay_pos = pos;
         }
     }
 
@@ -2258,6 +2283,8 @@ impl SettingsApp {
             }
             Some(Choice::Discard) => {
                 self.discard_changes();
+                // 主题是点一下立即生效的；写盘失败后选「不保存」，界面视觉也要回到已保存主题
+                apply_theme(ctx, self.saved.theme);
                 self.confirm_close = false;
                 self.hide_requested = true;
             }
@@ -2514,7 +2541,9 @@ impl SettingsApp {
     /// 把错误显示出来，不能把改动悄悄丢掉。
     fn save(&mut self) -> bool {
         // 标签输入框里还没按回车的半截文字也要收进词典/敏感词，不能点保存就丢掉
-        self.flush_tag_inputs();
+        if !self.flush_tag_inputs() {
+            return false;
+        }
         // 先校验快捷键（只解析、不立刻切换钩子）：等配置真的落盘成功再切换。
         // 旧顺序是先让钩子生效再写盘 —— 写盘失败（磁盘满、配置被占用）时钩子已经
         // 换了新键、文件里还是旧键，重启前后行为不一致，且界面上只剩一句"保存失败"。
@@ -4784,6 +4813,21 @@ mod tests {
         assert_eq!(disk.options.overlay_size, OverlaySize::Large);
         assert_eq!(disk.qwen.api_key, "sk-saved", "不能顺手写进未保存的 API Key");
         assert_ne!(disk, editing);
+    }
+
+    /// 回归：悬浮条拖动后的位置同步只改 edit，不碰 saved；写盘若失败，
+    /// 必须继续算「未保存」，不能让新位置被误当成已落盘。
+    #[test]
+    fn overlay_pos_sync_keeps_saved_until_disk_write_succeeds() {
+        let mut app = test_util::app(Config::default(), |_| {});
+        assert_eq!(app.saved.options.overlay_pos, None);
+        app.sync_overlay_pos(Some([120, 340]));
+        assert_eq!(app.edit.options.overlay_pos, Some([120, 340]));
+        assert_eq!(app.saved.options.overlay_pos, None, "saved 不能提前变");
+        assert!(
+            app.has_unsaved_changes(),
+            "位置写盘失败后必须保留未保存提醒"
+        );
     }
 
     #[test]

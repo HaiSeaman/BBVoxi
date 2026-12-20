@@ -135,8 +135,8 @@ impl Capture {
     /// 它比直接 `drop(capture)` 好：`rx` 仍留在调用方手里，缓冲里已录下的帧
     /// 还能读完，不会把尾巴（往往正是主人松手前的那几个字）一起丢掉。
     pub fn stop(&self) {
-        self.stopped.store(true, Ordering::Relaxed);
-        self.level.store(0f32.to_bits(), Ordering::Relaxed);
+        self.stopped.store(true, Ordering::Release);
+        self.level.store(0f32.to_bits(), Ordering::Release);
     }
 
     /// 残留尾帧补发完了吗（见 `Feed::push` 开头）。
@@ -160,8 +160,8 @@ impl Drop for Capture {
     /// 轮询、麦克风一直被占着（Windows 的"正在使用麦克风"一直亮）到进程结束。
     /// 这一行把"忘了 stop"这条路整个收掉。
     fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Relaxed);
-        self.level.store(0f32.to_bits(), Ordering::Relaxed);
+        self.stopped.store(true, Ordering::Release);
+        self.level.store(0f32.to_bits(), Ordering::Release);
     }
 }
 
@@ -497,6 +497,18 @@ impl LevelMeter {
             self.count = 0;
         }
     }
+
+    /// 采集线程用：发布前后都检查停止标志，堵住「刚判完没停、stop 随即清零、
+    /// 回调又把旧 RMS 写回去」的交错；Release/Acquire 保证看到停止就一定能清回 0。
+    fn push_checked(&mut self, sample: f32, stopped: &AtomicBool) {
+        if stopped.load(Ordering::Acquire) {
+            return;
+        }
+        self.push(sample);
+        if stopped.load(Ordering::Acquire) {
+            self.out.store(0f32.to_bits(), Ordering::Release);
+        }
+    }
 }
 
 impl Feed {
@@ -517,7 +529,8 @@ impl Feed {
             let mono = self.sum / self.channels as f32;
             self.sum = 0.0;
             self.counted = 0;
-            self.meter.push(mono);
+            // 松手停止后只补发尾帧给识别，不再改实时音量；push_checked 连竞态也堵住。
+            self.meter.push_checked(mono, &self.stopped);
             self.resampler.push(mono);
             while let Some(sample) = self.resampler.pop() {
                 self.frame.push(sample);
@@ -1033,6 +1046,40 @@ mod tests {
         // 只补发一次：再来回调也不该重复发
         feed.push(&[0.1f32; 10]);
         assert!(rx.try_recv().is_err(), "残留尾帧只能补发一次，不能重复");
+    }
+
+    /// 回归：松手停止后补发尾帧只喂识别，不能再把旧音量写回原子值。
+    #[test]
+    fn tail_flush_after_stop_does_not_republish_old_level() {
+        let (tx, _rx) = channel::<Vec<i16>>(10);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let level = Arc::new(AtomicU32::new(0));
+        let mut feed = Feed {
+            resampler: Resampler::new(TARGET_RATE, TARGET_RATE),
+            frame: Vec::new(),
+            tx,
+            stopped: stopped.clone(),
+            tail_flushed: Arc::new(AtomicBool::new(false)),
+            frame_dropped: Arc::new(AtomicBool::new(false)),
+            tail_lost: Arc::new(AtomicBool::new(false)),
+            channels: 1,
+            sum: 0.0,
+            counted: 0,
+            dropped: false,
+            flushed: false,
+            meter: LevelMeter::new(32, level.clone()),
+        };
+        feed.push(&[0.5f32; 32]);
+        assert!(f32::from_bits(level.load(Ordering::Relaxed)) > 0.1, "录音时应发布真实音量");
+
+        stopped.store(true, Ordering::Relaxed);
+        level.store(0f32.to_bits(), Ordering::Relaxed); // 模拟 Capture::stop 清零
+        feed.push(&[0.5f32; 32]); // 停止后仍来一包回调（补尾）
+        assert_eq!(
+            f32::from_bits(level.load(Ordering::Relaxed)),
+            0.0,
+            "停止后补尾帧不能把旧音量重新写回原子值"
+        );
     }
 
     /// 停止时哪怕**没有**残留可补（正好整齐）也要置位 `tail_flushed` ——

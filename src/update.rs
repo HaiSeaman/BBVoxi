@@ -531,8 +531,8 @@ pub fn restart() -> Result<()> {
     std::thread::sleep(RESTART_SMOKE_WAIT);
     match child.try_wait() {
         Ok(None) => {
-            // 新版本确实起来了：旧版本备份没用了
-            let _ = std::fs::remove_file(backup_path(&exe));
+            // 新进程还活着只代表启动成功，不代表它已经拿到单实例锁并完成初始化。
+            // 备份留到新版本真正创建主界面后再由它自己清理，失败时还有退路。
             Ok(())
         }
         Ok(Some(status)) => {
@@ -810,4 +810,3 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 }
-

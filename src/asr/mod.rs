@@ -10,7 +10,6 @@ use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -543,37 +542,14 @@ pub fn merge_result(final_text: &str, partial_text: &str) -> String {
 }
 
 async fn forward_frames(mut stream: SplitStream<Ws>, tx: Sender<Message>) {
-    // 通道满时丢帧的计数（见下）：绝不能因为通道满就去 await，否则读取任务被
-    // 卡住，TCP 接收缓冲又会被填满、最终拖垮整条连接。
-    let mut dropped: u64 = 0;
+    // 通道满时用 await 反压而不是丢帧：服务端的定稿/错误/结束帧若被丢掉，
+    // 会话可能白等到超时或漏掉末尾几个字。反压最多让读取任务短暂等一下消费者，
+    // 通道仍有界、内存不会无上限增长；接收端退出时 send 返回错误自然收工。
     while let Some(item) = stream.next().await {
         match item {
             Ok(msg) => {
-                if matches!(msg, Message::Close(_)) {
-                    // **关闭帧是唯一的例外**：它带的是服务端为什么收场（正常收尾还是
-                    // 过载/鉴权掉线）。之前它也走 try_send，通道一满就被丢掉 ——
-                    // 会话只看到"读线程结束"，把一次正常收尾报成"连接被服务端中断"，
-                    // 关闭码和原因也全丢。
-                    // 反正连接马上就要结束，这里 await 一下是安全的
-                    // （"绝不能 await"那条规矩针对的是还在跑的正常帧）。
-                    let _ = tx.send(msg).await;
+                if tx.send(msg).await.is_err() {
                     break;
-                }
-                // 其余帧用 try_send（不阻塞）：满了就丢这一帧，读取任务永远向前走
-                match tx.try_send(msg) {
-                    Ok(()) => {}
-                    Err(TrySendError::Full(_)) => {
-                        dropped += 1;
-                        // 限流记日志：第一条 + 之后每 64 条记一次，
-                        // 既能看到"在丢帧"，又不会每帧刷一条把日志冲爆
-                        if dropped == 1 || dropped % 64 == 0 {
-                            crate::log::log(format!(
-                                "ASR 帧处理不过来，已丢弃 {dropped} 帧（通道容量 {MSG_CHANNEL_CAPACITY}）"
-                            ));
-                        }
-                    }
-                    // 接收端已退出：读取任务收工
-                    Err(TrySendError::Closed(_)) => break,
                 }
             }
             Err(e) => {

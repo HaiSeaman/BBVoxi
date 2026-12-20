@@ -1,9 +1,9 @@
 [package]
 name = "bbvoxi"
-# Cargo 要求 version 为 SemVer 三段式（1.6.5）；界面上以 v1.6.5 原样显示，
+# Cargo 要求 version 为 SemVer 三段式（1.6.6）；界面上以 v1.6.6 原样显示，
 # 主人靠它分辨"我测的到底是不是新版"，**自动更新也是拿它跟 GitHub 上的最新版本比**。
 # 发新版时务必改这里（只改发布产物名不行），详见 README「发布新版本」一节。
-version = "1.6.5"
+version = "1.6.6"
 edition = "2021"
 description = "BBVoxi - Windows 语音输入法：按住快捷键说话，松开即自动输入到光标处"
 rust-version = "1.80"
@@ -43,14 +43,17 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Registry",
     "Win32_System_SystemInformation", # GetLocalTime：日志本地时间戳
     "Win32_System_DataExchange",      # 剪贴板读写（兜底粘贴用）
+    "Win32_System_LibraryLoader",     # 取本程序模块句柄：创建悬浮条毛玻璃下层窗口
     "Win32_System_Memory",            # GlobalAlloc：剪贴板内存必须内核托管
     "Win32_System_Ole",               # CF_UNICODETEXT 常量
     "Win32_Graphics_Gdi",             # SetWindowRgn/CreateRoundRectRgn：悬浮条圆角窗口
+    "Win32_Graphics_Dwm",             # DwmEnableBlurBehindWindow：恢复悬浮条前景逐像素透明
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",                 # ShellExecuteW：用系统浏览器打开项目地址
     "Win32_UI_WindowsAndMessaging",
     "Win32_Media_Audio",              # PlaySoundW：开始录音「咚」、识别完成「叮」的提示音
 ] }
+
 # 自动更新用：查 GitHub 最新发布 + 下载 exe。
 # 版本**故意钉在 ~3.2**：ureq 3.3 起要求 rustc ≥1.85，而本项目向主人承诺的是
 # 「Rust 1.80+ 就能编」（见 README）。放开成 3.x 会让那条承诺悄悄失效 ——
@@ -68,6 +71,11 @@ sha2 = "0.10.9"
 # 安全替换**正在运行的自己**：Windows 不许覆盖运行中的 exe，这个库按标准姿势做
 # 「旧的改名让位 → 新的就位 → 下次启动清掉旧文件」，比自己手写可靠
 self-replace = "1.5.0"
+
+# 悬浮条圆角真毛玻璃：Windows 10 的 HostBackdropBrush + 几何圆角裁剪。
+# 关闭默认的 raw-window-handle 功能：这里直接传已有窗口句柄，不需要额外依赖。
+[target.'cfg(windows)'.dependencies]
+haze = { version = "0.3", default-features = false }
 
 [profile.release]
 opt-level = "z"

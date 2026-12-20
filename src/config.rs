@@ -1,6 +1,6 @@
 //! 配置模型与持久化。三家 API 地址写死在此，用户只填凭据与模型。
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -494,7 +494,7 @@ fn dir() -> Result<PathBuf> {
 
 /// 返回 (配置, 是否首次运行即配置文件不存在)
 pub fn load_or_default() -> Result<(Config, bool)> {
-    Ok(load_from(&dir()?.join("config.json")))
+    load_from(&dir()?.join("config.json"))
 }
 
 /// 从指定文件读配置（`load_or_default` 的实现，**单独抽出来是为了能单测**：
@@ -503,9 +503,9 @@ pub fn load_or_default() -> Result<(Config, bool)> {
 /// 返回 (配置, 是否首次运行即配置文件不存在)。
 /// 语义注意：只有"文件不存在"才算首次运行，**读失败不算** —— 拿读失败当首次运行，
 /// 会让界面显示成"全新安装"，主人以为自己的配置被清了。
-fn load_from(file: &std::path::Path) -> (Config, bool) {
+fn load_from(file: &std::path::Path) -> Result<(Config, bool)> {
     if !file.exists() {
-        return (Config::default(), true);
+        return Ok((Config::default(), true));
     }
     // 读失败（文件被写坏成非法 UTF-8、权限被拒、被独占锁住等）也回退默认值，而不是把
     // 错误往上抛：main 里的 `?` 传播出去后，release 版是 windows_subsystem="windows"，
@@ -513,8 +513,10 @@ fn load_from(file: &std::path::Path) -> (Config, bool) {
     let text = match std::fs::read_to_string(file) {
         Ok(t) => t,
         Err(e) => {
-            backup_unreadable(file, &format!("读取失败：{e}"));
-            return (Config::default(), false);
+            if !backup_unreadable(file, &format!("读取失败：{e}")) {
+                bail!("配置文件读取失败且无法先备份原文件，为避免覆盖原配置本次不启动：{e}");
+            }
+            return Ok((Config::default(), false));
         }
     };
     // ponytail: 配置损坏时回退默认值，不让用户被一个坏文件卡死
@@ -531,13 +533,15 @@ fn load_from(file: &std::path::Path) -> (Config, bool) {
                     crate::log::log(format!("升级配置后写回失败（下次启动会再试一遍）: {e}"));
                 }
             }
-            (cfg, false)
+            Ok((cfg, false))
         }
         Err(e) => {
             // 不能用 eprintln!：release 下 windows_subsystem="windows"，没有控制台，
             // 这一行会直接消失。这里不是"恢复默认"就完了 —— 主人需要知道凭据为什么没了。
-            backup_unreadable(file, &format!("解析失败：{e}"));
-            (salvage_keys(&text), false)
+            if !backup_unreadable(file, &format!("解析失败：{e}")) {
+                bail!("配置文件解析失败且无法先备份原文件，为避免覆盖原配置本次不启动：{e}");
+            }
+            Ok((salvage_keys(&text), false))
         }
     }
 }
@@ -577,19 +581,25 @@ fn salvage_keys(text: &str) -> Config {
 /// 操作（改个开关点保存，甚至只切一下主题就会立即落盘），就会把那个其实好好的
 /// 配置文件覆盖成空配置 —— API Key 全部永久丢失，而且毫无提示。
 /// 另存一份之后，最坏也能把它改回 `config.json` 救回来。
-fn backup_unreadable(file: &std::path::Path, why: &str) {
+fn backup_unreadable(file: &std::path::Path, why: &str) -> bool {
     let backup = file.with_extension("json.bad");
     let saved = std::fs::copy(file, &backup);
     match saved {
-        Ok(_) => crate::log::log(format!(
-            "配置文件无法使用（{why}）：原文件已另存为 {}，本次先用默认配置启动。\
-             想恢复的话把它改回 config.json 即可。",
-            backup.display()
-        )),
-        Err(e) => crate::log::log(format!(
-            "配置文件无法使用（{why}），而且另存备份也失败了（{e}）：\
-             **在确认之前先别点保存**，否则原文件会被默认配置覆盖。"
-        )),
+        Ok(_) => {
+            crate::log::log(format!(
+                "配置文件无法使用（{why}）：原文件已另存为 {}，本次先用默认配置启动。\
+                 想恢复的话把它改回 config.json 即可。",
+                backup.display()
+            ));
+            true
+        }
+        Err(e) => {
+            crate::log::log(format!(
+                "配置文件无法使用（{why}），而且另存备份也失败了（{e}）：\
+                 为保护原文件，本次不启动，也绝不写入默认配置覆盖它。"
+            ));
+            false
+        }
     }
 }
 
@@ -1086,7 +1096,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.options.sound_volume = 500;
         cfg.save_to(&path).unwrap();
-        let (loaded, _) = load_from(&path);
+        let (loaded, _) = load_from(&path).expect("可读配置应正常加载");
         assert_eq!(loaded.options.sound_volume, SOUND_VOLUME_MAX);
         let disk: Config = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
@@ -1255,7 +1265,7 @@ mod tests {
         // 1) 写坏成非法 JSON：原文件必须被另存为 config.json.bad
         let broken = r#"{"provider":"qwen","qwen":{"api_key":"sk-主人的密钥"#; // 截断的 JSON
         std::fs::write(&path, broken).unwrap();
-        let (cfg, first_run) = load_from(&path);
+        let (cfg, first_run) = load_from(&path).expect("坏 JSON 在备份成功后应回退默认配置");
         assert!(!first_run, "读失败不算首次运行（界面不该显示成全新安装）");
         assert_eq!(cfg, Config::default(), "读不出来时先用默认值启动");
         let backup = path.with_extension("json.bad");
@@ -1280,16 +1290,31 @@ mod tests {
             ..Config::default()
         };
         good.save_to(&path).unwrap();
-        let (back, first_run) = load_from(&path);
+        let (back, first_run) = load_from(&path).expect("正常配置应能读回");
         assert!(!first_run);
         assert_eq!(back.qwen.api_key, "sk-正常的");
         assert!(!backup.exists(), "正常读取不该产生备份文件");
 
         // 3) 文件不存在 = 首次运行
         let _ = std::fs::remove_file(&path);
-        let (_, first_run) = load_from(&path);
+        let (_, first_run) = load_from(&path).expect("文件不存在应视为首次运行");
         assert!(first_run, "文件不存在才算首次运行");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归：读失败且连备份也做不了时，必须拒绝启动，绝不能悄悄用默认配置把原文件盖掉。
+    #[test]
+    fn unreadable_config_without_backup_refuses_to_start() {
+        let dir = std::env::temp_dir().join(format!("bbvoxi_nobackup_{}", uuid::Uuid::new_v4()));
+        let path = dir.join("config.json");
+        std::fs::create_dir_all(&path).unwrap(); // 路径是目录：读失败，复制备份也失败
+        let result = load_from(&path);
+        assert!(
+            result.is_err(),
+            "无法备份时不能返回可写的默认配置，否则下一次保存会毁掉原文件"
+        );
+        assert!(path.is_dir(), "原路径不得被改写覆盖");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

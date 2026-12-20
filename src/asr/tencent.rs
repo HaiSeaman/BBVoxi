@@ -217,7 +217,9 @@ fn append_chunk_text(acc: &mut String, piece: &str) {
 fn build_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_global(Some(Duration::from_secs(30)))
+        // 单段最长 55 秒 WAV（Base64 后约 2.35MB），要覆盖上传 + 服务端识别 + 回包；
+        // 旧值 30 秒在慢网/代理下可能连正常语音都传不完就误报超时。
+        .timeout_global(Some(Duration::from_secs(90)))
         // 非 2xx 也把响应体读回来，才能把 TokenHub 的中文错误说明展示给主人
         .http_status_as_error(false)
         .user_agent(concat!("BBVoxi/", env!("CARGO_PKG_VERSION")))

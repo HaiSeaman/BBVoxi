@@ -110,8 +110,27 @@ impl DictionaryTagInput {
     /// 把输入框里还没提交的文字转成标签（点击保存 / 失焦时调用）。
     /// 返回是否新增了标签。
     pub fn commit_pending(&mut self) -> bool {
+        // 输入法组字期间 input 里是 preedit 原文（如拼音），不是主人最终要的词条；
+        // 此时绝不能收成标签，必须等候选词上屏后再提交。
+        if self.ime_composing {
+            return false;
+        }
         let cur = std::mem::take(&mut self.input);
         self.push_words(&cur)
+    }
+
+    /// 当前是否正由输入法组字（拼音/候选词还没上屏）。
+    pub fn is_composing(&self) -> bool {
+        self.ime_composing
+    }
+
+    /// 组字被外力打断（切页、输入框被禁用/隐藏、失焦）：丢掉还没上屏的 preedit，
+    /// 不能把它留在 input 里等下一次保存误当正式词条。
+    pub fn cancel_composition(&mut self) {
+        if self.ime_composing {
+            self.ime_composing = false;
+            self.input.clear();
+        }
     }
 
     /// 输入框里是否还有没按逗号/回车提交的待定文字。
@@ -142,6 +161,9 @@ impl DictionaryTagInput {
         let mut changed = false;
 
         // 1) 先根据本帧 IME 事件更新组字状态：preedit 非空 = 正在组字
+        if !enabled {
+            self.cancel_composition();
+        }
         if focused {
             ui.input(|inp| {
                 for ev in &inp.events {
@@ -156,8 +178,8 @@ impl DictionaryTagInput {
                     }
                 }
             });
-        } else {
-            self.ime_composing = false;
+        } else if self.ime_composing {
+            self.cancel_composition();
         }
 
         // 2) 组字期间不处理分隔/回车/退格（交给 TextEdit 与输入法自己处理）
@@ -424,6 +446,46 @@ mod tests {
         assert!(c.pop_last());
         assert!(c.tags.is_empty());
         assert!(!c.pop_last());
+    }
+
+    /// 回归：输入法组字中的原始拼音（preedit）绝不能被当词条提交，候选上屏后才提交。
+    #[test]
+    fn commit_pending_never_saves_raw_ime_preedit() {
+        let mut c = DictionaryTagInput {
+            input: "baokemeng".into(),
+            ime_composing: true,
+            ..Default::default()
+        };
+        assert!(!c.commit_pending(), "组字中不能提交");
+        assert!(c.tags.is_empty(), "原始拼音不能变成标签");
+        assert_eq!(c.input, "baokemeng", "组字原文要留给输入法继续处理");
+        assert!(c.has_pending(), "未上屏文字仍算未保存，关闭前要提醒");
+
+        // 输入法提交中文上屏后才允许收成标签
+        c.ime_composing = false;
+        c.input = "宝可梦".into();
+        assert!(c.commit_pending());
+        assert_eq!(c.tags, vec!["宝可梦"]);
+    }
+
+    /// 回归：切页/禁用/失焦打断组字时必须丢掉未上屏的原文，不能留到下次保存。
+    #[test]
+    fn cancel_composition_drops_unsent_preedit() {
+        let mut c = DictionaryTagInput {
+            tags: vec!["已有词".into()],
+            input: "baokemeng".into(),
+            ime_composing: true,
+        };
+        c.cancel_composition();
+        assert!(!c.is_composing());
+        assert!(c.input.is_empty(), "被打断的拼音原文必须清掉");
+        assert_eq!(c.tags, vec!["已有词"]);
+        assert!(!c.commit_pending(), "清掉后保存不应再凭空多一个标签");
+
+        // 非组字状态下调用不影响已经打好的正常半截词
+        c.input = "半截正常词".into();
+        c.cancel_composition();
+        assert_eq!(c.input, "半截正常词");
     }
 
     /// 点击标签右侧的 `×` 要真的能删掉那个标签（自定义绘制的芯片也要能点）

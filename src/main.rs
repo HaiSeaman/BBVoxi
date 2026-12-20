@@ -63,12 +63,6 @@ fn main() -> Result<()> {
         WakeEvent::signal_running_instance();
         return Ok(());
     }
-    // 上次更新留下的旧版本备份：新版本已经能正常启动，留着只会让主人误会。
-    // 接班实例（--updated）不清：它要是刚起来就退，老进程还要靠这份备份回滚。
-    if !updated_restart {
-        update::cleanup_stale_backup();
-    }
-
     let (cfg, first_run) = config::load_or_default().map_err(|e| {
         // release 版没有控制台：不写日志的话主人只看到"双击毫无反应"，连哪一步挂了都不知道
         log::log(format!("读取配置失败：{e:#}"));
@@ -291,26 +285,37 @@ fn setup_cjk_font(ctx: &egui::Context) {
         "C:\\Windows\\Fonts\\msyh.ttc",
         "C:\\Windows\\Fonts\\simhei.ttf",
     ];
-    let Some(data) = CANDIDATES.iter().find_map(|p| std::fs::read(p).ok()) else {
-        log::log("未找到系统中文字体，界面中文可能显示为方块");
-        return;
-    };
     let mut fonts = egui::FontDefinitions::default();
     fonts
         .font_data
-        .insert("cjk".to_owned(), egui::FontData::from_owned(data).into());
-    // 中文优先用微软雅黑；等宽族（计时数字、键帽）让自带的等宽字体排第一、
-    // 中文放最后兜底 —— 计时数字才会等宽不跳动，笔画也更清晰。
-    fonts
-        .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default()
-        .insert(0, "cjk".to_owned());
-    fonts
-        .families
-        .entry(egui::FontFamily::Monospace)
-        .or_default()
-        .push("cjk".to_owned());
+        .insert(
+            "hud".to_owned(),
+            egui::FontData::from_static(include_bytes!("../assets/fonts/BBVoxiHudDigits.ttf")).into(),
+        );
+    // 悬浮条计时专用圆体（M PLUS Rounded 1c ExtraBold，仅裁剪保留数字与冒号，SIL OFL 1.1）。
+    fonts.families.insert(
+        egui::FontFamily::Name("hud".into()),
+        vec!["hud".to_owned(), "cjk".to_owned()],
+    );
+    // 中文优先用微软雅黑；等宽族（键帽、设置页数值）仍让自带等宽字体排第一、中文兜底。
+    match CANDIDATES.iter().find_map(|p| std::fs::read(p).ok()) {
+        Some(data) => {
+            fonts
+                .font_data
+                .insert("cjk".to_owned(), egui::FontData::from_owned(data).into());
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "cjk".to_owned());
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push("cjk".to_owned());
+        }
+        None => log::log("未找到系统中文字体，界面中文可能显示为方块"),
+    }
     ctx.set_fonts(fonts);
 }
 
@@ -362,6 +367,8 @@ struct App {
     win_pos: [f32; 2],
     /// 重复启动 exe 时的唤醒通道
     wake: Option<WakeEvent>,
+    /// 首次真正跑进事件循环后再清更新备份：配置读取/界面初始化失败时备份仍留着可回滚
+    startup_cleanup_pending: bool,
     open_item: MenuItem,
     record_item: MenuItem,
     lock_item: MenuItem,
@@ -447,6 +454,7 @@ impl App {
             ever_shown: start_visible,
             win_pos,
             wake,
+            startup_cleanup_pending: true,
             open_item: MenuItem::new("打开设置", true, None),
             record_item: MenuItem::new("开始录音", true, None),
             lock_item: MenuItem::new(
@@ -589,6 +597,12 @@ impl App {
 impl eframe::App for App {
     /// eframe 0.35：窗口隐藏时仍会调用 logic，托盘状态都在这里维护
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 已经进入正常事件循环，清掉上次升级留下的旧版备份；任何更早的启动失败都会
+        // 在到达这里之前返回，备份仍然保留，供主人手动恢复。
+        if self.startup_cleanup_pending {
+            self.startup_cleanup_pending = false;
+            update::cleanup_stale_backup();
+        }
         // 「启动后直接缩在后台」这件事必须在这里补发，不能只靠 NativeOptions 的
         // `with_visible(false)`：eframe 在首帧渲染完之后会**无条件**把窗口设成可见
         // （epi_integration::post_rendering），那一下会盖掉我们的隐藏请求。
@@ -674,9 +688,18 @@ impl eframe::App for App {
         // 这里只负责**收尾退出** —— 托盘图标必须先析构，否则它会残留在托盘里
         // （`process::exit` 不跑 Drop），和托盘菜单里的「退出」是同一套规矩。
         if self.settings.take_restart_request() {
-            log::log("更新完成，退出本进程交给新版本");
-            self.tray = None;
-            std::process::exit(0);
+            // 点「立刻重启」到后台确认新进程活着的这半秒里，主人仍可能按快捷键开始录音；
+            // 真正退出前再查一次，正在说话就留下，绝不硬杀会话。
+            let snap = self.shared.snapshot();
+            if snap.recording || snap.recognizing {
+                log::log("更新重启被拦下：等待期间又开始了录音或识别");
+                self.show_settings(ctx);
+                self.settings.warn_restart_busy();
+            } else {
+                log::log("更新完成，退出本进程交给新版本");
+                self.tray = None;
+                std::process::exit(0);
+            }
         }
 
         while let Ok(event) = MenuEvent::receiver().try_recv() {
@@ -777,14 +800,10 @@ impl eframe::App for App {
         self.settings.ui(ui);
     }
 
-    /// 清屏颜色：主窗口不透明（设置页自己铺满底色），悬浮条视口透明（只画胶囊）。
-    /// 默认的 clear_color 带透明度，会让透明视口的四角蒙上一层灰，所以这里显式给 0 透明度。
-    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        if visuals.dark_mode {
-            [13.0 / 255.0, 16.0 / 255.0, 23.0 / 255.0, 0.0]
-        } else {
-            [242.0 / 255.0, 245.0 / 255.0, 250.0 / 255.0, 0.0]
-        }
+    /// 清屏统一用全透明黑：主窗口由设置页自己铺不透明底色；悬浮条前景窗口只画波形/时间，
+    /// 背景由独立毛玻璃窗口提供。清屏若带主题 RGB，会在抗锯齿边缘混进底色形成彩边。
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
     }
 }
 
