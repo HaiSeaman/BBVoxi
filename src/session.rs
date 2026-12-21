@@ -363,6 +363,9 @@ async fn run_session(
 
     if !cfg.credentials_ready() {
         shared.fail("请先在设置中填写完整的服务商凭据");
+        // 启动失败前主人可能已经又按了开始/停止：不收掉的话 worker 会拿旧指令
+        // 立刻再开一次"幽灵会话"，把这次失败提示顶掉。
+        discard_tail_commands(rx, shared);
         return;
     }
 
@@ -400,6 +403,7 @@ async fn run_session(
             // `{e:#}` 打出整条因果链：麦克风起不来时真正的原因（被独占、被拔掉、
             // 格式不支持）都在链里，只打最外层那句"打开麦克风输入流失败"等于没说
             shared.fail(format!("{e:#}"));
+            discard_tail_commands(rx, shared);
             return;
         }
     };
@@ -417,6 +421,7 @@ async fn run_session(
         Ok(c) => c,
         Err(e) => {
             shared.fail(format!("{e:#}"));
+            discard_tail_commands(rx, shared);
             return;
         }
     };
@@ -828,6 +833,11 @@ async fn run_session(
     }
 
     let text = client.take_result();
+    // 发结束帧/等最终结果期间主人按下的取消，必须在交付文字之前再确认一次：
+    // 不能等到交付完才看，否则取消后字仍然被打了出去。
+    if drain_pending_commands(rx, shared) {
+        return finish_cancelled(shared, rx, &mut typer, client);
+    }
     // 识别出文字了：「叮」一声告诉主人结果出来了（没识别到内容、测试模式都不出声；
     // 开关关闭或音量为 0 时 sound 自己会静音）
     if !test && !text.is_empty() {
@@ -876,18 +886,20 @@ async fn run_session(
             Some(e) if !reason.contains(e.as_str()) => format!("{reason}；服务端提示：{e}"),
             _ => reason,
         };
-        deliver_after_failure(shared, &cfg, &mut typer, recorded, test, &text, &reason).await;
+        // 先清收尾期间排队的旧按键，再交付结果；deliver_after_failure 最后才把状态
+        // 切到空闲/失败，这样主人看到空闲后立刻按的新开始指令不会被当成旧指令丢掉。
         discard_tail_commands(rx, shared);
+        deliver_after_failure(shared, &cfg, &mut typer, recorded, test, &text, &reason).await;
         return;
     }
 
     if text.is_empty() {
+        discard_tail_commands(rx, shared);
         // 服务端有明确错误就显示它，否则提示没识别到内容
         match asr_error {
             Some(e) => shared.fail(e),
             None => shared.fail("没有识别到内容，请靠近麦克风再说一次"),
         }
-        discard_tail_commands(rx, shared);
         return;
     }
     let char_count = text.chars().count();
@@ -900,13 +912,12 @@ async fn run_session(
         // 空闲状态放到清完旧按键之后：否则界面先显示空闲，主人这时按下的开始指令
         // 会被当成“收尾按键”一起清掉，白按一次。
         discard_tail_commands(rx, shared);
-        shared.update(|s| {
-            s.recording = false;
-            s.recognizing = false;
-            s.test_mode = false;
-        });
-        shared.repaint();
-        return;
+    shared.update(|s| {
+        s.recording = false;
+        s.recognizing = false;
+        s.test_mode = false;
+    });
+    return;
     }
 
     // 收尾：把最终文本交付出去（能打进光标处就打，打不了就进剪贴板）。
@@ -956,7 +967,6 @@ async fn run_session(
         s.recognizing = false;
         s.test_mode = false;
     });
-    shared.repaint();
 }
 
 /// 收尾期间的按键一律丢弃（麦克风已释放，录不到内容）。
@@ -1007,6 +1017,9 @@ fn finish_cancelled(
     shared.mark_cancelled();
     typer.cancel(foreground_window());
     drop(client);
+    // 先清掉收尾期间排队的旧指令，最后才把界面切回空闲：顺序反了的话，
+    // 界面刚显示空闲、主人立刻按下的新开始指令会被当成旧指令丢掉。
+    discard_tail_commands(rx, shared);
     shared.update(|s| {
         s.recording = false;
         s.recognizing = false;
@@ -1014,7 +1027,6 @@ fn finish_cancelled(
         s.test_result = None;
         s.test_mode = false;
     });
-    discard_tail_commands(rx, shared);
     log::log("已取消本次录音（音频与结果已丢弃，连接直接释放）");
 }
 
@@ -1192,47 +1204,46 @@ async fn deliver_after_failure(
     text: &str,
     reason: &str,
 ) {
-    if text.trim().is_empty() {
+    let message = if text.trim().is_empty() {
         // 什么都没识别到：如实报失败原因（比含糊的"没有识别到内容"有用得多）
-        shared.fail(reason.to_string());
-        return;
-    }
-    let count = text.chars().count();
-    if test {
-        // 测试模式：结果只回显在设置窗底部的状态行里，一个字都不许往外打
-        shared.fail(format!("{reason}（已识别到的 {count} 字）"));
-        return;
-    }
-    // 失败会话的文字也要能在「历史记录」里找回：交付提示会说“可在设置窗手动复制”，
-    // 剪贴板也可能随后被别的程序覆盖。只记历史，不计入成功统计。
-    if let Err(e) =
-        shared
-            .history()
-            .record_checked(history::now_local_timestamp(), recorded, text.to_string())
-    {
-        log::log(format!("失败会话的历史记录保存失败：{e}"));
-    }
-    match deliver_result(shared, cfg, typer, text).await {
-        Delivery::Typed { clipboard } => {
-            let extra = match clipboard {
-                None => String::new(),
-                Some(Ok(())) => "，并留了一份到剪贴板".to_string(),
-                Some(Err(why)) => format!("（没能留进剪贴板：{why}）"),
-            };
-            log::log(format!("会话中途失败，已把识别到的 {count} 字输入到光标处"));
-            shared.fail(format!(
-                "{reason}；识别到的 {count} 字已输入到光标处{extra}"
-            ));
+        reason.to_string()
+    } else {
+        let count = text.chars().count();
+        if test {
+            // 测试模式：结果只回显在设置窗底部的状态行里，一个字都不许往外打
+            format!("{reason}（已识别到的 {count} 字）")
+        } else {
+            // 失败会话的文字也要能在「历史记录」里找回：交付提示会说“可在设置窗手动复制”，
+            // 剪贴板也可能随后被别的程序覆盖。只记历史，不计入成功统计。
+            if let Err(e) =
+                shared
+                    .history()
+                    .record_checked(history::now_local_timestamp(), recorded, text.to_string())
+            {
+                log::log(format!("失败会话的历史记录保存失败：{e}"));
+            }
+            match deliver_result(shared, cfg, typer, text).await {
+                Delivery::Typed { clipboard } => {
+                    let extra = match clipboard {
+                        None => String::new(),
+                        Some(Ok(())) => "，并留了一份到剪贴板".to_string(),
+                        Some(Err(why)) => format!("（没能留进剪贴板：{why}）"),
+                    };
+                    log::log(format!("会话中途失败，已把识别到的 {count} 字输入到光标处"));
+                    format!("{reason}；识别到的 {count} 字已输入到光标处{extra}")
+                }
+                Delivery::HandedOff(notice) => {
+                    log::log("会话中途失败，且主人不在原窗口：结果改走剪贴板");
+                    format!("{reason}；{notice}")
+                }
+                Delivery::Failed(message) => {
+                    log::log(format!("会话中途失败，且注入被拒：{message}"));
+                    format!("{reason}；{message}")
+                }
+            }
         }
-        Delivery::HandedOff(notice) => {
-            log::log("会话中途失败，且主人不在原窗口：结果改走剪贴板");
-            shared.fail(format!("{reason}；{notice}"));
-        }
-        Delivery::Failed(message) => {
-            log::log(format!("会话中途失败，且注入被拒：{message}"));
-            shared.fail(format!("{reason}；{message}"));
-        }
-    }
+    };
+    shared.fail(message);
 }
 
 /// 实时阶段把中间结果同步到光标处。

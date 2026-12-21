@@ -4,7 +4,7 @@
 
 BBVoxi 是一个 Windows 桌面语音输入工具：**按住快捷键说话，松开后识别结果自动输入到当前光标处**，像正常打字一样，不需要额外窗口。
 
-> **当前版本**：v1.7.1（2026-12-21）　|　**运行平台**：Windows 10 1809+ / Windows 11（x86_64）　|　**许可**：MIT（内置计时字体为 SIL OFL 1.1）
+> **当前版本**：v1.7.2（2026-12-21）　|　**运行平台**：Windows 10 1809+ / Windows 11（x86_64）　|　**许可**：MIT（内置计时字体为 SIL OFL 1.1）
 
 ---
 
@@ -21,9 +21,10 @@ BBVoxi 是一个 Windows 桌面语音输入工具：**按住快捷键说话，�
 
 ### 悬浮录音条
 - 录音时在屏幕底部显示全圆角浅色毛玻璃胶囊（默认主屏底部居中），只显示**彩色音符竖条 + 计时**。
-- **音符随声音上下双向长高回落**：静音是一排 4.1px 小圆点；说话时圆点从中心向上、向下对称拉长成圆头竖条，声音越大越长，停声后平滑缩回；两头小、中间大，圆心始终固定在水平中线上。
-- 提供**小 / 中 / 大**三档大小（`182×40 / 185×41 / 188×42`），切换立即生效。
-- 未锁定时可按住胶囊拖动并记住位置；锁定后鼠标点击穿透，只能从「通用」页顶部的悬浮条设置或托盘菜单解锁；支持恢复默认位置。
+- **音符随声音上下双向长高回落**：静音是一排小圆点（小号 4.1px，中号 8.2px，大号 12.3px，随档位等比）；说话时圆点从中心向上、向下对称拉长成圆头竖条，声音越大越长，停声后平滑缩回；两头小、中间大，圆心始终固定在水平中线上。
+- 提供**小 / 中 / 大**三档大小（`182×40 / 364×80 / 546×120` 逻辑像素，即 1 / 2 / 3 倍），圆角（20/40/60）、波形圆点、间距、计时字号（16/32/48）、描边与毛玻璃圆角一起等比放大，切换立即生效。
+- 未锁定时可按住胶囊拖动并记住位置；锁定后鼠标点击穿透，只能从「通用」页顶部的悬浮条设置或托盘菜单解锁；支持恢复默认位置。多显示器时按悬浮条所在屏幕的工作区夹位置。
+- 悬浮条设置（显示开关、大小三档、固定位置）在设置页点一下立即生效并保存，写盘失败会退回原状态。
 - 识别完成直接隐藏；Esc 取消时约 0.18 秒快速淡出（只淡前景音符与计时，不淡玻璃底）。
 - 启动时先隐藏创建小窗、设置好圆角与系统透明后再显示，避免开始录音瞬间闪出白色/半透明涂层。
 
@@ -52,13 +53,13 @@ BBVoxi 是一个 Windows 桌面语音输入工具：**按住快捷键说话，�
 - 设置窗底部「检查更新」：查询 GitHub 最新发布 → 确认 → 下载 → 校验 SHA-256 → 备份旧版本 → 替换自身 → 重启。
 - 优先使用系统代理，失败可手动下载；下载/安装/重启期间不允许托盘退出，避免程序文件停在半成品状态。
 - 更新前旧版本备份采用临时文件完整写入后改名；新版本正常启动后自动清理备份。
-- 手动发布：改 `Cargo.toml` 版本号 → `cargo build --release` → 将 `target\release\bbvoxi.exe` 复制为 `dist\BBVoxi-<版本>.exe` → 在 GitHub 创建 Release（Tag 为版本号，如 `v1.7.1`）并上传该 exe。
+- 手动发布：改 `Cargo.toml` 版本号 → `cargo build --release` → 将 `target\release\bbvoxi.exe` 复制为 `dist\BBVoxi-<版本>.exe` → 在 GitHub 创建 Release（Tag 为版本号，如 `v1.7.2`）并上传该 exe。
 
 ---
 
 ## 快速开始
 
-1. 从 GitHub Releases 下载 `BBVoxi-1.7.1.exe`，放到可写目录（不要放在只读的 `Program Files` 下，否则更新/配置备份可能失败）后双击运行；托盘出现图标，首次运行会弹出设置窗。
+1. 从 GitHub Releases 下载 `BBVoxi-1.7.2.exe`，放到可写目录（不要放在只读的 `Program Files` 下，否则更新/配置备份可能失败）后双击运行；托盘出现图标，首次运行会弹出设置窗。
 2. 打开「语音服务」页，选择服务商并填写凭据：千问/豆包填对应 API Key；腾讯云实时接口填 AppID、SecretID、SecretKey（旧 TokenHub API Key 不能用于实时接口）。豆包可在「识别选项」页的「延迟档位」选择 low / medium / high（默认 high）。
 3. 点「测试识别（5 秒）」并说话，确认结果只显示在设置窗底部状态行（不会向外打字）。
 4. 在「识别选项 / 通用」按习惯调整开关、快捷键、麦克风、提示音、主题和悬浮条显示（悬浮条设置在「通用」页顶部），点右下角「保存」。
@@ -131,7 +132,7 @@ BBVoxi 将数据保存在当前用户的 `%APPDATA%\BBVoxi\` 目录，配置备�
 
 ```powershell
 cargo build --release   # 产物：target\release\bbvoxi.exe
-cargo test              # 单元测试：399 通过 / 8 条需真机/联网的手动用例默认忽略
+cargo test              # 单元测试：405 通过 / 8 条需真机/联网的手动用例默认忽略
 cargo clippy --all-targets -- -D warnings
 ```
 
@@ -145,10 +146,10 @@ cargo test --bin bbvoxi glass_backdrop_attaches_in_hidden_window -- --ignored --
 
 ```powershell
 cargo build --release
-Copy-Item target\release\bbvoxi.exe dist\BBVoxi-1.7.1.exe -Force
+Copy-Item target\release\bbvoxi.exe dist\BBVoxi-1.7.2.exe -Force
 ```
 
-然后在 GitHub 新建 Release：Tag `v1.7.1`（或 `1.7.1`），标题 `BBVoxi 1.7.1`，上传 `dist\BBVoxi-1.7.1.exe`（只传这一个 exe；从 v1.7.1 起自动更新会精确匹配 `BBVoxi-<版本>.exe`）。发布说明与文案可直接使用 `docs/RELEASE_v1.7.1.md`、`docs/GITHUB发布文案-v1.7.1.md`。
+然后在 GitHub 新建 Release：Tag `v1.7.2`（或 `1.7.2`），标题 `BBVoxi 1.7.2`，上传 `dist\BBVoxi-1.7.2.exe`（只传这一个 exe；自动更新会精确匹配 `BBVoxi-<版本>.exe`）。发布说明与文案可直接使用 `docs/RELEASE_v1.7.2.md`、`docs/GITHUB发布文案-v1.7.2.md`。
 
 ---
 
@@ -186,9 +187,9 @@ build.rs        将 icon.ico 编译进 exe 资源
 
 ## 文档索引
 
-- [v1.7.1 发布说明](./docs/RELEASE_v1.7.1.md)｜[版本简介](./docs/v1.7.1-版本简介.md)｜[实现报告](./docs/豆包实时接口升级与界面设置整理实现报告-v1.7.1.md)
-- [GitHub 发布文案 v1.7.1](./docs/GITHUB发布文案-v1.7.1.md)｜[English release copy](./docs/GITHUB_RELEASE_v1.7.1_EN.md)
-- [上一版 v1.7.0 发布说明](./docs/RELEASE_v1.7.0.md)｜[v1.7.0 版本简介](./docs/v1.7.0-版本简介.md)
+- [v1.7.2 发布说明](./docs/RELEASE_v1.7.2.md)｜[版本简介](./docs/v1.7.2-版本简介.md)｜[实现报告](./docs/全量审查与悬浮条等比缩放实现报告-v1.7.2.md)
+- [GitHub 发布文案 v1.7.2](./docs/GITHUB发布文案-v1.7.2.md)｜[English release copy](./docs/GITHUB_RELEASE_v1.7.2_EN.md)
+- [上一版 v1.7.1 发布说明](./docs/RELEASE_v1.7.1.md)｜[v1.7.1 版本简介](./docs/v1.7.1-版本简介.md)
 - [版本历史与全部旧版本说明](./docs/版本历史.md)
 - [自动更新方案](./docs/自动更新方案.md)
 - [AI 语音模型功能开关模块开发方案](./docs/AI语音模型功能开关模块开发方案.md)

@@ -43,8 +43,6 @@ pub struct Doubao {
     /// 这样既保留同一句的幂等替换，又不依赖 item_id 的字符串格式。
     item_ids: HashMap<String, i64>,
     next_item_id: i64,
-    /// 是否已经收到 `session.closed`（或会话失败）。
-    finished: bool,
     /// 是否收到 `session.closed`：只有它才表示会话正常收尾。
     closed: bool,
 }
@@ -57,7 +55,6 @@ impl Doubao {
             options: options.clone(),
             item_ids: HashMap::new(),
             next_item_id: 1,
-            finished: false,
             closed: false,
         }
     }
@@ -97,15 +94,15 @@ impl Doubao {
                 return self.fail("豆包返回了二进制消息；新版实时接口应当只返回 JSON 文本事件");
             }
             Message::Close(frame) => {
-                self.finished = true;
-                if self.closed {
-                    return Parsed::Finished;
-                }
                 // 官方示例：没收到 session.closed 就断开，一律按失败处理，不能当正常结束
+                // 异常关闭码无论何时都要把原因带出去，不能被“已收到 session.closed”吞掉。
                 if let Some(f) = &frame {
                     if f.code != tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal {
                         return super::parse_close("豆包", frame);
                     }
+                }
+                if self.closed {
+                    return Parsed::Finished;
                 }
                 return Parsed::Error(
                     "豆包连接在收到 session.closed 之前关闭，尾句结果可能不完整".into(),
@@ -167,7 +164,6 @@ impl Doubao {
             }
             EVENT_CLOSED => {
                 self.closed = true;
-                self.finished = true;
                 Parsed::Finished
             }
             EVENT_ERROR => {
@@ -179,12 +175,10 @@ impl Doubao {
                     Parsed::Warning(message)
                 } else {
                     // 还没建好会话就报错：连接没法继续，必须把官方原因报给主人
-                    self.finished = true;
                     Parsed::Error(format_error("豆包创建会话被拒绝", &value["error"]))
                 }
             }
             EVENT_FAILED => {
-                self.finished = true;
                 Parsed::Error(format_error("豆包会话失败", &value["error"]))
             }
             _ => Parsed::Ignored,
@@ -192,7 +186,6 @@ impl Doubao {
     }
 
     fn fail(&mut self, message: &str) -> Parsed {
-        self.finished = true;
         crate::log::log(message);
         Parsed::Error(message.to_string())
     }
@@ -830,7 +823,6 @@ mod tests {
             matches!(parsed, Parsed::Warning(_)),
             "ready 后的 error 应是可恢复警告"
         );
-        assert!(!d.finished, "可恢复错误不能结束会话");
         assert!(t.absorb(parsed).is_none());
         assert!(!t.done, "可恢复警告不能把录制会话停掉");
         assert!(
@@ -959,7 +951,6 @@ mod tests {
             json!({"type": "some.future.event"}),
         ] {
             assert!(matches!(d.parse(event(v)), Parsed::Ignored));
-            assert!(!d.finished);
         }
     }
 
@@ -981,6 +972,22 @@ mod tests {
         ));
         // 收到 session.closed 后再来的正常关闭帧仍按正常结束处理
         assert!(matches!(d2.parse(Message::Close(None)), Parsed::Finished));
+
+        // 已收到 session.closed 后仍收到异常关闭码：不能吞掉原因
+        let mut d2b = Doubao::new(&cfg(), &Options::default());
+        let _ = d2b.parse(created());
+        assert!(matches!(
+            d2b.parse(event(json!({"type": EVENT_CLOSED}))),
+            Parsed::Finished
+        ));
+        let close = Message::Close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+            code: CloseCode::Error,
+            reason: "server busy".into(),
+        }));
+        match d2b.parse(close) {
+            Parsed::Error(e) => assert!(e.contains("server busy"), "{e}"),
+            other => panic!("收到 session.closed 后异常关闭码仍要报错，实际：{other:?}"),
+        }
 
         // 异常关闭码仍然要带原因报错（即使已收到 session.closed 也不该出现，但别吞掉诊断）
         let mut d3 = Doubao::new(&cfg(), &Options::default());

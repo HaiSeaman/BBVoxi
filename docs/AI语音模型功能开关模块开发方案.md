@@ -3,7 +3,7 @@
 > 目标：把三家语音识别服务**官方真实支持**的可调功能，做成软件里看得见、拨得动、拨了真生效的开关；
 > 同时把现在那些「拨了也不接线」的假开关修掉。
 >
-> 核对时间：2026-12-15；最新增补：2026-12-21（v1.7.1，见 §十九）。官方文档随时会变，所有结论都标了来源链接（见文末）。
+> 核对时间：2026-12-15；最新增补：2026-12-21（v1.7.2，见 §二十）。官方文档随时会变，所有结论都标了来源链接（见文末）。
 >
 > **状态：已实施，随 v1.5.0（2026-12-15）发布。** 实施结果与偏差记录见 §5.4 与 §7 的说明；
 > 实际测试为 258 条通过 / 0 失败 / 8 条标 `ignore` 的手动用例。
@@ -103,7 +103,7 @@
 | 全局快捷键 | `hotkey.rs` | 低级键盘钩子、按住/松开识别、改键捕捉；**v1.6.0 起** 录音中 Esc 取消 |
 | 悬浮录音条 | `overlay.rs` | **v1.6.0 新增**：录音中屏幕底部圆角彩虹波形 + 大号等宽计时、拖动记住位置、锁定穿透、三档大小；同进程 deferred 视口、Win32 圆角窗口区域、不抢焦点；**v1.6.1** 留白对称重做、计时彩虹色、三档尺寸重排 |
 | 提示音 | `sound.rs` | **v1.6.1 新增**：运行时长弦波合成提示音（开始录音「咚」G5 / 识别出文字「叮」G6）、0~200% 音量分档缓存、`PlaySoundW` 异步播放；与模型无关 |
-| 设置界面 | `ui.rs` | **v1.7.1 起三个页签**（语音服务 / 识别选项 / 通用；原悬浮条设置并入通用页顶部，识别选项按共用/服务商专属分区）；所有开关、键帽式快捷键、状态条、"测试识别"；「极光青春」深/浅配色；顶部统计/状态胶囊、个人词典下方识别历史；豆包延迟下拉/腾讯实际引擎显示/千问特性置灰/密钥独立显示/导入拦截/更新弹窗保存并重启等 |
+| 设置界面 | `ui.rs` | **v1.7.1 起三个页签**（语音服务 / 识别选项 / 通用；原悬浮条设置并入通用页顶部，识别选项按共用/服务商专属分区）；所有开关、键帽式快捷键、状态条、"测试识别"；「极光青春」深/浅配色；顶部统计/状态胶囊、个人词典下方识别历史；豆包延迟下拉/腾讯实际引擎显示/千问特性置灰/密钥独立显示/导入拦截/更新弹窗保存并重启等；**v1.7.2 起悬浮条显示开关、锁定开关、大小档位均点一下立即生效并落盘，写盘失败回退** |
 | 使用统计 | `stats.rs` | **v1.6.2 新增**：累计录音毫秒 / 识别条数 / 识别字数，`stats.json` 加载与原子写盘（与模型无关） |
 | 识别历史 | `history.rs` | **v1.6.2 新增**：最多 500 条识别记录（时间/耗时/文字），`history.json` 加载与原子写盘、记录/清空写锁、时间与耗时格式化（与模型无关） |
 | 公共存储 | `storage.rs` | **v1.6.2 新增**：数据目录 `%APPDATA%\BBVoxi` 与原子写盘工具，配置 / 统计 / 历史 / 日志共用 |
@@ -985,9 +985,9 @@ HMAC-SHA1 签名；而 **腾讯云 TokenHub 大模型服务平台**的语音识�
 
 ---
 
-## 十九、v1.7.1 补充：豆包新版实时接口、设置分区与全仓修复（2026-12-21，当前实现）
+## 十九、v1.7.1 补充：豆包新版实时接口、设置分区与全仓修复（2026-12-21，历史快照）
 
-> 本节是 v1.7.1 的现行实现依据；§一～§十八均为历史版本快照。完整官方核对、逐项实现与测试记录见 [实现报告](./豆包实时接口升级与界面设置整理实现报告-v1.7.1.md) 与 [RELEASE_v1.7.1.md](./RELEASE_v1.7.1.md)。
+> 本节是 v1.7.1 的实现记录；§一～§十八为更早的历史快照，**现行实现（v1.7.2）见 §二十**。完整官方核对、逐项实现与测试记录见 [实现报告](./豆包实时接口升级与界面设置整理实现报告-v1.7.1.md) 与 [RELEASE_v1.7.1.md](./RELEASE_v1.7.1.md)。
 
 ### 19.1 三家现行端点、鉴权与默认模型
 
@@ -1133,3 +1133,46 @@ HMAC-SHA1 签名；而 **腾讯云 TokenHub 大模型服务平台**的语音识�
 - `Cargo.toml`/`Cargo.lock` 版本 `1.7.1`，配置版本仍 `3`；直接依赖 `21 → 20`（移除未使用的 `flate2`，无新增包）。
 - 产物 `dist\BBVoxi-1.7.1.exe`，**9,287,680 字节**，SHA-256 `9b19a0f394dbb78ad772491105825052b8c23f0e78f823d5229ca6bbf859994e`。
 - 未使用维护者真实密钥在线调用，未做真机 GUI/麦克风人工验收；豆包新接口需账号开通新版实时语音识别 2.0，悬浮条防闪观感需主人实机确认。
+
+---
+
+## 二十、v1.7.2 补充：悬浮条三档等比放大、设置即时生效与全量审查修复（2026-12-21，当前实现）
+
+> 本节是 v1.7.2 的现行实现依据；§一～§十九为历史版本记录。完整修复记录见 [全量审查与悬浮条等比缩放实现报告-v1.7.2.md](./全量审查与悬浮条等比缩放实现报告-v1.7.2.md) 与 [RELEASE_v1.7.2.md](./RELEASE_v1.7.2.md)。配置版本仍为 3，直接依赖仍 20 个（无增删）。
+
+### 20.1 悬浮条三档等比放大（`src/overlay.rs`）
+
+- `Metrics` 新增 `scale: f32`，`metrics(size)` 用 `scale = match size { Small => 1.0, Medium => 2.0, Large => 3.0 }` 导出全部尺寸：
+  - 宽 `182×scale`（= 18×2 + 80 + 14 + 52）、高 `40×scale`；内边距 18、波形宽 80、间距 14、时间宽 52、字号 16 均乘 `scale`；圆角 `h/2`。
+  - 小 182×40 / 中 364×80 / 大 546×120；圆角 20/40/60；圆点直径 4.1/8.2/12.3；圆点间距 6/12/18；字号 16/32/48；满声波形最大高度 24×scale。
+- `Layout` 带上 `scale`；`wave_geom` 的 `dot_d/pitch/max_height`、`draw_wave` 的柔光半径、`draw_timer` 的数字与冒号阴影、`draw_glass_gradient` 的 `inset`、`draw_iridescent_rim` 四层描边的 `inset/width` 全部乘 `scale`。纯矢量绘制 + 物理像素吸附，不做位图拉伸。
+- 毛玻璃下层：`GlassBackdrop::follow(raw, &m)` 检测 `haze.style().radius` 与 `m.radius` 不一致时调用 `haze.set_style(glass_style(m))`，档位切换时下层圆角同步。
+- 多显示器：`work_area(raw: Option<isize>, ppp)` 改用 `MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)` + `GetMonitorInfoW` 取 `rcWork`，按窗口所在显示器工作区夹位置；`main_work_area(ppp)` 保留 `SPI_GETWORKAREA` 作兜底。`frame()` 用 `st.hwnd`、拖动时用 `overlay_raw`。
+- 收尾帧：`frame()` 非活跃分支不再清 `st.last`，改为记录 `closing_at = Instant::now()`；`paint()` 的收尾帧仅在 `closing_at` 存在且未超过 250ms 时沿用上一帧，否则透明清屏返回，避免空闲很久后把上一次录音的旧画面画出来。`live` 时清 `closing_at`。
+- 位置重载：新增 `OverlayBridge::reload_position()`（清 `st.pos`）；`frame()` 在 `st.pos` 为空时按最新 `saved_pos` 重新定位（再夹到工作区），否则走 `default_position`。
+- 测试：`size_presets_scale_proportionally` 断言 1/2/3 倍与各项尺寸；`drawn_pill_geometry_follows_each_size_preset` 实际跑 egui 绘制检查三档胶囊宽高、圆点宽度；`runtime_size_change_reaches_overlay_viewport_builder` 检查视口尺寸随配置变化；`closing_frame_never_leaves_blank_white_canvas` 增加 250ms 时效断言。
+
+### 20.2 设置即时生效与位置一致性（`src/ui.rs`、`src/main.rs`）
+
+- `overlay_section`：显示开关（`show_recording_pill`）与锁定开关（`overlay_locked`）点一下立即调用 `apply_overlay_pill_visibility_now` / `set_overlay_locked` 落盘并只 `patch_shared_cfg` 对应字段；大小档位 `apply_overlay_size_now` 写盘失败把共享配置退回 `saved` 档位；显示开关写盘失败同样回退；`set_overlay_locked` 写盘失败把编辑区开关退回 `saved`。
+- 拖动位置：`main.rs` 改为先 `take_pos_to_persist()` → `persist_overlay_pos(pos)` 落盘，成功后才 `sync_overlay_pos(shared_pos)`；`persist_overlay_pos` 写盘失败把共享配置与编辑区退回 `saved.options.overlay_pos` 并置 `overlay_pos_reset = true`；`reset_overlay_pos_now` 成功也置该标记；`main.rs` 取走后调 `overlay.reload_position()`。
+- 导入提示文案改为「请先点『保存』，或关闭窗口时选『不保存』，再导入配置」（界面并无独立的「放弃改动」按钮）。
+- 设置页悬浮条大小说明文字改为「按 1 / 2 / 3 倍同步放大」。
+
+### 20.3 全量审查修复
+
+- **腾讯云（`asr/tencent.rs`）**：响应必须带整数 `code`，缺失或非整数直接 `Parsed::Error`，不再默认 0 当成功、不让握手就绪；新增单测 `missing_or_non_integer_code_is_an_error_not_success`。
+- **豆包（`asr/doubao.rs`）**：`Message::Close` 先判断异常关闭码并带原因报错，再判断 `closed` 返回 `Finished`；删除只写不读的 `finished` 字段及所有赋值、测试断言。
+- **千问（`asr/qwen.rs`、`asr/mod.rs`）**：`Qwen` 新增 `pending_context`，`on_final_sentence` 生成帧时不提前改 `sent_context`；`confirm_outgoing()` 发送成功后提交，`restore_outgoing()` 发送失败放回队列；`AsrClient::flush_outgoing` 发送失败时把当前帧与剩余帧放回队列并返回错误，全部成功才 `confirm_outgoing()`。`pcm_message(pcm)` 合并千问/腾讯重复的音频帧构造。
+- **会话（`session.rs`）**：`finish_cancelled` 先 `discard_tail_commands` 再 `shared.update` 切空闲；中途失败路径先清队列再调 `deliver_after_failure`；空结果路径先清队列再 `shared.fail`；`final text` 交付前再确认一次取消；删除成功路径两处重复 `shared.repaint()`。
+- **托盘（`main.rs`）**：`sync_tray` 的提示文字错误优先于 `notice`，旧提示不再盖住真正失败原因；更新过期注释。
+- **音频（`audio.rs`）**：音量表批大小按 `in_rate / channels / 30` 折算，多声道发布频率不再慢一半；`Feed::flush_tail_if_stopped` 抽出并在 `Drop for Feed` 中调用，设备报错停止后补发尾帧；停止后满帧因通道满丢弃也置 `tail_lost`。
+- **实时打字（`typer.rs`）**：`diff` 比对前忽略 `\r`；`execute` 退格成功后先按公共前缀更新 `sent`，补打部分失败时把已提交部分追加进 `sent`；`cancel` 在注入失败过时仍按 `sent` 退格，退格中途失败则置 `backspace_failed` 不再盲目退格；新增 `common_prefix`、`cancel_units` 与对应单测。
+- **热键（`hotkey.rs`）**：`owns_win_in_system` 不再把已补发的 `replayed_win` 当作还按着，避免补发后单独按 Ctrl 误触发 Ctrl+Win。
+
+### 20.4 测试与产物（v1.7.2）
+
+- `cargo test --bin bbvoxi`：**405 passed / 0 failed / 8 ignored**；`cargo clippy --all-targets -- -D warnings` 零警告；`cargo build --release --locked` 成功（Rust 1.97.1）。
+- `Cargo.toml`/`Cargo.lock` 版本 `1.7.2`；配置版本仍 `3`；直接依赖仍 20 个无增删。
+- 产物 `dist\BBVoxi-1.7.2.exe`，**9,294,848 字节**，SHA-256 `bf1f958f416c23f636ebcb31d9f2945f3d7ada47744c3ac5f425ec6cd5cf6bae`（与 `target\release\bbvoxi.exe` 指纹一致）。
+- 未使用维护者真实密钥在线实测，未做真机 GUI/多屏/麦克风人工验收；悬浮条高清与等比靠矢量绘制原理和自动测试保证，大号 546×120 占屏较明显。

@@ -451,8 +451,12 @@ where
         counted: 0,
         dropped: false,
         flushed: false,
-        // 约每 33ms 发布一次音量：悬浮条 30fps 刷新足够用，回调里只做一次平方累加
-        meter: LevelMeter::new(((in_rate / 30).max(1)) as usize, handles.level),
+        // 约每 33ms 发布一次音量：悬浮条 30fps 刷新足够用，回调里只做一次平方累加。
+        // 批大小按单声道样本数算，所以要除以声道数，否则多声道设备会慢一半以上。
+        meter: LevelMeter::new(
+            ((in_rate / channels.max(1) as u32 / 30).max(1)) as usize,
+            handles.level,
+        ),
     };
     device
         .build_input_stream(config, move |data: &[T], _| feed.push(data), on_err, None)
@@ -563,6 +567,11 @@ impl Feed {
                                 self.dropped = true;
                                 self.frame_dropped.store(true, Ordering::Relaxed);
                             }
+                            // 停止后通道满丢掉的是"尾巴"（含主人刚说完的语音），
+                            // 同样要留下痕迹，不能只靠不足一帧的分支置位。
+                            if self.stopped.load(Ordering::Relaxed) {
+                                self.tail_lost.store(true, Ordering::Relaxed);
+                            }
                         }
                         // 接收端已退出，采集收工
                         Err(TrySendError::Closed(_)) => self.stopped.store(true, Ordering::Relaxed),
@@ -570,31 +579,45 @@ impl Feed {
                 }
             }
         }
-        // 停止后把不足一帧的残留样本、以及重采样器里还压着的样本一起补发出去。
-        // 不补的话它们会随 `drop(stream)` 一起丢掉 —— 每次录音的尾巴会固定少最多
-        // 100ms 语音。不补零：ASR 接受任意长度的 PCM，真实的短帧比"后面接一段假静音"更准。
-        if self.stopped.load(Ordering::Relaxed) && !self.flushed {
-            self.flushed = true;
-            // 升采样时一次 push 可能攒了好几个输出样本，先全部吐出来
-            while let Some(s) = self.resampler.flush() {
-                self.frame.push(s);
-            }
-            if !self.frame.is_empty() {
-                let tail = std::mem::take(&mut self.frame);
-                // 通道可能已经满了（网络慢时缓冲会攒到 100 帧）：这时这一帧
-                // ——往往正是主人松手前那几个字——会被丢掉。丢掉本身没法避免
-                // （回调里不能等），但**必须留下痕迹**：否则现象只是"最后一个
-                // 字少了"，日志里一条线索都没有。痕迹同样只置标志，由采集线程
-                // 落日志（见 `log_callback_notes`）。
-                if self.tx.try_send(tail).is_err() {
-                    self.tail_lost.store(true, Ordering::Relaxed);
-                }
-            }
-            // 告诉会话"尾巴已经补完了"：它在收尾时等这个标志，而不是睡一个
-            // 固定时长（固定时长在回调周期长的设备上会等不到，尾巴照样丢）。
-            // 即使这次没有残留可补，也必须置位 —— "补完了"就是"以后没有了"。
-            self.tail_flushed.store(true, Ordering::Relaxed);
+        self.flush_tail_if_stopped();
+    }
+
+    /// 停止后把不足一帧的残留样本、以及重采样器里还压着的样本一起补发出去。
+    /// 不补的话它们会随 `drop(stream)` 一起丢掉 —— 每次录音的尾巴会固定少最多
+    /// 100ms 语音。不补零：ASR 接受任意长度的 PCM，真实的短帧比"后面接一段假静音"更准。
+    fn flush_tail_if_stopped(&mut self) {
+        if !self.stopped.load(Ordering::Relaxed) || self.flushed {
+            return;
         }
+        self.flushed = true;
+        // 升采样时一次 push 可能攒了好几个输出样本，先全部吐出来
+        while let Some(s) = self.resampler.flush() {
+            self.frame.push(s);
+        }
+        if !self.frame.is_empty() {
+            let tail = std::mem::take(&mut self.frame);
+            // 通道可能已经满了（网络慢时缓冲会攒到 100 帧）：这时这一帧
+            // ——往往正是主人松手前那几个字——会被丢掉。丢掉本身没法避免
+            // （回调里不能等），但**必须留下痕迹**：否则现象只是"最后一个
+            // 字少了"，日志里一条线索都没有。痕迹同样只置标志，由采集线程
+            // 落日志（见 `log_callback_notes`）。
+            if self.tx.try_send(tail).is_err() {
+                self.tail_lost.store(true, Ordering::Relaxed);
+            }
+        }
+        // 告诉会话"尾巴已经补完了"：它在收尾时等这个标志，而不是睡一个
+        // 固定时长（固定时长在回调周期长的设备上会等不到，尾巴照样丢）。
+        // 即使这次没有残留可补，也必须置位 —— "补完了"就是"以后没有了"。
+        self.tail_flushed.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Feed {
+    /// 设备中途报错（拔掉/禁用/驱动错误）后声卡可能不再送回调：此时只剩
+    /// 采集线程在 `drop(stream)`，在这里补发尾帧并置位完成标志，避免尾巴丢掉、
+    /// 会话白等 300ms 超时。Drop 跑在采集线程上，不在音频回调里，发送是安全的。
+    fn drop(&mut self) {
+        self.flush_tail_if_stopped();
     }
 }
 

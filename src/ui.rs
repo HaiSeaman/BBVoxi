@@ -445,6 +445,8 @@ pub struct SettingsApp {
     hotwords_input: DictionaryTagInput,
     /// 点「导入配置」后读到的备份，等主人在确认弹窗里点确认才覆盖生效
     import_preview: Option<backup::ImportPreview>,
+    /// 配置里的悬浮条位置被重置/回滚过：通知主程序让悬浮条窗口按新配置重新定位
+    overlay_pos_reset: bool,
 }
 
 impl SettingsApp {
@@ -487,6 +489,7 @@ impl SettingsApp {
             sensitive_words_input,
             hotwords_input,
             import_preview: None,
+            overlay_pos_reset: false,
         };
         // 一开始就把麦克风列出来：主人打开「通用」页时下拉栏里就该有东西可选，
         // 而不是要他自己先想起来点一下「刷新」。
@@ -798,6 +801,11 @@ impl SettingsApp {
     /// 取走"该把窗口收起来了"这个请求（取走即清零，由 `main` 执行隐藏）
     pub fn take_hide_request(&mut self) -> bool {
         std::mem::take(&mut self.hide_requested)
+    }
+
+    /// 取走「悬浮条位置已重置」标记（主程序据此让悬浮条立刻重新定位）。
+    pub fn take_overlay_pos_reset(&mut self) -> bool {
+        std::mem::take(&mut self.overlay_pos_reset)
     }
 
     /// 窗口隐藏到托盘时取消快捷键捕捉，避免钩子一直处于暂停状态
@@ -1237,7 +1245,7 @@ impl SettingsApp {
         if self.has_unsaved_changes() {
             self.set_status(
                 false,
-                "有改动还没保存：请先点「保存」或「放弃改动」，再导入配置",
+                "有改动还没保存：请先点「保存」，或关闭窗口时选「不保存」，再导入配置",
             );
             return;
         }
@@ -1824,6 +1832,7 @@ impl SettingsApp {
     /// 悬浮条设置区（已从独立页签搬到「通用」页顶部）：
     /// 显示开关、大小三档、锁定（鼠标穿透）、恢复默认位置。
     fn overlay_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let shown_before = self.edit.options.show_recording_pill;
         setting_row(
             ui,
             p,
@@ -1832,9 +1841,14 @@ impl SettingsApp {
             &mut self.edit.options.show_recording_pill,
             true,
         );
+        // 与大小/锁定一致：显示开关点一下就立即生效并保存，不用等「保存」；
+        // 否则保存后运行时还是旧值，点「不保存」反而可能已改掉运行时开关。
+        if self.edit.options.show_recording_pill != shown_before {
+            self.apply_overlay_pill_visibility_now(self.edit.options.show_recording_pill);
+        }
         sep(ui, p);
         ui.label(body("悬浮条大小").strong().color(p.text));
-        ui.label(small("小 / 中 / 大，默认中号；圆角与波形比例同步放大").color(p.muted));
+        ui.label(small("小 / 中 / 大，默认中号；圆角、波形与数字按 1 / 2 / 3 倍同步放大").color(p.muted));
         ui.add_space(4.0);
         let sizes = [OverlaySize::Small, OverlaySize::Medium, OverlaySize::Large];
         let picked = segmented(
@@ -1850,6 +1864,7 @@ impl SettingsApp {
             self.apply_overlay_size_now(size);
         }
         sep(ui, p);
+        let locked_before = self.edit.options.overlay_locked;
         setting_row(
             ui,
             p,
@@ -1858,6 +1873,10 @@ impl SettingsApp {
             &mut self.edit.options.overlay_locked,
             true,
         );
+        // 与显示开关/大小一致：点一下立即生效并落盘，不必再点「保存」。
+        if self.edit.options.overlay_locked != locked_before {
+            self.set_overlay_locked(self.edit.options.overlay_locked);
+        }
         sep(ui, p);
         ui.horizontal(|ui| {
             let gap = ui.spacing().item_spacing.x;
@@ -1900,10 +1919,39 @@ impl SettingsApp {
         disk.options.overlay_pos = Some(pos);
         if let Err(e) = disk.save() {
             self.set_status(false, format!("保存悬浮条位置失败：{e:#}"));
+            // 写盘失败：把共享副本里的位置退回已保存的旧值，避免运行时与磁盘不一致
+            let old = self.saved.options.overlay_pos;
+            patch_shared_cfg(&self.shared_cfg, |cfg| cfg.options.overlay_pos = old);
+            self.edit.options.overlay_pos = old;
+            self.overlay_pos_reset = true;
             return;
         }
         self.saved = disk;
         self.edit.options.overlay_pos = Some(pos);
+    }
+
+    /// 悬浮条显示开关点一下立即生效并落盘（与大小档位同一套规矩）。
+    fn apply_overlay_pill_visibility_now(&mut self, show: bool) {
+        self.edit.options.show_recording_pill = show;
+        patch_shared_cfg(&self.shared_cfg, |cfg| {
+            cfg.options.show_recording_pill = show;
+        });
+        let mut disk = self.saved.clone();
+        disk.options.show_recording_pill = show;
+        match disk.save() {
+            Ok(()) => {
+                self.saved = disk;
+                self.set_status(true, if show { "录音悬浮条已开启" } else { "录音悬浮条已关闭" });
+            }
+            Err(e) => {
+                self.set_status(false, format!("录音悬浮条开关已切换，但写配置文件失败：{e:#}"));
+                // 写盘失败：共享配置退回已保存状态。
+                let old = self.saved.options.show_recording_pill;
+                patch_shared_cfg(&self.shared_cfg, |cfg| {
+                    cfg.options.show_recording_pill = old;
+                });
+            }
+        }
     }
 
     /// 立即落盘悬浮条锁定状态（托盘菜单 / 悬浮条上的锁按钮共用）。
@@ -1941,6 +1989,8 @@ impl SettingsApp {
                 let msg = format!("保存悬浮条锁定状态失败：{e:#}");
                 crate::log::log(&msg);
                 self.set_status(false, msg);
+                // 写盘失败：界面开关退回原状态，避免显示已锁定而实际没锁。
+                self.edit.options.overlay_locked = self.saved.options.overlay_locked;
             }
         }
     }
@@ -1967,6 +2017,9 @@ impl SettingsApp {
             }
             Err(e) => {
                 self.set_status(false, format!("悬浮条大小已切换，但写配置文件失败：{e:#}"));
+                // 写盘失败：共享配置退回已保存档位，避免运行时和界面/磁盘不一致。
+                let old = self.saved.options.overlay_size;
+                patch_shared_cfg(&self.shared_cfg, |cfg| cfg.options.overlay_size = old);
             }
         }
     }
@@ -1983,6 +2036,7 @@ impl SettingsApp {
                 patch_shared_cfg(&self.shared_cfg, |cfg| {
                     cfg.options.overlay_pos = None;
                 });
+                self.overlay_pos_reset = true;
                 self.set_status(true, "悬浮条位置已恢复默认（屏幕底部居中）");
             }
             Err(e) => {
@@ -5128,6 +5182,17 @@ mod tests {
             app.has_unsaved_changes(),
             "位置写盘失败后必须保留未保存提醒"
         );
+    }
+
+    /// 回归：恢复默认位置/位置回滚后必须通知悬浮条窗口重新定位（否则正在录音时
+    /// 窗口内部还记着旧坐标，要等下一次录音才跟上）。
+    #[test]
+    fn reset_overlay_pos_signals_window_to_reload() {
+        let mut app = test_util::app(Config::default(), |_| {});
+        assert!(!app.take_overlay_pos_reset());
+        app.overlay_pos_reset = true;
+        assert!(app.take_overlay_pos_reset(), "标记要被主程序取走一次");
+        assert!(!app.take_overlay_pos_reset(), "取走后不能重复触发");
     }
 
     #[test]

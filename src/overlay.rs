@@ -2,8 +2,9 @@
 //! 多层虹彩亮边、13 颗实测色粉彩圆点、圆体五段粉彩计时。
 //!
 //! 设计取舍（为什么这样做）：
-//! - **固定区域、绝不抖动**：宽高与各段尺寸按档位写死（左留白 18 → 波形 80~84
-//!   → 间距 14 → 时间 52~54 → 右留白 18）；音量只驱动圆点从中心向上、向下对称
+//! - **固定区域、绝不抖动**：整条胶囊按同一比例缩放（小 1 倍 / 中 2 倍 / 大 4 倍），
+//!   左留白、波形、间距、时间、右留白、圆角、圆点直径与间距、描边粗细一起等比变化；
+//!   音量只驱动圆点从中心向上、向下对称
 //!   拉长成圆头竖条（两头小、中间最大），圆心始终在水平中线上不动；不改变圆点
 //!   间距、容器宽度，也不会推动右侧时间。
 //! - **真毛玻璃铺在独立下层窗口**：Windows 10 的系统模糊不服从圆角窗口区域，
@@ -49,43 +50,51 @@ fn viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("bbvoxi_recording_overlay")
 }
 
-/// 三档大小对应的全部尺寸（逻辑像素）。
+/// 三档大小对应的全部尺寸（逻辑像素），全部由同一个 `scale` 等比导出。
 ///
-/// 紧凑胶囊布局（从左到右）：左内边距 `pad`(18) → 固定波形容器 `wave_w`(80~84)
-/// → 间距 `gap`(14) → 固定时间容器 `timer_w`(52~54) → 右内边距 `pad`(18)。
+/// 紧凑胶囊布局（从左到右）：左内边距 `pad` → 固定波形容器 `wave_w`
+/// → 间距 `gap` → 固定时间容器 `timer_w` → 右内边距 `pad`。
 /// 总宽 `w` 严格等于这几项之和，录音过程中绝不随音量变化。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Metrics {
+    /// 相对小号的统一缩放比例：小 1 / 中 2 / 大 3
+    pub scale: f32,
     /// 可见胶囊主体宽度（同时就是悬浮窗宽度）
     pub w: f32,
-    /// 可见胶囊主体高度（40~42，同时就是悬浮窗高度；圆角半径 = 高度的一半）
+    /// 可见胶囊主体高度（同时就是悬浮窗高度；圆角半径 = 高度的一半）
     pub h: f32,
-    /// 左右内边距（两侧相等，18）
+    /// 左右内边距（两侧相等）
     pub pad: f32,
-    /// 中间波形容器固定宽度（80~84）
+    /// 中间波形容器固定宽度
     pub wave_w: f32,
-    /// 波形与时间区域之间的间距（14）
+    /// 波形与时间区域之间的间距
     pub gap: f32,
-    /// 时间容器固定宽度（50~54）
+    /// 时间容器固定宽度
     pub timer_w: f32,
-    /// 计时数字字号（16~18）
+    /// 计时数字字号
     pub font: f32,
     /// 胶囊圆角半径（恒等于高度的一半）
     pub radius: f32,
 }
 
 pub fn metrics(size: OverlaySize) -> Metrics {
-    // 三档都落在主人给的紧凑区间内：总宽 180~190、高 40~42。
-    // 宽度 = 18 + wave_w + 14 + timer_w + 18；高度取整数避免整窗半像素发虚。
-    let (h, wave_w, timer_w, font) = match size {
-        OverlaySize::Small => (40.0, 80.0, 52.0, 16.0),
-        OverlaySize::Medium => (41.0, 82.0, 53.0, 16.5),
-        OverlaySize::Large => (42.0, 84.0, 54.0, 17.0),
+    // 以前三档只差 3×1 像素，肉眼根本看不出；现在按主人定的 1 / 2 / 3 倍，
+    // 所有尺寸都从同一比例导出，保证圆角、波形、字号、描边一起等比放大。
+    let scale = match size {
+        OverlaySize::Small => 1.0,
+        OverlaySize::Medium => 2.0,
+        OverlaySize::Large => 3.0,
     };
-    let pad = 18.0;
-    let gap = 14.0;
+    // 基准就是小号：宽 182 = 18×2 + 80 + 14 + 52，高 40；中、大按倍数直接乘。
+    let h = 40.0 * scale;
+    let wave_w = 80.0 * scale;
+    let timer_w = 52.0 * scale;
+    let font = 16.0 * scale;
+    let pad = 18.0 * scale;
+    let gap = 14.0 * scale;
     let w = pad * 2.0 + wave_w + gap + timer_w;
     Metrics {
+        scale,
         w,
         h,
         pad,
@@ -102,6 +111,8 @@ pub fn metrics(size: OverlaySize) -> Metrics {
 struct Layout {
     /// 可见胶囊主体矩形（与窗口矩形完全重合，窗口不留额外边距）
     capsule: Rect,
+    /// 与 `Metrics::scale` 相同的统一缩放比例
+    scale: f32,
     /// 两个元素共用的水平中线 y
     cy: f32,
     /// 波形容器中心 x（固定宽度，按左留白 + 容器半宽推导）
@@ -117,6 +128,7 @@ fn layout(m: &Metrics) -> Layout {
     let timer_left = wave_left + m.wave_w + m.gap;
     Layout {
         capsule,
+        scale: m.scale,
         cy,
         wave_center_x: wave_left + m.wave_w * 0.5,
         timer_center: Pos2::new(timer_left + m.timer_w * 0.5, cy),
@@ -165,9 +177,9 @@ struct WaveGeom {
 fn wave_geom(l: &Layout) -> WaveGeom {
     WaveGeom {
         center_x: l.wave_center_x,
-        dot_d: DOT_D,
-        pitch: DOT_PITCH,
-        max_height: (l.capsule.height() - 16.0).max(DOT_D),
+        dot_d: DOT_D * l.scale,
+        pitch: DOT_PITCH * l.scale,
+        max_height: (l.capsule.height() - 16.0 * l.scale).max(DOT_D * l.scale),
     }
 }
 
@@ -280,9 +292,44 @@ fn format_clock(secs: u64) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
-/// 当前主屏工作区（逻辑像素，已排除任务栏）。
+/// 悬浮条所在显示器的工作区（逻辑像素，已排除任务栏）。
+///
+/// `raw` = 悬浮条窗口句柄；拿不到（窗口还没建好）时退回主屏工作区。
+/// 以前只取主屏：双屏时把悬浮条拖到副屏，会被夹回主屏；副屏 DPI 不同还会用错换算比例。
 #[cfg(windows)]
-fn work_area(ppp: f32) -> [f32; 4] {
+fn work_area(raw: Option<isize>, ppp: f32) -> [f32; 4] {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    if let Some(raw) = raw {
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        if !monitor.is_invalid() {
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+                let rect = info.rcWork;
+                if rect.right > rect.left && rect.bottom > rect.top {
+                    let ppp = ppp.max(0.5);
+                    return [
+                        rect.left as f32 / ppp,
+                        rect.top as f32 / ppp,
+                        rect.right as f32 / ppp,
+                        rect.bottom as f32 / ppp,
+                    ];
+                }
+            }
+        }
+    }
+    main_work_area(ppp)
+}
+
+/// 主屏工作区兜底（逻辑像素，已排除任务栏）。
+#[cfg(windows)]
+fn main_work_area(ppp: f32) -> [f32; 4] {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{
         SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
@@ -310,7 +357,7 @@ fn work_area(ppp: f32) -> [f32; 4] {
 }
 
 #[cfg(not(windows))]
-fn work_area(_ppp: f32) -> [f32; 4] {
+fn work_area(_raw: Option<isize>, _ppp: f32) -> [f32; 4] {
     [0.0, 0.0, 1920.0, 1040.0]
 }
 
@@ -667,9 +714,14 @@ impl GlassBackdrop {
     }
 
     /// 始终把玻璃窗口贴在前景悬浮窗正下方，并保持相同的物理矩形与顶层顺序。
-    fn follow(&mut self, overlay_raw: isize) -> bool {
+    fn follow(&mut self, overlay_raw: isize, m: &Metrics) -> bool {
         use windows::Win32::Foundation::{HWND, RECT};
         use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        // 录音途中切换大小档位时，毛玻璃下层的圆角也要立刻跟上新比例，
+        // 否则前景已经变成大圆角、底层还是旧的小圆角，四角会露出方边。
+        if (self.haze.style().radius - m.radius).abs() > 1e-3 {
+            self.haze.set_style(glass_style(m));
+        }
         let overlay = HWND(overlay_raw as *mut core::ffi::c_void);
         let mut rect = RECT::default();
         if unsafe { GetWindowRect(overlay, &mut rect) }.is_err()
@@ -771,7 +823,7 @@ impl GlassBackdrop {
     fn new(_m: &Metrics) -> Option<Self> {
         None
     }
-    fn follow(&mut self, _overlay_raw: isize) -> bool {
+    fn follow(&mut self, _overlay_raw: isize, _m: &Metrics) -> bool {
         false
     }
     fn shift_by(&mut self, _overlay_raw: isize, _dx: f32, _dy: f32, _ppp: f32) {}
@@ -811,6 +863,8 @@ struct OverlayUi {
     last: Option<Resolved>,
     /// Esc 取消后开始淡出的时刻
     fading: Option<Instant>,
+    /// 进入收尾（非活跃）状态的时刻：只在这之后很短的时间内允许沿用上一帧
+    closing_at: Option<Instant>,
     /// 当前会话的真毛玻璃下层窗口（系统模糊 + 冰白青乳雾染色 + 全圆角裁剪）
     backdrop: Option<GlassBackdrop>,
     /// 本次会话已尝试创建毛玻璃但失败：后续帧走前景半透明底兜底，不反复重试刷日志
@@ -855,6 +909,7 @@ impl OverlayBridge {
                 saw_recording: false,
                 last: None,
                 fading: None,
+                closing_at: None,
                 backdrop: None,
                 backdrop_failed: false,
                 revealed: false,
@@ -994,6 +1049,14 @@ impl OverlayBridge {
             .take()
     }
 
+    /// 配置里的悬浮条位置被外部改了（恢复默认位置/写盘失败回滚）：让窗口内记住的
+    /// 坐标下次从配置重新读取，当前这次录音也立刻跟上，而不是等下一次录音。
+    pub fn reload_position(&self) {
+        let mut st = self.ui.lock().unwrap_or_else(|e| e.into_inner());
+        st.pos = None;
+        // 当前帧马上要读 st.pos，置空后由 frame() 按最新配置重新定位。
+    }
+
     /// 当前这一帧应该画什么（`None` = 不显示悬浮条）。
     ///
     /// 这里统一推进「冻结计时 / Esc 取消快速淡出」的状态：
@@ -1008,6 +1071,7 @@ impl OverlayBridge {
         let live = show && !act.test_mode && (act.recording || act.recognizing);
         if live {
             st.fading = None;
+            st.closing_at = None;
             if act.recording {
                 st.frozen_elapsed = None;
                 st.saw_recognizing = false;
@@ -1094,7 +1158,10 @@ impl OverlayBridge {
                 st.last_elapsed = Duration::ZERO;
                 st.saw_recognizing = false;
                 st.saw_recording = false;
-                st.last = None;
+                // 这里先保留上一帧，并记下收尾时刻：视口注销前 egui 还会再调一次 paint()，
+                // 收尾帧要靠它继续画旧画面；超过 250ms 的旧帧不再沿用，避免空闲很久后
+                // 又拿上一次录音的画面当收尾帧。
+                st.closing_at = Some(Instant::now());
                 st.fading = None;
                 st.backdrop_failed = false;
                 st.revealed = false;
@@ -1116,7 +1183,9 @@ impl OverlayBridge {
         let m = metrics(res.size);
         let window_size = [m.w, m.h];
         let ppp = ctx.pixels_per_point().max(0.5);
-        let work = work_area(ppp);
+        // 窗口还没建好时先按主屏；建好后每次都用悬浮条窗口所在显示器的工作区。
+        let raw_hwnd = self.ui.lock().unwrap_or_else(|e| e.into_inner()).hwnd;
+        let work = work_area(raw_hwnd, ppp);
         let mut st = self.ui.lock().unwrap_or_else(|e| e.into_inner());
         if !st.active {
             st.active = true;
@@ -1128,9 +1197,13 @@ impl OverlayBridge {
             st.last_tick = Some(Instant::now());
             st.backdrop_failed = false;
         }
+        // 位置被外部重置（reload_position 把 st.pos 置空）时，按最新配置重新定位。
         let pos = match st.pos {
             Some(p) => clamp_position(p, window_size, work),
-            None => default_position(window_size, work),
+            None => match saved_pos {
+                Some([x, y]) => clamp_position([x as f32, y as f32], window_size, work),
+                None => default_position(window_size, work),
+            },
         };
         st.pos = Some(pos);
         st.last = Some(res);
@@ -1215,12 +1288,23 @@ impl OverlayBridge {
             None => {
                 let last = self.ui.lock().unwrap_or_else(|e| e.into_inner()).last;
                 match last {
-                    Some(last) => last,
-                    // 理论上到不了这里；透明清屏本身就是最安全的兜底，不铺任何不透明底。
-                    None => return,
+                    // 只在收尾后的短暂窗口期沿用上一帧；超时说明视口早就该注销了，
+                    // 透明清屏就是最安全的兜底，不铺任何不透明底。
+                    Some(last)
+                        if self
+                            .ui
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .closing_at
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(250)) =>
+                    {
+                        last
+                    }
+                    _ => return,
                 }
             }
         };
+        // 收尾帧沿用上一帧的档位：此时窗口还没被重建，按旧尺寸画才和窗口一致。
         let m = metrics(res.size);
         let ppp = ui.ctx().pixels_per_point().max(0.5);
         // 首个绘制帧窗口已经存在，立刻接管扩展样式与圆角区域，并让毛玻璃窗口紧跟前景。
@@ -1228,7 +1312,7 @@ impl OverlayBridge {
             self.sync_window_style(res.passthrough(), m.w, &m, ppp, ui.ctx().zoom_factor());
         let glass_ready = if let Some(raw) = overlay_raw {
             let mut st = self.ui.lock().unwrap_or_else(|e| e.into_inner());
-            st.backdrop.as_mut().is_some_and(|bg| bg.follow(raw))
+            st.backdrop.as_mut().is_some_and(|bg| bg.follow(raw, &m))
         } else {
             false
         };
@@ -1295,7 +1379,7 @@ impl OverlayBridge {
                     if let Some(last) = st.last_cursor {
                         let dx = cur[0] - last[0];
                         let dy = cur[1] - last[1];
-                        let work = work_area(ppp);
+                        let work = work_area(overlay_raw, ppp);
                         let old = st.pos.unwrap_or(viewport_pos);
                         let new = clamp_position([old[0] + dx, old[1] + dy], [m.w, m.h], work);
                         st.pos = Some(new);
@@ -1401,6 +1485,7 @@ fn draw_wave(painter: &egui::Painter, l: &Layout, level: f32, view: View, quiet:
     let ppp = painter.pixels_per_point().max(0.5);
     let snap = |v: f32| (v * ppp).round() / ppp;
     let dim = 1.0 - 0.38 * quiet;
+    let glow = DOT_GLOW * l.scale;
     for (i, &(r, gr, b)) in DOT_COLORS.iter().enumerate() {
         let pose = wave_dot_pose(&g, i, level, view);
         // 吸附到物理像素，高分屏下圆点边缘利落
@@ -1411,7 +1496,7 @@ fn draw_wave(painter: &egui::Painter, l: &Layout, level: f32, view: View, quiet:
         let center = Pos2::new(snap(cx), snap(l.cy));
         // 255 会被渲染器自动夹到短边的一半：高度=宽度时是正圆，长高后是上下圆头的竖条
         painter.rect_filled(
-            Rect::from_center_size(center, Vec2::new(w + 2.0 * DOT_GLOW, h + 2.0 * DOT_GLOW)),
+            Rect::from_center_size(center, Vec2::new(w + 2.0 * glow, h + 2.0 * glow)),
             CornerRadius::same(255),
             Color32::from_rgba_unmultiplied(r, gr, b, (DOT_GLOW_ALPHA * dim).round() as u8),
         );
@@ -1481,7 +1566,7 @@ fn draw_timer(painter: &egui::Painter, m: &Metrics, center: Pos2, elapsed: Durat
         }
         let pos = Pos2::new(snap(cursor), snap(top));
         // 柔和底影只偏右下不到 1px，既让浅字有层次，又不糊字
-        for (dx, dy) in [(0.0, 0.85), (0.55, 0.35)] {
+        for (dx, dy) in [(0.0, 0.85 * m.scale), (0.55 * m.scale, 0.35 * m.scale)] {
             painter.galley(
                 pos + Vec2::new(dx, dy),
                 shadow_galleys[i].clone(),
@@ -1498,8 +1583,8 @@ fn draw_timer(painter: &egui::Painter, m: &Metrics, center: Pos2, elapsed: Durat
         let (cr, cg, cb) = TIMER_COLORS[2];
         for sign in [-1.0_f32, 1.0] {
             let p = Pos2::new(snap(cc.x), snap(cc.y + sign * gap));
-            for (dx, dy) in [(0.0, 0.75), (0.45, 0.30)] {
-                painter.circle_filled(p + Vec2::new(dx, dy), radius + 0.25, shadow_color);
+            for (dx, dy) in [(0.0, 0.75 * m.scale), (0.45 * m.scale, 0.30 * m.scale)] {
+                painter.circle_filled(p + Vec2::new(dx, dy), radius + 0.25 * m.scale, shadow_color);
             }
             painter.circle_filled(
                 p,
@@ -1627,7 +1712,7 @@ fn draw_glass_gradient(painter: &egui::Painter, capsule: Rect, m: &Metrics) {
         [170, 228, 242, 42], // 左下冰青
         [112, 144, 218, 72], // 右下蓝紫深一档
     ];
-    let inset = 0.8;
+    let inset = 0.8 * m.scale;
     let rect = capsule.shrink(inset);
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
@@ -1730,36 +1815,38 @@ fn draw_rim_layer(painter: &egui::Painter, capsule: Rect, m: &Metrics, layer: Ri
 /// 全部画在胶囊内侧，所以不会在窗外留下方块光晕，也不会出现白边。
 fn draw_iridescent_rim(painter: &egui::Painter, capsule: Rect, m: &Metrics, phase: f32) {
     let pulse = 0.93 + 0.07 * (phase * 2.2).sin();
-    for layer in [
+    let s = m.scale;
+    let layers = [
         RimLayer {
-            inset: 2.65,
-            width: 5.30,
+            inset: 2.65 * s,
+            width: 5.30 * s,
             alpha: 0.14 * pulse,
             whiten: 0.18,
             glint: false,
         },
         RimLayer {
-            inset: 2.05,
-            width: 3.10,
+            inset: 2.05 * s,
+            width: 3.10 * s,
             alpha: 0.32 * pulse,
             whiten: 0.22,
             glint: false,
         },
         RimLayer {
-            inset: 1.22,
-            width: 1.35,
+            inset: 1.22 * s,
+            width: 1.35 * s,
             alpha: 0.98,
             whiten: 0.00,
             glint: true,
         },
         RimLayer {
-            inset: 2.35,
-            width: 0.72,
+            inset: 2.35 * s,
+            width: 0.72 * s,
             alpha: 0.42,
             whiten: 0.55,
             glint: false,
         },
-    ] {
+    ];
+    for layer in layers {
         draw_rim_layer(painter, capsule, m, layer);
     }
 }
@@ -1848,32 +1935,48 @@ mod tests {
     }
 
     #[test]
-    fn size_presets_meet_hud_layout_ranges() {
+    fn size_presets_scale_proportionally() {
         let s = metrics(OverlaySize::Small);
         let m = metrics(OverlaySize::Medium);
         let l = metrics(OverlaySize::Large);
-        assert_eq!((s.w, s.h), (182.0, 40.0));
-        assert_eq!((m.w, m.h), (185.0, 41.0));
-        assert_eq!((l.w, l.h), (188.0, 42.0));
+        // 主人定的 1 / 2 / 3 倍：小号 182×40，中号 364×80，大号 546×120。
+        assert_eq!(s.scale, 1.0, "小号是基准比例");
+        assert_eq!(m.scale, 2.0, "中号是小号的 2 倍");
+        assert_eq!(l.scale, 3.0, "大号是小号的 3 倍");
+        // 浮点乘法的结果带极小的表示误差，用容差比较而不是逐位相等。
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        assert!(close(s.w, 182.0) && close(s.h, 40.0), "小号基准尺寸");
+        assert!(close(m.w, 364.0) && close(m.h, 80.0), "中号基准尺寸");
+        assert!(close(l.w, 546.0) && close(l.h, 120.0), "大号基准尺寸");
+        assert!(close(m.w, s.w * 2.0) && close(m.h, s.h * 2.0), "中号必须是小号的 2 倍");
+        assert!(close(l.w, s.w * 3.0) && close(l.h, s.h * 3.0), "大号必须是小号的 3 倍");
         for x in [s, m, l] {
-            assert!((180.0..=190.0).contains(&x.w), "总宽要在 180~190 DIP");
-            assert!((40.0..=42.0).contains(&x.h), "总高要在 40~42 DIP");
-            assert_eq!(x.pad, 18.0, "左右内边距固定 18");
-            assert_eq!(x.gap, 14.0, "波形与时间间距固定 14");
-            assert!((80.0..=84.0).contains(&x.wave_w), "波形容器固定宽 80~84");
-            assert!((50.0..=54.0).contains(&x.timer_w), "时间容器固定宽 50~54");
-            assert!((16.0..=18.0).contains(&x.font), "计时字号 16~18");
+            // 所有尺寸都由同一个 scale 等比导出：任何一项不跟比例走都算错。
+            let k = x.scale;
+            assert!(close(x.h, 40.0 * k));
+            assert!(close(x.wave_w, 80.0 * k));
+            assert!(close(x.timer_w, 52.0 * k));
+            assert!(close(x.font, 16.0 * k));
+            assert!(close(x.pad, 18.0 * k));
+            assert!(close(x.gap, 14.0 * k));
+            assert!(close(x.w, 182.0 * k));
             assert!((x.radius - x.h / 2.0).abs() < 1e-3, "全圆角 = 高度的一半");
             assert!(
                 (x.w - (x.pad * 2.0 + x.wave_w + x.gap + x.timer_w)).abs() < 1e-3,
                 "总宽必须等于各固定区域之和"
             );
+            // 波形圆点、间距、光晕也必须跟着档位走，不能三档都写死同一尺寸。
+            let g = wave_geom(&layout(&x));
+            assert!((g.dot_d - 4.1 * k).abs() < 1e-4, "圆点直径必须等比");
+            assert!((g.pitch - 6.0 * k).abs() < 1e-4, "圆点间距必须等比");
+            assert!((g.max_height - 24.0 * k).abs() < 1e-4, "波形最大高度必须等比");
         }
         assert!(s.w < m.w && m.w < l.w);
         assert!(s.h < m.h && m.h < l.h);
         assert!(s.font < m.font && m.font < l.font);
         assert!(s.wave_w < m.wave_w && m.wave_w < l.wave_w);
         assert!(s.timer_w < m.timer_w && m.timer_w < l.timer_w);
+        assert!(s.radius < m.radius && m.radius < l.radius, "圆角必须随档位放大");
         assert_eq!(size_label(OverlaySize::Small), "小");
         assert_eq!(size_label(OverlaySize::Medium), "中");
         assert_eq!(size_label(OverlaySize::Large), "大");
@@ -1978,8 +2081,8 @@ mod tests {
             let l = layout(&m);
             let g = wave_geom(&l);
             assert!((12..=14).contains(&BAR_COUNT));
-            assert!((4.0..=4.4).contains(&g.dot_d));
-            assert!((5.0..=6.0).contains(&g.pitch));
+            assert!((g.dot_d - 4.1 * m.scale).abs() < 1e-4);
+            assert!((g.pitch - 6.0 * m.scale).abs() < 1e-4);
             let span = g.dot_d + (BAR_COUNT - 1) as f32 * g.pitch;
             assert!(
                 span <= m.wave_w + 1e-3,
@@ -1995,7 +2098,7 @@ mod tests {
             let mid_c = g.center_x;
             assert!((mid_c - l.wave_center_x).abs() < 1e-3);
             // 音量变化不改变容器和点的横向位置（只看几何常量）
-            assert!((g.pitch - DOT_PITCH).abs() < 1e-6);
+            assert!((g.pitch - DOT_PITCH * m.scale).abs() < 1e-6);
         }
     }
 
@@ -2031,12 +2134,12 @@ mod tests {
                 elapsed: Duration::ZERO,
             };
             assert!(
-                (g.max_height - (m.h - 16.0)).abs() < 1e-4,
-                "{size:?} 最大高度应留出上下各 8px 余量"
+                (g.max_height - (m.h - 16.0 * m.scale)).abs() < 1e-4,
+                "{size:?} 最大高度应按档位等比留出上下余量"
             );
             assert!(
-                (24.0..=26.0).contains(&g.max_height),
-                "{size:?} 中间满声最大高度约 24~26px：{}",
+                (g.max_height - 24.0 * m.scale).abs() < 1e-4,
+                "{size:?} 中间满声最大高度应等比：{}",
                 g.max_height
             );
 
@@ -2071,17 +2174,17 @@ mod tests {
                 "{size:?} 两端高度必须对称"
             );
             assert!(
-                full[6] - full[0] >= 12.0,
+                full[6] - full[0] >= 12.0 * m.scale,
                 "{size:?} 中间和两端的最大高度差只有 {:.2}px，中间必须明显更高",
                 full[6] - full[0]
             );
             assert!(
-                full[6] - g.dot_d >= 19.0,
+                full[6] - g.dot_d >= 19.0 * m.scale,
                 "{size:?} 正中从静音到满声只长高 {:.2}px，浮动要更大",
                 full[6] - g.dot_d
             );
             assert!(
-                full[0] > g.dot_d + 5.0,
+                full[0] > g.dot_d + 5.0 * m.scale,
                 "{size:?} 两端也要随声音长高，不能完全不动"
             );
 
@@ -2107,12 +2210,12 @@ mod tests {
             let mid_center = wave_dot_pose(&g, 6, 0.5, rec).height;
             let mid_end = wave_dot_pose(&g, 0, 0.5, rec).height;
             assert!(
-                mid_center - g.dot_d >= 10.0,
+                mid_center - g.dot_d >= 10.0 * m.scale,
                 "{size:?} 正常说话中间只长高 {:.2}px，太小",
                 mid_center - g.dot_d
             );
             assert!(
-                mid_center - mid_end >= 6.0,
+                mid_center - mid_end >= 6.0 * m.scale,
                 "{size:?} 正常说话中间只比两端高 {:.2}px，不够中间大两头小",
                 mid_center - mid_end
             );
@@ -2186,7 +2289,8 @@ mod tests {
             let wave_left = l.capsule.left() + m.pad;
             let wave_right = wave_left + m.wave_w;
             let timer_left = wave_right + m.gap;
-            let half_w = g.dot_d * 0.5 + DOT_GLOW;
+            let glow = DOT_GLOW * m.scale;
+            let half_w = g.dot_d * 0.5 + glow;
             assert!(
                 g.dot_d < g.pitch - 0.1,
                 "{size:?} 竖条宽度 {} 必须小于间距 {}，不能重叠",
@@ -2201,7 +2305,7 @@ mod tests {
                         p.height >= g.dot_d - 1e-5,
                         "{size:?} i={i} 高度不能小于圆点"
                     );
-                    let half_h = p.height * 0.5 + DOT_GLOW;
+                    let half_h = p.height * 0.5 + glow;
                     assert!(
                         l.cy - half_h >= l.capsule.top() + 2.0
                             && l.cy + half_h <= l.capsule.bottom() - 2.0,
@@ -2548,10 +2652,10 @@ mod tests {
                     }
                     egui::Shape::Rect(r) => {
                         assert!(
-                            !(r.rect.width() >= 180.0 && r.rect.height() >= 40.0),
+                            !(r.rect.width() >= m.w - 1.0 && r.rect.height() >= m.h - 1.0),
                             "{size:?} 真毛玻璃就绪时不应画整块不透明矩形"
                         );
-                        if r.rect.width() <= 8.0 {
+                        if r.rect.width() <= 6.0 * m.scale {
                             dot_shapes += 1;
                             assert_eq!(
                                 r.corner_radius,
@@ -2796,6 +2900,7 @@ mod tests {
                             && t.galley.text().chars().all(|c| c.is_ascii_digit())
                 )
             });
+            let m = metrics(OverlaySize::Medium);
             let has_dots = out
                 .shapes
                 .iter()
@@ -2803,7 +2908,9 @@ mod tests {
                     matches!(
                         &cs.shape,
                         egui::Shape::Rect(r)
-                            if r.rect.width() <= 8.0 && r.rect.height() <= 8.0
+                            if r.corner_radius == CornerRadius::same(255)
+                                && r.rect.width() <= 6.0 * m.scale
+                                && r.rect.height() <= 6.0 * m.scale
                     )
                 })
                 .count()
@@ -2826,12 +2933,24 @@ mod tests {
         // 第二帧：识别已结束（resolve 返回 None），但视口还没被主窗口注销：
         // 这一帧必须继续画上一帧，绝不能空画面露出清屏白
         shared.update(|s| s.recognizing = false);
+        // 真实流程里是 frame() 看到非活跃后记下收尾时刻；这里直接调 paint，
+        // 所以补上这一步，模拟"刚结束、视口还没注销"的收尾帧。
+        bridge.ui.lock().unwrap().closing_at = Some(Instant::now());
         let closing = ctx.run_ui(input(), |ui| bridge.paint(ui));
         assert!(
             has_glass_tint(&closing),
             "收尾帧应保留浅冰青兜底，不能突然露出黑/白块"
         );
         assert!(has_foreground(&closing), "收尾帧应保留上一帧波形/时间前景");
+
+        // 收尾时刻已经过去很久（视口早该注销）时，不能再把上一次录音的旧画面画出来
+        bridge.ui.lock().unwrap().closing_at =
+            Some(Instant::now() - Duration::from_millis(300));
+        let stale = ctx.run_ui(input(), |ui| bridge.paint(ui));
+        assert!(
+            stale.shapes.is_empty(),
+            "超过收尾窗口期的旧帧不能再被画出来"
+        );
 
         // 连上一帧都没有的极端情况：清屏全透明，什么都不画，不铺不透明底
         let bare = OverlayBridge::new(shared.clone(), Arc::new(Mutex::new(Config::default())));
@@ -2934,5 +3053,124 @@ mod tests {
             "最多显示到 99:59，保持 5 位宽度"
         );
         assert_eq!(format_clock(u64::MAX), "99:59");
+    }
+
+    /// 回归：主人改小/中/大后画面必须真的跟着变。
+    /// 以前三档只差 1~3px 且圆点写死 4.1px，现在真实绘制出来的胶囊宽高、
+    /// 圆点本体宽度与圆角都必须随档位明显不同，并且与 `metrics` 完全一致。
+    #[test]
+    fn drawn_pill_geometry_follows_each_size_preset() {
+        let ctx = test_ctx();
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 200.0))),
+            ..Default::default()
+        };
+        let mut capsule_dims = Vec::new();
+        let mut dot_widths = Vec::new();
+        for size in all_sizes() {
+            let m = metrics(size);
+            let output = ctx.run_ui(input(), |ui| {
+                draw_pill(
+                    ui.painter(),
+                    &m,
+                    0.6,
+                    1.3,
+                    View::Recording {
+                        elapsed: Duration::from_secs(12),
+                    },
+                    1.0,
+                    true,
+                );
+            });
+            let mut capsule: Option<Rect> = None;
+            let mut bodies: Vec<Rect> = Vec::new();
+            for clipped in &output.shapes {
+                if let egui::Shape::Rect(r) = &clipped.shape {
+                    if r.fill == glass_fallback_color() {
+                        capsule = Some(r.rect);
+                    } else if r.corner_radius == CornerRadius::same(255)
+                        && r.rect.width() <= 6.0 * m.scale
+                        && r.rect.height() >= r.rect.width() - 1e-3
+                    {
+                        bodies.push(r.rect);
+                    }
+                }
+            }
+            let capsule = capsule.expect("应画出胶囊兜底底");
+            assert!(
+                (capsule.width() - m.w).abs() < 1e-3 && (capsule.height() - m.h).abs() < 1e-3,
+                "{size:?} 画出来的胶囊尺寸 {}×{} 与档位 {}×{} 不一致",
+                capsule.width(),
+                capsule.height(),
+                m.w,
+                m.h
+            );
+            // 13 颗圆点各有一个柔光底（更宽）和一个本体；本体宽度最小。
+            assert!(bodies.len() >= BAR_COUNT * 2);
+            let body_w = bodies
+                .iter()
+                .map(|r| r.width())
+                .fold(f32::MAX, f32::min);
+            let ppp = ctx.pixels_per_point();
+            let snapped = (4.1 * m.scale * ppp).round() / ppp;
+            assert!(
+                (body_w - snapped).abs() < 1e-3,
+                "{size:?} 画出来的圆点宽度 {body_w} 没有按比例变成 {snapped}"
+            );
+            capsule_dims.push((capsule.width(), capsule.height()));
+            dot_widths.push(body_w);
+        }
+        assert!(
+            capsule_dims[0].0 < capsule_dims[1].0 && capsule_dims[1].0 < capsule_dims[2].0,
+            "三档实际绘制宽度必须严格递增：{capsule_dims:?}"
+        );
+        assert!(
+            capsule_dims[0].1 < capsule_dims[1].1 && capsule_dims[1].1 < capsule_dims[2].1,
+            "三档实际绘制高度必须严格递增：{capsule_dims:?}"
+        );
+        assert!(
+            dot_widths[0] < dot_widths[1] && dot_widths[1] < dot_widths[2],
+            "三档实际圆点宽度必须严格递增：{dot_widths:?}"
+        );
+        assert!(
+            (capsule_dims[1].0 - capsule_dims[0].0 * 2.0).abs() < 1e-3
+                && (capsule_dims[2].0 - capsule_dims[0].0 * 3.0).abs() < 1e-3,
+            "实际绘制宽度必须正好是 1 / 2 / 3 倍：{capsule_dims:?}"
+        );
+    }
+
+    /// 回归：设置页切换档位后，交给 egui 的悬浮视口必须带上新的宽高，
+    /// 否则 winit 永远按第一次的尺寸建窗，画面再对也放不大。
+    #[test]
+    fn runtime_size_change_reaches_overlay_viewport_builder() {
+        let ctx = test_ctx();
+        ctx.set_embed_viewports(false);
+        let shared = Arc::new(Shared::new(ctx.clone()));
+        shared.update(|s| {
+            s.recording = true;
+            s.started = Some(Instant::now());
+        });
+        let cfg = Arc::new(Mutex::new(Config::default()));
+        let bridge = OverlayBridge::new(shared, cfg.clone());
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            ..Default::default()
+        };
+        for size in all_sizes() {
+            cfg.lock().unwrap().options.overlay_size = size;
+            let out = ctx.run_ui(input(), |ui| bridge.frame(ui.ctx()));
+            let vp = out
+                .viewport_output
+                .get(&viewport_id())
+                .expect("录音中应注册悬浮视口");
+            let want = metrics(size);
+            let got = vp.builder.inner_size.expect("悬浮视口必须带尺寸");
+            assert!(
+                (got.x - want.w).abs() < 1e-3 && (got.y - want.h).abs() < 1e-3,
+                "{size:?} 悬浮视口拿到的尺寸 {got:?} 与档位 {}×{} 不一致",
+                want.w,
+                want.h
+            );
+        }
     }
 }

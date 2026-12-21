@@ -1,7 +1,7 @@
 //! 千问（阿里云百炼）实时语音识别：run-task → 二进制音频流 → result-generated → finish-task。
 //! 地址已核实：wss://dashscope.aliyuncs.com/api-ws/v1/inference（鉴权走 Authorization: Bearer）。
 
-use super::{hotword_list, pcm_bytes, Kind, Parsed};
+use super::{hotword_list, Kind, Parsed};
 use crate::config::{
     canonical_qwen_vad_model, qwen_model_is_31, qwen_model_is_message, qwen_model_supports_context,
     Options, QwenConfig, QWEN_CONTEXT_RECENT_MAX, QWEN_CONTEXT_RECENT_MIN,
@@ -21,6 +21,8 @@ pub struct Qwen {
     session_finals: Vec<(Option<i64>, String)>,
     /// 上一次已发送（或已放入 run-task）的上下文文本，避免重复发相同的 continue-task。
     sent_context: Vec<String>,
+    /// 已生成、尚未成功发出的 continue-task 对应的上下文文本。
+    pending_context: Vec<String>,
     /// 待发送给服务端的文本帧（目前只有 continue-task）。
     outgoing: Vec<Message>,
     /// 已经发出 finish-task：之后即使再收到定稿结果，也不能再发 continue-task。
@@ -46,6 +48,7 @@ impl Qwen {
             initial_context,
             session_finals: Vec::new(),
             sent_context,
+            pending_context: Vec::new(),
             outgoing: Vec::new(),
             finish_sent: false,
         }
@@ -160,7 +163,7 @@ impl Qwen {
     }
 
     pub fn audio_messages(&mut self, pcm: &[i16]) -> Vec<Message> {
-        vec![Message::binary(pcm_bytes(pcm))]
+        super::pcm_message(pcm)
     }
 
     pub fn finish_messages(&mut self) -> Vec<Message> {
@@ -197,6 +200,18 @@ impl Qwen {
         std::mem::take(&mut self.outgoing)
     }
 
+    /// 上一条控制帧已成功发出：把待确认的上下文记为已发送。
+    pub fn confirm_outgoing(&mut self) {
+        if !self.pending_context.is_empty() {
+            self.sent_context = std::mem::take(&mut self.pending_context);
+        }
+    }
+
+    /// 上一条控制帧发送失败：把同一帧放回队列，下次再试。
+    pub fn restore_outgoing(&mut self, messages: Vec<Message>) {
+        self.outgoing = messages;
+    }
+
     /// 收到一句定稿（sentence_end=true）后，把它并入「最近 N 条已确认输入文本」；
     /// 只有上下文真的变化、且还没发 finish-task，才生成一条 continue-task。
     fn on_final_sentence(&mut self, raw: &str, id: Option<i64>) {
@@ -227,10 +242,10 @@ impl Qwen {
             self.session_finals.drain(0..drop_n);
         }
         let texts = self.context_texts();
-        if texts.is_empty() || texts == self.sent_context {
+        if texts.is_empty() || texts == self.sent_context || texts == self.pending_context {
             return;
         }
-        self.sent_context = texts.clone();
+        self.pending_context = texts.clone();
         let body = json!({
             "header": {
                 "action": "continue-task",
@@ -836,6 +851,22 @@ mod tests {
             vec!["上一条", "今天天气不错。"],
             "新定稿并入后取最近 2 条"
         );
+        // 模拟这帧发送失败、放回队列重试：重试成功后同一内容不能再生成第二帧；
+        // 没确认成功前，重复定稿也不能被当成"已经发过"而丢掉。
+        q.restore_outgoing(out);
+        let _ = q.parse(result_frame("今天天气不错。", 1, true));
+        let retry = q.take_outgoing();
+        assert_eq!(retry.len(), 1, "发送失败后重复定稿必须仍能取回待重试的帧");
+        q.restore_outgoing(retry);
+        let retry = q.take_outgoing();
+        assert_eq!(retry.len(), 1);
+        q.confirm_outgoing();
+        assert!(
+            q.take_outgoing().is_empty(),
+            "发送成功后没有新内容就不应再生成帧"
+        );
+        let _ = q.parse(result_frame("今天天气不错。", 1, true));
+        assert!(q.take_outgoing().is_empty(), "已确认发送后重复定稿不再发");
         for msg in continue_msg["payload"]["input"]["context"]
             .as_array()
             .unwrap()

@@ -9,7 +9,7 @@
 //!   结果 `slice_type` 0=开始、1=识别中（非稳态）、2=一句定稿；`final=1` 表示整条音频结束。
 //! - 松手后客户端发文本帧 `{"type":"end"}`，等 `final=1` 再收尾。
 
-use super::{pcm_bytes, Kind, Parsed};
+use super::{Kind, Parsed};
 use crate::config::{Options, TencentConfig};
 use anyhow::{bail, Result};
 use base64::Engine as _;
@@ -50,7 +50,7 @@ impl Tencent {
 
     /// 官方实时接口接收裸 PCM 二进制帧（不是 WAV，不能加文件头）。
     pub fn audio_messages(&mut self, pcm: &[i16]) -> Vec<Message> {
-        vec![Message::binary(pcm_bytes(pcm))]
+        super::pcm_message(pcm)
     }
 
     /// 松手后的结束指令（文本帧，官方固定格式）。
@@ -72,7 +72,14 @@ impl Tencent {
             ));
             return Parsed::Ignored;
         };
-        let code = v["code"].as_i64().unwrap_or(0);
+        // 官方响应必须带整数 code：缺字段或类型不对时绝不能当成成功（默认 0），
+        // 否则握手会被误判为已就绪、字符串错误码会被静默吞掉。
+        let Some(code) = v.get("code").and_then(Value::as_i64) else {
+            return Parsed::Error(format!(
+                "腾讯云实时识别响应缺少有效的整数 code（前 80 字符：{}）",
+                text.chars().take(80).collect::<String>()
+            ));
+        };
         if code != 0 {
             let message = v["message"].as_str().unwrap_or("未知错误");
             return Parsed::Error(format!("腾讯云实时识别返回错误（code={code}）：{message}"));
@@ -601,6 +608,25 @@ mod tests {
                 assert!(e.contains("鉴权失败"), "要带官方说明：{e}");
             }
             other => panic!("非零 code 必须报错，实际：{other:?}"),
+        }
+    }
+
+    /// 回归：缺少 code 或 code 不是整数时不能当成成功（旧实现默认 0，
+    /// 会让握手提前就绪、字符串错误码被吞掉）。
+    #[test]
+    fn missing_or_non_integer_code_is_an_error_not_success() {
+        for raw in [
+            r#"{}"#,
+            r#"{"message":"bad"}"#,
+            r#"{"code":"4002","message":"鉴权失败"}"#,
+            r#"{"code":null,"message":"bad"}"#,
+        ] {
+            let mut t = Tencent::new(&cfg(), &Options::default()).unwrap();
+            match t.parse(Message::text(raw)) {
+                Parsed::Error(e) => assert!(e.contains("code"), "应说明缺 code：{e}"),
+                other => panic!("{raw} 不应被当成成功，实际：{other:?}"),
+            }
+            assert!(!t.ready, "无效响应不能让握手就绪：{raw}");
         }
     }
 

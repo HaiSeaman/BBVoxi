@@ -29,8 +29,11 @@ impl Diff {
 }
 
 pub fn diff(sent: &str, desired: &str) -> Diff {
-    let sent_chars: Vec<char> = sent.chars().collect();
-    let desired_chars: Vec<char> = desired.chars().collect();
+    // `\r` 在注入时完全不产生按键事件（`injector::type_text_with` 直接跳过），
+    // 所以比对前两边都把它去掉：否则 `\r\n` 与 `\n` 会被当成两个不同的字符，
+    // 多退一位、把前一个字删掉。这也顺带修掉“换行写法变了但显示内容没变”的误退格。
+    let sent_chars: Vec<char> = sent.chars().filter(|c| *c != '\r').collect();
+    let desired_chars: Vec<char> = desired.chars().filter(|c| *c != '\r').collect();
 
     let mut common = 0;
     while common < sent_chars.len()
@@ -57,6 +60,26 @@ fn key_units(ch: char) -> usize {
         0
     } else {
         ch.len_utf16()
+    }
+}
+
+/// 两段文本真正会打出来的公共前缀（忽略不产生按键的 `\r`）。
+fn common_prefix(sent: &str, desired: &str) -> String {
+    let a: Vec<char> = sent.chars().filter(|c| *c != '\r').collect();
+    let b: Vec<char> = desired.chars().filter(|c| *c != '\r').collect();
+    a.iter()
+        .zip(b.iter())
+        .take_while(|(x, y)| x == y)
+        .map(|(x, _)| *x)
+        .collect()
+}
+
+/// 取消时应该退格多少次：测试模式/切走窗口一律不退，否则按已打进去的单元数退。
+fn cancel_units(muted: bool, away: bool, sent: &str) -> usize {
+    if muted || away {
+        0
+    } else {
+        sent.chars().map(key_units).sum()
     }
 }
 
@@ -88,6 +111,8 @@ pub struct LiveTyper {
     muted: bool,
     /// 开始录音时的前台窗口。之后每次输入前都要拿当前窗口跟它核对
     watch: Option<isize>,
+    /// 退格中途失败过：目标窗口里到底删掉了多少无法确认，取消时不再盲目退格
+    backspace_failed: bool,
 }
 
 impl LiveTyper {
@@ -100,6 +125,7 @@ impl LiveTyper {
             away: false,
             muted: false,
             watch,
+            backspace_failed: false,
         }
     }
 
@@ -224,13 +250,13 @@ impl LiveTyper {
 
     /// 取消本次录音：把已经实时打进去的字退格删掉，并清空记账。
     ///
-    /// 测试模式、中途切走了窗口、之前注入失败过这三种情况**不做退格**：
-    /// 前两者不能碰（测试模式承诺永不外打、切走窗口时退格会删到别人家的内容），
-    /// 失败过则已没在往目标窗口写。清掉 `sent` 即可，避免下次会话对旧内容做差分。
+    /// 测试模式、中途切走了窗口这两种情况**不做退格**（测试模式承诺永不外打、
+    /// 切走窗口时退格会删到别人家的内容）。之前注入失败过时，目标窗口里可能
+    /// 已经打进去了前半句，尽力把 `sent` 里记的那部分退格删掉，不能留下半句话。
     pub fn cancel(&mut self, now: Option<isize>) {
         self.guard(now);
-        let units: usize = self.sent.chars().map(key_units).sum();
-        if self.muted || self.away || self.failure.is_some() {
+        let units = cancel_units(self.muted, self.away || self.backspace_failed, &self.sent);
+        if self.muted || self.away || self.backspace_failed {
             self.sent.clear();
             return;
         }
@@ -249,9 +275,17 @@ impl LiveTyper {
             // 再粘一段上去只会得到一段错的文本。留给会话收尾处理 ——
             // 那里会把完整结果放进剪贴板。
             if let Err(e) = injector::backspace(planned.backspaces) {
+                // 退格没成功：旧尾巴还留在目标窗口里，把它记回 sent 便于收尾提示
+                // 主人检查残留（此时 sent 仍是已打进去的旧文本）。
                 self.failure = Some(e.to_string());
+                self.backspace_failed = true;
                 return Err(e);
             }
+        }
+        // 退格成功后，目标窗口里只剩 `desired` 的公共前缀部分；先按实际删掉后的
+        // 文本记账，哪怕后面的补打失败，取消时也不会去退格已经不存在的内容。
+        if planned.backspaces > 0 {
+            self.sent = common_prefix(&self.sent, desired);
         }
         if !planned.append.is_empty() {
             let expected = injector::typeable_units(&planned.append);
@@ -268,6 +302,19 @@ impl LiveTyper {
                     None => anyhow!("逐字注入只提交了 {}/{} 个字符", result.committed, expected),
                 };
                 self.failure = Some(e.to_string());
+                // 记下真正打进去的那一截，取消时才能把残留一起删掉
+                if result.committed > 0 {
+                    let mut typed = String::new();
+                    let mut units = 0usize;
+                    for ch in planned.append.chars() {
+                        if units >= result.committed {
+                            break;
+                        }
+                        typed.push(ch);
+                        units += key_units(ch);
+                    }
+                    self.sent.push_str(&typed);
+                }
                 return Err(e);
             }
         }
@@ -596,6 +643,32 @@ mod tests {
         t.guard(Some(200));
         t.cancel(Some(200));
         assert!(t.sent.is_empty(), "切走窗口取消时不能退格，记账要清掉");
+    }
+
+    /// 回归（新行为）：之前注入失败过时，目标窗口里可能已经打进了前半句；
+    /// 取消录音仍要按已打进去的字数退格，不能只清记账把它留在屏幕上。
+    /// 只测纯函数，不真的调用注入（约定见模块开头）。
+    #[test]
+    fn cancel_units_still_counts_typed_text_after_a_failure() {
+        assert_eq!(cancel_units(false, false, "你好"), 2);
+        assert_eq!(cancel_units(false, false, "a𠮷"), 3, "代理对按两个单元算");
+        assert_eq!(cancel_units(true, false, "你好"), 0, "测试模式绝不退格");
+        assert_eq!(cancel_units(false, true, "你好"), 0, "切走窗口绝不退格");
+        assert_eq!(cancel_units(false, true, "你好"), 0, "退格中途失败也不盲目退格");
+    }
+
+    /// 回归：`\r\n` 与 `\n` 注入出来的按键完全一样，不应因此多退一位删掉前一个字。
+    #[test]
+    fn crlf_and_lf_are_treated_as_the_same_line_break() {
+        let d = diff("a\r\nb", "a\nb");
+        assert!(d.is_noop(), "只是换行写法不同，不应退格重打：{d:?}");
+        let d2 = diff("a\r\nb", "a\nbc");
+        assert_eq!(d2.backspaces, 0, "换行写法不同不应多退");
+        assert_eq!(d2.append, "c");
+        // 真正的文本变化仍要退格
+        let d3 = diff("a\r\nb", "a\nx");
+        assert_eq!(d3.backspaces, 1, "b 变成 x 仍要退 1 位");
+        assert_eq!(d3.append, "x");
     }
 
     /// 测试模式的收尾必须返回 `Ok(true)`：它表示"文本已由我们处理妥当、

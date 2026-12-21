@@ -995,8 +995,12 @@ fn reconcile_mods(hk: Hotkey, tracked: Mods, physical: Mods) -> Mods {
 }
 
 /// 系统里是否还有被本程序接管、尚未松开的 Win（用于判断要不要用钩子记账补物理状态）。
-fn owns_win_in_system(pending_win: u32, session_win: u32, replayed_win: u32) -> bool {
-    pending_win != 0 || session_win != 0 || replayed_win != 0
+///
+/// 只看「还没补发给系统」的 Win（pending_win / session_win）。已经补发过的
+/// replayed_win 不再需要补：它是否还按着由系统实时状态为准，否则补发后物理 Win
+/// 已松开、但补发队列还没跑完时，会被误补成仍按着，单独按 Ctrl 就误触发 Ctrl+Win。
+fn owns_win_in_system(pending_win: u32, session_win: u32, _replayed_win: u32) -> bool {
+    pending_win != 0 || session_win != 0
 }
 
 /// 锁屏 / UAC / 切桌面可能让钩子漏收某个修饰键的松开：比如 Win 记账一直卡在“按着”，
@@ -2280,10 +2284,14 @@ mod tests {
             hk, CTRL, NONE, 0xA2, false
         ));
 
-        // 补物理 Win 只认真正还按着的 Win；Win+X 的主键记录不算 Win 还按着
+        // 补物理 Win 只认尚未补发的接管；已补发的 Win 以系统实时状态为准，
+        // 否则补发后物理 Win 已松开时会误补成按着。
         assert!(owns_win_in_system(0, 0x5B, 0));
         assert!(owns_win_in_system(0x5B, 0, 0));
-        assert!(owns_win_in_system(0, 0, 0x5B));
+        assert!(
+            !owns_win_in_system(0, 0, 0x5B),
+            "已补发的 Win 不再靠记账补成按着，应由系统实时状态决定"
+        );
         assert!(
             !owns_win_in_system(0, 0, 0),
             "Win 已松开就不能再把它补成按着"

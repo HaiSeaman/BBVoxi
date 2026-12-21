@@ -575,15 +575,15 @@ impl App {
             self.tray_lock_state = Some(locked);
         }
         // 没有悬浮条了，托盘提示文字就是唯一的状态反馈。
-        // 提示语优先于错误：它说的正是"刚这次结果在哪、该干什么"。
+        // 出错时先报错误：旧提示（如"已自动结束本次录音"）不能盖住真正失败原因。
         let tooltip = if snap.recording {
             "BBVoxi · 正在录音，结束请再点一次或用快捷键".to_string()
         } else if snap.recognizing {
             "BBVoxi · 正在识别，请稍候…".to_string()
-        } else if let Some(notice) = &snap.notice {
-            format!("BBVoxi · {notice}")
         } else if snap.error.is_some() {
             "BBVoxi · 上次识别出错（打开设置查看）".to_string()
+        } else if let Some(notice) = &snap.notice {
+            format!("BBVoxi · {notice}")
         } else {
             "BBVoxi 语音输入法".to_string()
         };
@@ -611,9 +611,9 @@ impl eframe::App for App {
         // （epi_integration::post_rendering），那一下会盖掉我们的隐藏请求。
         // 窗口隐藏时 eframe 照常每帧调用 logic，所以这里补发一定生效。
         //
-        // 会话线程**不会**再请求显示窗口（结果改走剪贴板时也不弹，见
-        // `Shared::notice_clipboard_handoff`）：主人正在别的程序里干活，窗口自己
-        // 跳出来既打断他、又会被当成"软件乱跳"。提示只在托盘与窗口内给。
+        // 会话线程**不会**请求显示窗口（结果改走剪贴板时也不弹）：主人正在别的
+        // 程序里干活，窗口自己跳出来既打断他、又会被当成"软件乱跳"。
+        // 提示只在托盘与窗口内给。
         if !self.shown {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
@@ -785,6 +785,11 @@ impl eframe::App for App {
             }
         }
 
+        // 拖动刚结束：把新位置落盘（用「已保存的配置 + 新位置」，不带未保存的改动）
+        // 必须先落盘再同步到设置窗：写盘失败时不能把没保存的新位置塞进编辑区。
+        if let Some(pos) = self.overlay.take_pos_to_persist() {
+            self.settings.persist_overlay_pos(pos);
+        }
         // 悬浮条拖动后写进配置的新位置要同步进设置窗口的工作副本，
         // 否则下次点「保存」会拿旧位置把拖动结果覆盖回去。
         let shared_pos = self
@@ -794,9 +799,9 @@ impl eframe::App for App {
             .options
             .overlay_pos;
         self.settings.sync_overlay_pos(shared_pos);
-        // 拖动刚结束：把新位置落盘（用「已保存的配置 + 新位置」，不带未保存的改动）
-        if let Some(pos) = self.overlay.take_pos_to_persist() {
-            self.settings.persist_overlay_pos(pos);
+        // 恢复默认位置/写盘回滚后，让悬浮条窗口立刻按新配置重新定位，不等下次录音。
+        if self.settings.take_overlay_pos_reset() {
+            self.overlay.reload_position();
         }
 
         // 录音/识别中注册悬浮条视口，空闲时让 egui 自动关闭它（不占资源）

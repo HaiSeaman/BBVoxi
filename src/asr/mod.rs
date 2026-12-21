@@ -21,6 +21,11 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 use crate::config::{Config, Provider};
 
+/// 裸 PCM 二进制音频帧（千问、腾讯共用）：16 位小端、无文件头。
+pub(crate) fn pcm_message(pcm: &[i16]) -> Vec<Message> {
+    vec![Message::binary(pcm_bytes(pcm))]
+}
+
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 单次 WebSocket 发送的超时上限。
@@ -184,6 +189,20 @@ impl Backend {
         match self {
             Backend::Qwen(q) => q.take_outgoing(),
             Backend::Doubao(_) | Backend::Tencent(_) => Vec::new(),
+        }
+    }
+
+    /// 控制帧已成功发出（千问上下文更新）。
+    fn confirm_outgoing(&mut self) {
+        if let Backend::Qwen(q) = self {
+            q.confirm_outgoing();
+        }
+    }
+
+    /// 控制帧发送失败：放回队列，下次重试。
+    fn restore_outgoing(&mut self, messages: Vec<Message>) {
+        if let Backend::Qwen(q) = self {
+            q.restore_outgoing(messages);
         }
     }
 }
@@ -514,10 +533,23 @@ impl AsrClient {
     /// 发送后端在解析结果后排队的控制帧（目前是千问 continue-task）。
     /// 失败只影响后续上下文增强，由调用方决定只记日志、不中断识别。
     pub async fn flush_outgoing(&mut self) -> Result<()> {
-        let messages = self.conn.backend.take_outgoing();
-        for msg in messages {
-            self.conn.send(msg, "发送上下文更新").await?;
+        let mut messages = self.conn.backend.take_outgoing();
+        if messages.is_empty() {
+            return Ok(());
         }
+        let mut iter = messages.drain(..);
+        while let Some(msg) = iter.next() {
+            // 用克隆发送：失败时要把这一帧连同后面的帧一起放回队列，下次重试；
+            // 否则一帧丢失就永远记成"已发送"，本次会话后续上下文不再更新。
+            if let Err(e) = self.conn.send(msg.clone(), "发送上下文更新").await {
+                let mut rest = vec![msg];
+                rest.extend(iter);
+                rest.extend(self.conn.backend.take_outgoing());
+                self.conn.backend.restore_outgoing(rest);
+                return Err(e);
+            }
+        }
+        self.conn.backend.confirm_outgoing();
         Ok(())
     }
 
