@@ -13,6 +13,10 @@ use crate::history::{self, History};
 use crate::stats::Stats;
 use crate::{audio, clipboard, log, typer};
 
+/// 腾讯 Hy-ASR 官方单次实时识别上限 5 分钟（16k 单声道 PCM）。
+/// 客户端提前 10 秒收尾并正常取回已识别文本，留出松手发包和服务端定稿的余量。
+const TENCENT_MAX_RECORD_SECS: u64 = 290;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cmd {
     /// 按住说话开始
@@ -50,7 +54,7 @@ impl Activity {
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub recording: bool,
-    /// 麦克风已释放、服务端正在出最终结果（腾讯同步接口的 HTTP 请求全在这段时间里）。
+    /// 麦克风已释放、服务端正在出最终结果（发送结束指令后等最后一包识别结果）。
     /// 界面/托盘据此显示「识别中」而不是「录音中」，同时继续保持测试/重启拦截。
     pub recognizing: bool,
     pub error: Option<String>,
@@ -71,7 +75,8 @@ pub struct Shared {
     ctx: egui::Context,
     /// 实时音量（RMS，存 f32 位）：音频回调写、悬浮条读
     level: Arc<AtomicU32>,
-    /// 是否正在录音的原子镜像：给键盘钩子判断「按 Esc 要不要取消」用（钩子里不能抢锁）
+    /// 本次会话是否还活着（录音中或松手后等最终结果）的原子镜像：
+    /// 给键盘钩子判断「按 Esc 要不要取消」用（钩子里不能抢锁）
     recording_flag: Arc<AtomicBool>,
     /// 最近一次会话是不是被用户取消（Esc）结束的：悬浮条据此决定播不播快速淡出，
     /// 不能只凭“上一帧看到在录音、这一帧没了”误把正常快速完成当取消。
@@ -184,7 +189,7 @@ impl Shared {
         });
         f(&mut guard);
         self.recording_flag
-            .store(guard.recording, Ordering::Relaxed);
+            .store(guard.recording || guard.recognizing, Ordering::Relaxed);
         self.ctx.request_repaint();
     }
 
@@ -390,7 +395,16 @@ async fn run_session(
         }
     };
 
-    let mut client = match AsrClient::connect(&cfg).await {
+    // 千问「上下文提示词」的原料：最近 5 条已确认输入文本（最新在前，取 5 足够，
+    // 实际用几条由设置里的 N 决定）。其他服务商忽略这份列表。
+    let recent_texts: Vec<String> = shared
+        .history()
+        .entries()
+        .iter()
+        .take(crate::config::QWEN_CONTEXT_RECENT_MAX as usize)
+        .map(|e| e.text.clone())
+        .collect();
+    let mut client = match AsrClient::connect(&cfg, &recent_texts).await {
         Ok(c) => c,
         Err(e) => {
             shared.fail(format!("{e:#}"));
@@ -423,13 +437,15 @@ async fn run_session(
             .with_paste_fallback(cfg.options.clipboard_fallback)
     };
 
-    // 只有「测试识别」自动结束（5 秒）；正常录音完全跟着按键走，按多久录多久，
-    // 不做时长限制。
+    // 测试识别 5 秒自动结束；普通录音跟着按键走，但腾讯 Hy-ASR 单次最多 5 分钟，
+    // 到 290 秒安全线就主动收尾（不能让服务端在 300 秒处直接掐断、丢掉最后结果）。
     //
     // 计时必须从**这一刻**起算（麦克风已开、服务已连上、紧接着提示"请说话"）。
     // 之前是在函数开头就算的，连接耗时会被吃进这 5 秒里 —— 网络慢的时候
     // 主人还没开口就到期了，测试窗里一个字都不会有。
     let test_limit = test.then(|| tokio::time::Instant::now() + Duration::from_secs(5));
+    let tencent_limit = (cfg.provider == crate::config::Provider::Tencent)
+        .then(|| tokio::time::Instant::now() + Duration::from_secs(TENCENT_MAX_RECORD_SECS));
 
     // 界面上的计时也从这个时刻起算，和上面那 5 秒同一个起跑线：
     // 否则测试窗口会显示"录音中 00:07"却只录了 5 秒，看着像坏了。
@@ -498,6 +514,11 @@ async fn run_session(
                         // 当前窗口是必填参数：typer 自己会核对"主人有没有切走"
                         sync_live(&mut typer, shared, &text);
                     }
+                    // 千问 message 模型收到定稿句后可能排了 continue-task；
+                    // 上下文更新失败只记日志，不把这次正常识别判成失败。
+                    if let Err(e) = client.flush_outgoing().await {
+                        log::log(format!("发送千问上下文更新失败（不影响继续识别）：{e:#}"));
+                    }
                     if client.state.done {
                         break;
                     }
@@ -518,11 +539,18 @@ async fn run_session(
             },
             // 正常录音不设时限（None 时这个分支永不就绪）
             _ = async {
-                match test_limit {
-                    Some(t) => tokio::time::sleep_until(t).await,
-                    None => std::future::pending::<()>().await,
+                match (test_limit, tencent_limit) {
+                    (Some(a), Some(b)) => tokio::time::sleep_until(a.min(b)).await,
+                    (Some(t), None) | (None, Some(t)) => tokio::time::sleep_until(t).await,
+                    (None, None) => std::future::pending::<()>().await,
                 }
-            } => break,
+            } => {
+                if tencent_limit.is_some_and(|limit| tokio::time::Instant::now() >= limit) {
+                    log::log("腾讯 Hy-ASR 单次最长 5 分钟：已到安全时限，自动结束录音并取回结果");
+                    shared.notice("腾讯实时识别单次最长 5 分钟，已自动结束本次录音");
+                }
+                break;
+            }
         }
     }
 
@@ -656,6 +684,7 @@ async fn run_session(
                                     "收尾音频发送失败，末尾可能缺几个字".to_string()
                                 });
                                 send_failed = true;
+                                link_broken = true;
                             }
                             Err(_) => {
                                 log::log("收尾发送残留音频超时（网络不通）");
@@ -663,6 +692,7 @@ async fn run_session(
                                     "收尾音频发送超时，末尾可能缺几个字".to_string()
                                 });
                                 send_failed = true;
+                                link_broken = true;
                             }
                         }
                         break;
@@ -714,7 +744,7 @@ async fn run_session(
         return finish_cancelled(shared, rx, &mut typer, client);
     }
 
-    // 麦克风已经释放，接下来等识别结果（腾讯同步请求可能要几秒）：状态从「录音中」
+    // 麦克风已经释放，接下来发结束指令并等最终识别结果（网络慢时可能要几秒）：状态从「录音中」
     // 切到「识别中」，不能继续显示"录音中 00:12"骗主人还在录。
     shared.update(|s| {
         s.recording = false;
@@ -734,16 +764,15 @@ async fn run_session(
             // 服务端已经结束（done）的情况下写失败无所谓：结果它已经给了。
             if !client.state.done {
                 failure.get_or_insert_with(|| format!("发送结束指令失败：{e:#}"));
+                link_broken = true;
             }
         }
     }
 
-    // 腾讯 TokenHub 是同步接口：识别在 `finish()` 里就做完了（state.done 已是 true），
-    // 下面「等最终结果」的循环会被直接跳过。但请求那几秒里主人又按下的快捷键 /
-    // 测试指令还排在命令队列里，必须按和等待循环相同的规矩消化掉 —— 否则会话结束后
-    // worker 会把那条 Start 当成一次新会话启动，录到 0 音频再报「没有识别到内容」，
-    // 还会把刚拿到的结果从界面上顶掉。
-    // 等同步识别/结束指令的这几秒里也可能压着之前按下的 Esc：先收下再交付。
+    // `finish()` 发送结束指令期间主人又按下的快捷键 / 测试指令还排在命令队列里，
+    // 必须按和等待最终结果相同的规矩消化掉 —— 否则会话结束后 worker 会把那条 Start
+    // 当成一次新会话启动，录到 0 音频再报「没有识别到内容」，还会把刚拿到的结果顶掉。
+    // 这段等待里也可能压着之前按下的 Esc：先收下再取消交付。
     if drain_pending_commands(rx, shared) {
         return finish_cancelled(shared, rx, &mut typer, client);
     }
@@ -783,6 +812,9 @@ async fn run_session(
                         // 松手后等最终结果的这段时间，主人同样可能切走窗口，
                         // 所以这里也要过一遍：漏掉它，迟到的结果就会打进别的程序。
                         sync_live(&mut typer, shared, &text);
+                    }
+                    if let Err(e) = client.flush_outgoing().await {
+                        log::log(format!("发送千问上下文更新失败（不影响最终结果）：{e:#}"));
                     }
                 }
                 // 读线程关闭 = 连接没了。**必须和主循环里那条路同一定性**
@@ -1346,10 +1378,20 @@ mod tests {
         assert!(!flag.load(Ordering::Relaxed), "初始不该显示为正在录音");
         shared.begin_session();
         assert!(flag.load(Ordering::Relaxed), "开始会话后 Esc 才应该能取消");
-        shared.update(|s| s.recording = false);
+        // 松手后等待最终结果（recognizing）仍属于本次会话：腾讯等结束包期间
+        // 主人按 Esc 必须还能取消，不能把 Esc 漏给前台程序。
+        shared.update(|s| {
+            s.recording = false;
+            s.recognizing = true;
+        });
+        assert!(
+            flag.load(Ordering::Relaxed),
+            "等待最终结果时 Esc 仍应能取消本次会话"
+        );
+        shared.update(|s| s.recognizing = false);
         assert!(
             !flag.load(Ordering::Relaxed),
-            "录音结束后 Esc 必须恢复成普通按键放行"
+            "会话彻底结束后 Esc 必须恢复成普通按键放行"
         );
     }
 

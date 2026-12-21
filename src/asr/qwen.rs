@@ -2,7 +2,10 @@
 //! 地址已核实：wss://dashscope.aliyuncs.com/api-ws/v1/inference（鉴权走 Authorization: Bearer）。
 
 use super::{hotword_list, pcm_bytes, Kind, Parsed};
-use crate::config::{qwen_model_is_message, Options, QwenConfig};
+use crate::config::{
+    canonical_qwen_vad_model, qwen_model_is_message, Options, QwenConfig,
+    QWEN_CONTEXT_RECENT_MAX, QWEN_CONTEXT_RECENT_MIN, QWEN_CONTEXT_TEXT_MAX_CHARS,
+};
 use serde_json::json;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -11,19 +14,66 @@ pub struct Qwen {
     model: String,
     options: Options,
     pub ready: bool,
+    /// 开启上下文提示词时，run-task 携带的初始上下文（时间顺序：旧 → 新）。
+    initial_context: Vec<String>,
+    /// 本次识别期间已定稿的句子（sentence_id, 文本），用于通过 continue-task 更新上下文。
+    session_finals: Vec<(Option<i64>, String)>,
+    /// 上一次已发送（或已放入 run-task）的上下文文本，避免重复发相同的 continue-task。
+    sent_context: Vec<String>,
+    /// 待发送给服务端的文本帧（目前只有 continue-task）。
+    outgoing: Vec<Message>,
+    /// 已经发出 finish-task：之后即使再收到定稿结果，也不能再发 continue-task。
+    finish_sent: bool,
 }
 
 impl Qwen {
-    pub fn new(cfg: &QwenConfig, options: &Options) -> Self {
+    /// `recent_newest_first`：已确认输入文本，最新在前（与历史记录列表顺序一致）。
+    pub fn new(cfg: &QwenConfig, options: &Options, recent_newest_first: &[String]) -> Self {
+        let model = cfg.model.trim().to_string();
+        let initial_context = if qwen_model_is_message(&model)
+            && options.qwen_history_context_enabled
+        {
+            initial_context(recent_newest_first, options.qwen_history_context_count)
+        } else {
+            Vec::new()
+        };
+        let sent_context = initial_context.clone();
         Self {
             task_id: uuid::Uuid::new_v4().to_string(),
-            model: cfg.model.trim().to_string(),
+            model,
             options: options.clone(),
             ready: false,
+            initial_context,
+            session_finals: Vec::new(),
+            sent_context,
+            outgoing: Vec::new(),
+            finish_sent: false,
         }
     }
 
+    fn context_active(&self) -> bool {
+        qwen_model_is_message(&self.model) && self.options.qwen_history_context_enabled
+    }
+
+    /// 当前应发送的上下文文本：初始最近 N 条 + 本次已定稿句子，取最新 N 条（旧 → 新）。
+    fn context_texts(&self) -> Vec<String> {
+        if !self.context_active() {
+            return Vec::new();
+        }
+        let mut all = self.initial_context.clone();
+        all.extend(self.session_finals.iter().map(|(_, t)| t.clone()));
+        let n = self
+            .options
+            .qwen_history_context_count
+            .clamp(QWEN_CONTEXT_RECENT_MIN, QWEN_CONTEXT_RECENT_MAX) as usize;
+        if all.len() > n {
+            all = all[all.len() - n..].to_vec();
+        }
+        all
+    }
+
     pub fn start_messages(&self) -> Vec<Message> {
+        let is_message = qwen_model_is_message(&self.model);
         let mut body = json!({
             "header": { "action": "run-task", "task_id": self.task_id, "streaming": "duplex" },
             "payload": {
@@ -34,20 +84,18 @@ impl Qwen {
                 "parameters": {
                     "format": "pcm",
                     "sample_rate": 16_000,
-                    // 去语气词（跟随「口语顺滑」开关）。官方只在短语音版
-                    // （qwen-audio-3.1-asr-flash-message）文档里定义了这个参数，
-                    // 流式模型文档里没有 —— 先保留发送（它不会报错，删了反而可能
-                    // 丢掉实际存在的效果），界面上已如实标注"未提供"。
-                    "disfluency_removal_enabled": self.options.smooth,
-                    // 近场听写 VAD。官方默认 far_field_meeting_16k 是「远场会议」场景
-                    // （会议室麦克风收全场声音），对麦克风说话的输入法场景用近场更准
-                    "vad_model": "near_meeting_16k",
                     // 静音时保持连接，否则长时间不说话会被服务端断开
                     "heartbeat": true
                 },
                 "input": {}
             }
         });
+        // 拾音模式：官方喂 3.1 streaming / message 才支持 vad_model，
+        // 3.0 或其他自定义模型不硬塞（可能被判参数无效）。
+        if self.model.contains("3.1") {
+            body["payload"]["parameters"]["vad_model"] =
+                json!(canonical_qwen_vad_model(&self.options.qwen_vad_model));
+        }
         // 停顿多久判一句话说完。0 = 不传，用官方默认 800ms（行为与升级前一致）。
         // 官方范围 [200, 6000]，界面上只给安全档位；手改配置写出的越界值在这里夹住
         // （和豆包一样），否则服务端会直接拒绝整个会话。
@@ -59,12 +107,12 @@ impl Qwen {
         if self.options.keep_dialect && self.model.contains("3.1") {
             body["payload"]["parameters"]["keep_dialect"] = json!(true);
         }
-        // message（语音消息）模型的流式中间结果默认是关的（官方
-        // `intermediate_result_enabled` 默认 false），不显式打开就会一个字一个字
-        // 地"憋到最后才出"，实时输入变成松手后一次性出字。
-        // 流式模型没有这个参数（天生返回中间结果），不能硬塞。
-        if qwen_model_is_message(&self.model) {
-            body["payload"]["parameters"]["intermediate_result_enabled"] = json!(true);
+        // 官方 message 模型的两个独立参数（streaming 模型文档没有这两个参数，不能硬塞）：
+        // - intermediate_result_enabled：直接跟随现有「实时输入」开关（开=true，关=false）；
+        // - disfluency_removal_enabled：跟随现有「口语顺滑」开关（默认 false，只作用于最终结果）。
+        if is_message {
+            body["payload"]["parameters"]["intermediate_result_enabled"] = json!(self.options.live_typing);
+            body["payload"]["parameters"]["disfluency_removal_enabled"] = json!(self.options.smooth);
         }
         // 敏感词：官方最多 32 个，格式是**序列化后的 JSON 字符串**，
         // 替换成等长星号的规则放在 filter_with_signed.word_list 里。
@@ -79,16 +127,14 @@ impl Qwen {
         let sensitive: Vec<String> = all_sensitive.into_iter().take(32).collect();
         // 官方 message 模型的参数表里没有 `special_word_filter`（只有流式模型才有），
         // 硬发未知参数有被服务端判"参数无效"的风险，所以只在流式模型上带。
-        if !sensitive.is_empty() && !qwen_model_is_message(&self.model) {
+        if !sensitive.is_empty() && !is_message {
             body["payload"]["parameters"]["special_word_filter"] = json!(json!({
                 "filter_with_signed": { "word_list": sensitive },
                 "system_reserved_filter": false
             })
             .to_string());
         }
-        // 个人词典（热词）：即时热词词表 + 上下文增强，两条都上，
-        // 专有名词（人名/品牌/术语）的命中率才明显。
-        // 开关关闭时一个热词参数都不发（官方没有独立开关参数，由本程序决定是否启用）。
+        // 个人词典（热词）：即时热词表走 parameters.vocabulary；与上下文提示词无关。
         let hotwords = if self.options.hotwords_enabled {
             hotword_list(&self.options.hotwords)
         } else {
@@ -101,10 +147,14 @@ impl Qwen {
                 .map(|w| (w.clone(), json!(4)))
                 .collect();
             body["payload"]["parameters"]["vocabulary"] = json!(vocab);
-            body["payload"]["input"]["context"] = json!([{
-                "role": "user",
-                "content": [{ "type": "input_text", "text": hotwords.join(" ") }]
-            }]);
+        }
+        // 上下文提示词：仅 message 模型 + 开关打开时，携带最近 N 条已确认输入文本，
+        // 每条是独立的 user / input_text 消息（旧 → 新）。
+        if self.context_active() {
+            let texts = self.context_texts();
+            if !texts.is_empty() {
+                body["payload"]["input"]["context"] = context_messages(&texts);
+            }
         }
         vec![Message::text(body.to_string())]
     }
@@ -114,6 +164,7 @@ impl Qwen {
     }
 
     pub fn finish_messages(&mut self) -> Vec<Message> {
+        self.finish_sent = true;
         let body = json!({
             "header": { "action": "finish-task", "task_id": self.task_id, "streaming": "duplex" },
             "payload": { "input": {} }
@@ -128,8 +179,104 @@ impl Qwen {
             Message::Close(frame) => return super::parse_close("千问", frame),
             _ => return Parsed::Ignored,
         };
-        parse_json(&text, &mut self.ready)
+        let parsed = parse_json(&text, &mut self.ready);
+        if let Parsed::Text {
+            kind: Kind::Final,
+            text,
+            id,
+            ..
+        } = &parsed
+        {
+            self.on_final_sentence(text, *id);
+        }
+        parsed
     }
+
+    /// 取走待发送的 continue-task（由会话在收到结果后立即发送）。
+    pub fn take_outgoing(&mut self) -> Vec<Message> {
+        std::mem::take(&mut self.outgoing)
+    }
+
+    /// 收到一句定稿（sentence_end=true）后，把它并入「最近 N 条已确认输入文本」；
+    /// 只有上下文真的变化、且还没发 finish-task，才生成一条 continue-task。
+    fn on_final_sentence(&mut self, raw: &str, id: Option<i64>) {
+        if !self.context_active() || self.finish_sent {
+            return;
+        }
+        let Some(text) = cap_context_text(raw) else {
+            return;
+        };
+        match id {
+            Some(sid) => {
+                if let Some((_, slot)) = self
+                    .session_finals
+                    .iter_mut()
+                    .find(|(existing, _)| *existing == Some(sid))
+                {
+                    *slot = text;
+                } else {
+                    self.session_finals.push((Some(sid), text));
+                }
+            }
+            None => self.session_finals.push((None, text)),
+        }
+        // 本次会话只保留最近 5 条已定稿句子，长录音也不会让内存无限增长。
+        let keep = QWEN_CONTEXT_RECENT_MAX as usize;
+        if self.session_finals.len() > keep {
+            let drop_n = self.session_finals.len() - keep;
+            self.session_finals.drain(0..drop_n);
+        }
+        let texts = self.context_texts();
+        if texts.is_empty() || texts == self.sent_context {
+            return;
+        }
+        self.sent_context = texts.clone();
+        let body = json!({
+            "header": {
+                "action": "continue-task",
+                "task_id": self.task_id,
+                "streaming": "duplex"
+            },
+            "payload": { "input": { "context": context_messages(&texts) } }
+        });
+        self.outgoing.push(Message::text(body.to_string()));
+    }
+}
+
+/// 单条上下文文本：去掉首尾空白、跳过空文本，最多保留官方上限 400 个字符
+/// （按字符数计，超出从末尾截断；中文、英文、数字、空格、标点都各算 1 个）。
+fn cap_context_text(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(
+        text.chars()
+            .take(QWEN_CONTEXT_TEXT_MAX_CHARS)
+            .collect::<String>(),
+    )
+}
+
+/// 初始上下文：最近 N 条已确认输入文本，入参最新在前，返回按对话轮次（旧 → 新）。
+fn initial_context(recent_newest_first: &[String], count: u32) -> Vec<String> {
+    let n = count.clamp(QWEN_CONTEXT_RECENT_MIN, QWEN_CONTEXT_RECENT_MAX) as usize;
+    let mut out: Vec<String> = recent_newest_first
+        .iter()
+        .filter_map(|t| cap_context_text(t))
+        .take(n)
+        .collect();
+    out.reverse();
+    out
+}
+
+fn context_messages(texts: &[String]) -> serde_json::Value {
+    json!(texts
+        .iter()
+        .map(|t| json!({
+            "role": "user",
+            "content": [{ "type": "input_text", "text": t }]
+        }))
+        .collect::<Vec<_>>())
 }
 
 fn parse_json(text: &str, ready: &mut bool) -> Parsed {
@@ -186,11 +333,26 @@ fn parse_json(text: &str, ready: &mut bool) -> Parsed {
 mod tests {
     use super::*;
 
-    fn start_json(cfg: &QwenConfig, options: &Options) -> serde_json::Value {
-        match &Qwen::new(cfg, options).start_messages()[0] {
+    fn message_cfg() -> QwenConfig {
+        QwenConfig {
+            model: "qwen-audio-3.1-asr-flash-message".into(),
+            ..QwenConfig::default()
+        }
+    }
+
+    fn start_json_with_history(
+        cfg: &QwenConfig,
+        options: &Options,
+        history_newest_first: &[String],
+    ) -> serde_json::Value {
+        match &Qwen::new(cfg, options, history_newest_first).start_messages()[0] {
             Message::Text(t) => serde_json::from_str(t).expect("启动帧应为合法 JSON"),
             _ => panic!("应为文本帧"),
         }
+    }
+
+    fn start_json(cfg: &QwenConfig, options: &Options) -> serde_json::Value {
+        start_json_with_history(cfg, options, &[])
     }
 
     fn options_with(f: impl FnOnce(&mut Options)) -> Options {
@@ -208,7 +370,7 @@ mod tests {
         use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
         use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
-        let mut q = Qwen::new(&QwenConfig::default(), &Options::default());
+        let mut q = Qwen::new(&QwenConfig::default(), &Options::default(), &[]);
         let close = Message::Close(Some(CloseFrame {
             code: CloseCode::Error,
             reason: "server busy".into(),
@@ -222,13 +384,13 @@ mod tests {
         }
 
         // 正常收尾（关闭帧是 Normal 或压根没给码）仍算正常结束
-        let mut normal = Qwen::new(&QwenConfig::default(), &Options::default());
+        let mut normal = Qwen::new(&QwenConfig::default(), &Options::default(), &[]);
         let frame = Message::Close(Some(CloseFrame {
             code: CloseCode::Normal,
             reason: "done".into(),
         }));
         assert!(matches!(normal.parse(frame), Parsed::Finished));
-        let mut bare = Qwen::new(&QwenConfig::default(), &Options::default());
+        let mut bare = Qwen::new(&QwenConfig::default(), &Options::default(), &[]);
         assert!(matches!(bare.parse(Message::Close(None)), Parsed::Finished));
     }
 
@@ -256,20 +418,31 @@ mod tests {
         assert!(body["payload"]["parameters"]["intermediate_result_enabled"].is_null());
     }
 
-    /// message（语音消息）模型：官方默认不返回流式中间结果（`intermediate_result_enabled`
-    /// 默认 false），必须显式打开，否则实时输入要等松手才出字。
+    /// 现有「实时输入」开关映射到 message 模型的 `intermediate_result_enabled`
+    /// （开=true，关=false），不新增重复开关；streaming 模型不传该参数。
     #[test]
-    fn message_model_enables_intermediate_results() {
-        let cfg = QwenConfig {
-            model: "qwen-audio-3.1-asr-flash-message".into(),
-            ..QwenConfig::default()
-        };
-        let body = start_json(&cfg, &Options::default());
+    fn message_intermediate_follows_live_typing_toggle() {
+        let cfg = message_cfg();
+        let on = start_json(&cfg, &options_with(|o| o.live_typing = true));
         assert_eq!(
-            body["payload"]["parameters"]["intermediate_result_enabled"],
+            on["payload"]["parameters"]["intermediate_result_enabled"],
             true,
-            "message 模型必须打开中间结果，实时输入才会边说话边出字"
+            "实时输入开启时 message 模型返回中间结果"
         );
+        let off = start_json(&cfg, &options_with(|o| o.live_typing = false));
+        assert_eq!(
+            off["payload"]["parameters"]["intermediate_result_enabled"],
+            false,
+            "实时输入关闭时 message 模型的中间结果也必须关闭"
+        );
+        // streaming 模型天生流式，不带这个 message 专属参数
+        for live in [true, false] {
+            let body = start_json(
+                &QwenConfig::default(),
+                &options_with(|o| o.live_typing = live),
+            );
+            assert!(body["payload"]["parameters"]["intermediate_result_enabled"].is_null());
+        }
     }
 
     /// message 模型的官方参数表里没有 `special_word_filter`（只有流式模型有），
@@ -353,11 +526,17 @@ mod tests {
         assert_eq!(parsed["system_reserved_filter"], false);
     }
 
-    /// 回归（千问 3.1）：「口语顺滑」开关必须落到 disfluency_removal_enabled。
-    /// 之前千问的启动帧从不带这个参数，开关对千问是摆设、界面还显示"暂不支持"。
+    /// 现有「口语顺滑」开关映射到 message 模型的 `disfluency_removal_enabled`，
+    /// 默认 false（仅最终结果生效）；streaming 文档没有该参数，不发送。
     #[test]
-    fn smooth_toggle_reaches_disfluency_removal() {
-        let cfg = QwenConfig::default();
+    fn smooth_toggle_maps_to_disfluency_and_defaults_false() {
+        let cfg = message_cfg();
+        let default = start_json(&cfg, &Options::default());
+        assert_eq!(
+            default["payload"]["parameters"]["disfluency_removal_enabled"],
+            false,
+            "口语顺滑默认必须是 false"
+        );
         let on = start_json(&cfg, &options_with(|o| o.smooth = true));
         assert_eq!(on["payload"]["parameters"]["disfluency_removal_enabled"], true);
         let off = start_json(&cfg, &options_with(|o| o.smooth = false));
@@ -365,43 +544,79 @@ mod tests {
             off["payload"]["parameters"]["disfluency_removal_enabled"],
             false
         );
+        let streaming = start_json(&QwenConfig::default(), &options_with(|o| o.smooth = true));
+        assert!(
+            streaming["payload"]["parameters"]["disfluency_removal_enabled"].is_null(),
+            "streaming 模型不支持润色参数，不能按 message 的映射硬塞"
+        );
     }
 
-    /// 千问 3.1 固定参数：近场 VAD。
-    /// 官方默认远场（far_field_meeting_16k）是会议室场景，对麦克风说话的
-    /// 输入法场景必须显式用近场，否则出字又慢又少。
+    /// 拾音模式映射到 `parameters.vad_model`：默认近场，可切远场；非法手改值回落近场。
     #[test]
-    fn near_field_vad_is_explicit() {
-        let body = start_json(&QwenConfig::default(), &Options::default());
-        assert_eq!(body["payload"]["parameters"]["vad_model"], "near_meeting_16k");
+    fn vad_model_follows_pickup_mode_with_near_default() {
+        for cfg in [QwenConfig::default(), message_cfg()] {
+            let near = start_json(&cfg, &Options::default());
+            assert_eq!(
+                near["payload"]["parameters"]["vad_model"], "near_meeting_16k",
+                "默认必须是近场"
+            );
+            let far = start_json(
+                &cfg,
+                &options_with(|o| o.qwen_vad_model = "far_field_meeting_16k".into()),
+            );
+            assert_eq!(
+                far["payload"]["parameters"]["vad_model"], "far_field_meeting_16k",
+                "选远场要映射到官方远场取值"
+            );
+            let bogus = start_json(
+                &cfg,
+                &options_with(|o| o.qwen_vad_model = "bogus".into()),
+            );
+            assert_eq!(
+                bogus["payload"]["parameters"]["vad_model"], "near_meeting_16k",
+                "手改配置写出非法值时要回落近场"
+            );
+        }
+        // 官方仅 3.1 streaming / message 支持 vad_model；旧 3.0 或自定义模型不能硬塞
+        let old = QwenConfig {
+            model: "qwen-audio-3.0-asr-flash-streaming".into(),
+            ..QwenConfig::default()
+        };
+        let body = start_json(&old, &Options::default());
+        assert!(
+            body["payload"]["parameters"]["vad_model"].is_null(),
+            "3.0 模型不支持 vad_model，不能因新下拉框就给它发不支持的参数"
+        );
     }
 
-    /// 个人词典（热词）：千问走「即时热词词表 + 上下文增强」两条通道，
-    /// 没填词时一个字段都不能多（行为与升级前完全一致）。
+    /// 个人词典（热词）只走 parameters.vocabulary；不再把热词拼成上下文提示词。
     #[test]
-    fn hotwords_reach_vocabulary_and_context() {
-        let cfg = QwenConfig::default();
-        // 没填词：不带 vocabulary / context
+    fn hotwords_only_go_to_vocabulary_and_not_context() {
+        let cfg = message_cfg();
         let empty = start_json(&cfg, &Options::default());
         assert!(empty["payload"]["parameters"]["vocabulary"].is_null());
         assert!(empty["payload"]["input"]["context"].is_null());
 
         let o = options_with(|o| {
             o.hotwords = "  宝可梦 \n\n张三丰\n  \nBBVoxi\n".into();
+            o.qwen_history_context_enabled = true;
+            o.qwen_history_context_count = 3;
         });
-        let body = start_json(&cfg, &o);
+        let history = vec!["上一句文本".to_string()];
+        let body = start_json_with_history(&cfg, &o, &history);
         // 去空行、去首尾空格后恰好 3 个词
         assert_eq!(body["payload"]["parameters"]["vocabulary"]["宝可梦"], 4);
         assert_eq!(body["payload"]["parameters"]["vocabulary"]["张三丰"], 4);
         assert_eq!(body["payload"]["parameters"]["vocabulary"]["BBVoxi"], 4);
-        assert_eq!(body["payload"]["parameters"]["vocabulary"].as_object().map(|m| m.len()), Some(3));
         assert_eq!(
-            body["payload"]["input"]["context"][0]["content"][0]["text"],
-            "宝可梦 张三丰 BBVoxi"
+            body["payload"]["parameters"]["vocabulary"].as_object().map(|m| m.len()),
+            Some(3)
         );
-        assert_eq!(body["payload"]["input"]["context"][0]["role"], "user");
+        // 上下文只来自历史确认文本，不能混入热词
+        let ctx = body["payload"]["input"]["context"].as_array().unwrap();
+        assert_eq!(ctx.len(), 1);
+        assert_eq!(ctx[0]["content"][0]["text"], "上一句文本");
 
-        // 关闭「热词增强」开关：即使词典里填了词，也不发送任何热词参数
         let off = options_with(|o| {
             o.hotwords = "宝可梦".into();
             o.hotwords_enabled = false;
@@ -409,6 +624,237 @@ mod tests {
         let body = start_json(&cfg, &off);
         assert!(body["payload"]["parameters"]["vocabulary"].is_null());
         assert!(body["payload"]["input"]["context"].is_null());
+    }
+
+    fn context_texts_of(body: &serde_json::Value) -> Vec<String> {
+        body["payload"]["input"]["context"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|m| m["content"][0]["text"].as_str().unwrap().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 上下文提示词默认关；仅 message 模型生效，streaming 即使旧配置里开着也不发。
+    /// 开启后取最近 N 条已确认输入文本（入参最新在前，发送按旧 → 新），每条独立 input_text。
+    #[test]
+    fn history_context_defaults_off_and_only_applies_to_message_model() {
+        // 历史记录列表：最新在前
+        let history = vec![
+            "第三条".to_string(),
+            "第二条".to_string(),
+            "第一条".to_string(),
+        ];
+        let cfg = message_cfg();
+        let default = start_json_with_history(&cfg, &Options::default(), &history);
+        assert!(
+            default["payload"]["input"]["context"].is_null(),
+            "未配置时上下文提示词默认关闭"
+        );
+        assert_eq!(default["payload"]["parameters"]["vad_model"], "near_meeting_16k");
+        assert_eq!(default["payload"]["parameters"]["disfluency_removal_enabled"], false);
+        assert_eq!(
+            default["payload"]["parameters"]["intermediate_result_enabled"],
+            true,
+            "默认实时输入开启，message 模型的中间结果跟随它打开"
+        );
+
+        let enabled = options_with(|o| {
+            o.qwen_history_context_enabled = true;
+            o.qwen_history_context_count = 3;
+        });
+        let body = start_json_with_history(&cfg, &enabled, &history);
+        assert_eq!(
+            context_texts_of(&body),
+            vec!["第一条", "第二条", "第三条"],
+            "取最近 3 条，按对话轮次旧到新排列"
+        );
+        let ctx = body["payload"]["input"]["context"].as_array().unwrap();
+        assert_eq!(ctx.len(), 3);
+        for msg in ctx {
+            assert_eq!(msg["role"], "user");
+            assert_eq!(msg["content"][0]["type"], "input_text");
+        }
+
+        // streaming 模型：这个参数不支持，即使开关开了也不能发
+        let streaming = start_json_with_history(&QwenConfig::default(), &enabled, &history);
+        assert!(
+            streaming["payload"]["input"]["context"].is_null(),
+            "上下文提示词仅对 message 模型生效"
+        );
+    }
+
+    /// 取最近 N 条：N 夹在 1~5；每条不超过 400 个字符（超出从末尾截断）；空文本跳过。
+    #[test]
+    fn history_context_count_and_text_length_are_capped() {
+        let cfg = message_cfg();
+        let history = vec![
+            "最新".to_string(),
+            "  ".to_string(),
+            "四条".to_string(),
+            "三条".to_string(),
+            "二条".to_string(),
+            "一条".to_string(),
+        ];
+        let n3 = start_json_with_history(
+            &cfg,
+            &options_with(|o| {
+                o.qwen_history_context_enabled = true;
+                o.qwen_history_context_count = 3;
+            }),
+            &history,
+        );
+        assert_eq!(context_texts_of(&n3), vec!["三条", "四条", "最新"]);
+
+        // 超过 5 夹回 5；0 夹回 1
+        let high = start_json_with_history(
+            &cfg,
+            &options_with(|o| {
+                o.qwen_history_context_enabled = true;
+                o.qwen_history_context_count = 99;
+            }),
+            &history,
+        );
+        assert_eq!(context_texts_of(&high), vec!["一条", "二条", "三条", "四条", "最新"]);
+        let low = start_json_with_history(
+            &cfg,
+            &options_with(|o| {
+                o.qwen_history_context_enabled = true;
+                o.qwen_history_context_count = 0;
+            }),
+            &history,
+        );
+        assert_eq!(context_texts_of(&low), vec!["最新"]);
+
+        // 每条最多 400 字符，超出从末尾截断
+        let long = vec!["甲".repeat(500), "乙".repeat(401)];
+        let body = start_json_with_history(
+            &cfg,
+            &options_with(|o| {
+                o.qwen_history_context_enabled = true;
+                o.qwen_history_context_count = 5;
+            }),
+            &long,
+        );
+        let texts = context_texts_of(&body);
+        assert_eq!(texts.len(), 2);
+        assert_eq!(texts[0].chars().count(), 400, "较早那条截到 400 字");
+        assert_eq!(texts[1].chars().count(), 400, "最新那条截到 400 字");
+        assert!(texts[0].chars().all(|c| c == '乙'), "较早的是乙（按旧 → 新排列）");
+        assert!(texts[1].chars().all(|c| c == '甲'), "最新的是甲");
+    }
+
+    fn result_frame(text: &str, id: i64, sentence_end: bool) -> Message {
+        let raw = json!({
+            "header": { "event": "result-generated" },
+            "payload": {
+                "output": { "sentence": {
+                    "sentence_id": id,
+                    "text": text,
+                    "sentence_end": sentence_end
+                } }
+            }
+        })
+        .to_string();
+        Message::text(raw)
+    }
+
+    fn text_of(msg: &Message) -> String {
+        match msg {
+            Message::Text(t) => t.to_string(),
+            other => panic!("应为文本帧，实际：{other:?}"),
+        }
+    }
+
+    /// 识别过程中收到定稿句（sentence_end=true）时，把新句子并入最近 N 条，
+    /// 并用 continue-task 更新上下文；中间结果变化不发送、重复定稿不重复发送。
+    #[test]
+    fn continue_task_updates_context_when_sentence_is_confirmed() {
+        let options = options_with(|o| {
+            o.qwen_history_context_enabled = true;
+            o.qwen_history_context_count = 2;
+        });
+        // 最新在前：上一条、上上条 → 初始上下文（旧 → 新）：上上条、上一条
+        let history = vec!["上一条".to_string(), "上上条".to_string()];
+        let mut q = Qwen::new(&message_cfg(), &options, &history);
+        let start: serde_json::Value =
+            serde_json::from_str(&text_of(&q.start_messages()[0])).unwrap();
+        let task_id = start["header"]["task_id"].as_str().unwrap().to_string();
+        assert_eq!(context_texts_of(&start), vec!["上上条", "上一条"]);
+        assert!(q.take_outgoing().is_empty());
+
+        let _ = q.parse(Message::text(r#"{"header":{"event":"task-started"}}"#));
+        // 中间结果多次变化：不是确认文本，不发 continue-task
+        let _ = q.parse(result_frame("今天", 1, false));
+        let _ = q.parse(result_frame("今天天气", 1, false));
+        assert!(q.take_outgoing().is_empty(), "中间结果变化不能触发 continue-task");
+
+        // 定稿：加入最近 N 条（丢最旧的），生成 continue-task
+        let _ = q.parse(result_frame("今天天气不错。", 1, true));
+        let out = q.take_outgoing();
+        assert_eq!(out.len(), 1);
+        let continue_msg: serde_json::Value = serde_json::from_str(&text_of(&out[0])).unwrap();
+        assert_eq!(continue_msg["header"]["action"], "continue-task");
+        assert_eq!(continue_msg["header"]["task_id"], task_id);
+        assert_eq!(continue_msg["header"]["streaming"], "duplex");
+        assert_eq!(
+            context_texts_of(&continue_msg),
+            vec!["上一条", "今天天气不错。"],
+            "新定稿并入后取最近 2 条"
+        );
+        for msg in continue_msg["payload"]["input"]["context"].as_array().unwrap() {
+            assert_eq!(msg["role"], "user");
+            assert_eq!(msg["content"][0]["type"], "input_text");
+        }
+
+        // 重复定稿同一句：文本没变，不重复发
+        let _ = q.parse(result_frame("今天天气不错。", 1, true));
+        assert!(q.take_outgoing().is_empty(), "重复定稿不能重复发 continue-task");
+        // 同一句被修订：替换该句并更新上下文
+        let _ = q.parse(result_frame("今天天气很好。", 1, true));
+        let out = q.take_outgoing();
+        assert_eq!(out.len(), 1);
+        let revised: serde_json::Value = serde_json::from_str(&text_of(&out[0])).unwrap();
+        assert_eq!(
+            context_texts_of(&revised),
+            vec!["上一条", "今天天气很好。"],
+            "同句修订要替换上下文里的旧版本，不能重复成两条"
+        );
+
+        // 已发 finish-task 后不再发 continue-task（协议要求只在任务运行期间）
+        let _ = q.finish_messages();
+        let _ = q.parse(result_frame("最后一句。", 2, true));
+        assert!(q.take_outgoing().is_empty(), "finish-task 之后不能再发 continue-task");
+    }
+
+    /// 中间结果按 sentence_id 整句替换显示，不逐条追加；定稿替换该句。
+    #[test]
+    fn partials_replace_by_sentence_id_and_final_replaces_sentence() {
+        use crate::asr::Transcript;
+
+        let mut q = Qwen::new(
+            &message_cfg(),
+            &options_with(|o| o.live_typing = true),
+            &[],
+        );
+        let mut t = Transcript::default();
+        let _ = q.parse(Message::text(r#"{"header":{"event":"task-started"}}"#));
+        t.absorb(q.parse(result_frame("今天", 1, false)));
+        assert_eq!(t.display_text(), "今天");
+        t.absorb(q.parse(result_frame("今天天气", 1, false)));
+        assert_eq!(t.display_text(), "今天天气", "同一句新中间结果要整句替换");
+        t.absorb(q.parse(result_frame("今天天气不错。", 1, true)));
+        assert_eq!(t.display_text(), "今天天气不错。", "定稿替换该句中间结果");
+        // 同一句定稿再次修订：仍然只留最新版本
+        t.absorb(q.parse(result_frame("今天天气很好。", 1, true)));
+        assert_eq!(t.display_text(), "今天天气很好。");
+        // 下一句的中间结果只显示在定稿之后，不覆盖或追加前一句
+        t.absorb(q.parse(result_frame("明天", 2, false)));
+        assert_eq!(t.display_text(), "今天天气很好。明天");
+        t.absorb(q.parse(result_frame("明天见。", 2, true)));
+        assert_eq!(t.display_text(), "今天天气很好。明天见。");
     }
 
     fn feed(raw: &str) -> Parsed {
@@ -487,12 +933,8 @@ mod tests {
         ));
     }
 
-    /// 排障用：真实连接千问，验证「口语顺滑」到底流不流式生效。
-    ///
-    /// 为什么需要它：官方流式文档里**没有** `disfluency_removal_enabled`，
-    /// 但代码一直在发。与其猜，不如用同一段真人语音跑两次（开 / 关）比对结果：
-    /// - 两次文本一样 → 参数确实是摆设，可以放心删；
-    /// - 关掉后语气词变多 → 说明官方没公开但实际生效，界面就不能写"不支持"。
+    /// 排障用：真实连接千问 message 模型，用同一段真人语音对比「口语顺滑」
+    /// （disfluency_removal_enabled）开 / 关的最终结果。
     ///
     /// 必需：`BBVOXI_QWEN_KEY`，`BBVOXI_QWEN_PCM`（16k / 16bit / 单声道裸 PCM）
     /// 跑法：`$env:BBVOXI_QWEN_KEY="sk-…"` 后
@@ -513,8 +955,11 @@ mod tests {
         for smooth in [true, false] {
             let mut cfg = crate::config::Config::default();
             cfg.qwen.api_key = key.clone();
+            cfg.qwen.model = "qwen-audio-3.1-asr-flash-message".into();
             cfg.options.smooth = smooth;
-            let mut client = crate::asr::AsrClient::connect(&cfg).await.expect("连接失败");
+            let mut client = crate::asr::AsrClient::connect(&cfg, &[])
+                .await
+                .expect("连接失败");
             // 100ms 一包（16k × 0.1s = 1600 采样），边发边收
             for chunk in samples.chunks(1600) {
                 client.send_audio(chunk).await.expect("发送音频失败");

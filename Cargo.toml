@@ -1,9 +1,9 @@
 [package]
 name = "bbvoxi"
-# Cargo 要求 version 为 SemVer 三段式（1.6.7）；界面上以 v1.6.7 原样显示，
+# Cargo 要求 version 为 SemVer 三段式（1.7.0）；界面上以 v1.7.0 原样显示，
 # 主人靠它分辨"我测的到底是不是新版"，**自动更新也是拿它跟 GitHub 上的最新版本比**。
 # 发新版时务必改这里（只改发布产物名不行），详见 README「发布新版本」一节。
-version = "1.6.7"
+version = "1.7.0"
 edition = "2021"
 description = "BBVoxi - Windows 语音输入法：按住快捷键说话，松开即自动输入到光标处"
 rust-version = "1.80"
@@ -28,6 +28,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 # （release 是 unwind，不会被 abort 掉，但后台线程仍会带着这次会话一起结束）
 # 不要加 `logging`：它只是把 rustls 接到 `log` crate 上，而本程序没有装任何
 # logger —— 开了也只是多编一份用不上的代码。
+ring = "0.17" # 腾讯实时接口签名（HMAC-SHA1）；与 rustls 已用的版本一致
 rustls = { version = "0.23", default-features = false, features = [
     "ring",
     "std",
@@ -36,6 +37,7 @@ rustls = { version = "0.23", default-features = false, features = [
 cpal = "0.17"
 flate2 = "1"
 base64 = "0.22"
+percent-encoding = "2.3" # 腾讯握手地址的签名/参数 URL 编码（已随依赖树存在）
 uuid = { version = "1", features = ["v4"] }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",

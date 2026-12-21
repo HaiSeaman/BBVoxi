@@ -2,6 +2,7 @@
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::path::PathBuf;
 
 // —— 写死的官方接口地址（2026-09-10 核实自各家官方文档）——
@@ -28,12 +29,48 @@ pub const DOUBAO_URL_STREAM: &str = "wss://openspeech.bytedance.com/api/v3/sauc/
 pub const DOUBAO_URL_NOSTREAM: &str =
     "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream";
 pub const DOUBAO_RESOURCE: &str = "volc.seedasr.sauc.duration";
-/// 腾讯云 TokenHub 混元语音识别（同步接口，只需 API Key）。
-/// 官方文档：<https://cloud.tencent.com/document/product/1823/141837>
-pub const TENCENT_URL: &str =
-    "https://tokenhub.tencentmaas.com/v1/tenlai/asrproxy/hy/sentence_recognition";
-/// 该接口固定使用的模型名（官方文档：固定为 hy-asr-3.0）
-pub const TENCENT_MODEL: &str = "hy-asr-3.0";
+/// 腾讯云实时语音识别（WebSocket）的默认引擎名。
+/// 官方文档：<https://cloud.tencent.com/document/product/1093/48982>（2026-12-15）
+/// 与混元 ASR 正式版页面（1093/135476）：`engine_model_type` 选 `Hy-ASR`。
+pub const TENCENT_ENGINE: &str = "Hy-ASR";
+/// 旧版预览引擎名：官方已改名为 `Hy-ASR`，老配置/老备份读入时自动升级。
+const TENCENT_ENGINE_LEGACY: &str = "Hy-ASR-3.0-preview";
+
+/// 千问拾音模式（parameters.vad_model）的两个官方取值。
+pub const QWEN_VAD_NEAR: &str = "near_meeting_16k";
+pub const QWEN_VAD_FAR: &str = "far_field_meeting_16k";
+/// 千问上下文提示词「取最近 N 条」默认值、范围与每条文本字符上限（官方每轮 400 字符）。
+pub const QWEN_CONTEXT_RECENT_DEFAULT: u32 = 3;
+pub const QWEN_CONTEXT_RECENT_MIN: u32 = 1;
+pub const QWEN_CONTEXT_RECENT_MAX: u32 = 5;
+pub const QWEN_CONTEXT_TEXT_MAX_CHARS: usize = 400;
+
+/// 把拾音模式归一到官方两个取值：只有明确是远场才用远场，其余都落回默认近场。
+pub fn canonical_qwen_vad_model(raw: &str) -> &'static str {
+    if raw.trim().eq_ignore_ascii_case(QWEN_VAD_FAR) {
+        QWEN_VAD_FAR
+    } else {
+        QWEN_VAD_NEAR
+    }
+}
+
+/// 把腾讯实时接口的引擎名归一到官方现行名称：
+/// - `hy-asr-3.0` 是 TokenHub **同步**接口的模型名，发给实时 WebSocket 会报
+///   4001 `Not support [engine_model_type: hy-asr-3.0]`（实机已复现）；
+/// - `Hy-ASR-3.0-preview` 是官方已下线的旧预览名；
+///   两者都映射到现行实时引擎 `Hy-ASR`；其他引擎名（如 16k_zh_en）原样保留。
+///   空串不在这里兜底：调用方需要区分“缺引擎”还是“旧名归一”。
+pub fn canonical_tencent_engine(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case(TENCENT_ENGINE_LEGACY)
+        || trimmed.eq_ignore_ascii_case("hy-asr-3.0")
+        || trimmed.eq_ignore_ascii_case("hy-asr-3.0-preview")
+    {
+        TENCENT_ENGINE
+    } else {
+        trimmed
+    }
+}
 
 /// 接口地址的最低限度校验：协议头在允许列表里、主机部分非空、整串不含空白。
 /// 不引入额外 URL 依赖；`https://`、`https:// 空格`、`https:///path` 这类手滑输入直接拦下。
@@ -48,7 +85,7 @@ pub fn valid_endpoint(raw: &str, schemes: &[&str]) -> bool {
 
 /// 识别语言选项（内部代码 → 界面显示名），`Options.language` 存代码。
 /// 三家落实方式不同：豆包映射官方 language 参数（并切整句端点）、
-/// 千问与腾讯 TokenHub 模型自身自动检测（无需参数）。
+/// 千问与腾讯 Hy-ASR 模型自身自动检测（无需参数）。
 pub const LANGUAGES: [(&str, &str); 10] = [
     ("auto", "自动"),
     ("zh", "中文"),
@@ -211,23 +248,37 @@ impl DoubaoConfig {
     }
 }
 
-/// 腾讯云 TokenHub 凭据与接口设置：
-/// 官方 Bearer 鉴权只需要 API Key（无需 App ID / Secret 三元组）；
-/// 模型名与接口地址也放在设置里可改，默认值就是官方 Hy ASR 3.0 同步接口。
+/// 腾讯云实时语音识别（WebSocket）凭据：与官方 Python SDK 构造参数一致，
+/// 需要 AppID、SecretID、SecretKey 和引擎名（默认 `Hy-ASR`）。
+/// 注意：TokenHub 的 API Key 不能用于这套实时接口。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TencentConfig {
+    pub app_id: String,
+    pub secret_id: String,
+    pub secret_key: String,
+    pub engine_model_type: String,
+    // —— 旧版 TokenHub 同步接口的字段（v1.5.2～v1.6.7），实时接口不使用 ——
+    // 保留它们是为了升级/导入旧备份时不把主人的旧 API Key 静默抹掉；
+    // 新配置这些值为空，不会写进配置文件，也不出现在界面和实时请求里。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub api_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub base_url: String,
 }
 
 impl Default for TencentConfig {
     fn default() -> Self {
         Self {
+            app_id: String::new(),
+            secret_id: String::new(),
+            secret_key: String::new(),
+            engine_model_type: TENCENT_ENGINE.into(),
             api_key: String::new(),
-            model: TENCENT_MODEL.into(),
-            base_url: TENCENT_URL.into(),
+            model: String::new(),
+            base_url: String::new(),
         }
     }
 }
@@ -236,6 +287,8 @@ impl Default for TencentConfig {
 #[serde(default)]
 pub struct Options {
     pub auto_punctuation: bool,
+    /// 口语顺滑/润色（千问 message：`disfluency_removal_enabled`，仅最终结果生效；豆包：`enable_ddc`）。
+    /// 官方默认 false，本程序未配置时也用 false；已保存 true 的老配置保持不变。
     pub smooth: bool,
     /// 边说话边打字（识别中间结果实时写入目标程序，被修正时自动回退重打）
     pub live_typing: bool,
@@ -244,16 +297,26 @@ pub struct Options {
     /// 识别结果总留一份到剪贴板（成功输入也留）
     pub keep_on_clipboard: bool,
     /// 个人词典（即时热词），用英文/中文逗号分隔（兼容旧换行）：人名、品牌名、术语等会被优先识别。
-    /// 千问走即时热词 + 上下文增强；豆包走请求级热词；腾讯 TokenHub 同步接口暂无热词参数。
+    /// 千问走即时热词（`vocabulary`）；豆包走请求级热词；腾讯走实时接口的临时热词表。
     /// 注：千问的预编译热词（vocabulary_id）暂未接入。
     pub hotwords: String,
     /// 热词增强开关：关闭后个人词典不随识别请求发送。
     /// 官方没有独立的总开关参数，这是本程序自己的「是否启用热词」开关，
     /// 默认开 = 与升级前一致（词典为空时本来就不发任何热词参数）。
     pub hotwords_enabled: bool,
+    /// 千问「上下文提示词」开关：开启后把最近 N 条已确认输入文本作为
+    /// `payload.input.context`（input_text）；仅 message 模型生效，默认关。
+    pub qwen_history_context_enabled: bool,
+    /// 千问「取最近 N 条」：最近 N 条已确认输入文本，范围 1~5，默认 3。
+    pub qwen_history_context_count: u32,
+    /// 千问「拾音模式」：`near_meeting_16k`（默认近场）/ `far_field_meeting_16k`（远场）。
+    pub qwen_vad_model: String,
+    /// 上一版千问上下文背景文字：已不参与识别，仅原样保留在配置里避免静默丢内容。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub qwen_context: String,
     /// 识别语言（"auto" = 跟随各家默认的中英自动检测）。
-    /// 非自动时：豆包传官方 language 参数（自动切整句端点）、千问与腾讯模型自身
-    /// 多语种自动检测（无需参数）。
+    /// 非自动时：豆包传官方 audio.language 参数（自动切整句端点）、千问与腾讯
+    /// 模型自身多语种自动检测（无需参数）。
     pub language: String,
     /// 录音用哪台麦克风：存设备的唯一编号（形如
     /// `wasapi:{0.0.1.00000000}.{...}`，见 `audio::MicDevice`）。
@@ -311,7 +374,8 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             auto_punctuation: true,
-            smooth: true,
+            // 官方默认 false：只有主人明确打开「口语顺滑」才润色/去语气词。
+            smooth: false,
             live_typing: true,
             // 兜底默认开。
             clipboard_fallback: true,
@@ -328,6 +392,10 @@ impl Default for Options {
             // 个人词典默认空（不传热词，行为与升级前完全一致）
             hotwords: String::new(),
             hotwords_enabled: true,
+            qwen_history_context_enabled: false,
+            qwen_history_context_count: QWEN_CONTEXT_RECENT_DEFAULT,
+            qwen_vad_model: QWEN_VAD_NEAR.into(),
+            qwen_context: String::new(),
             // 语言默认"自动"：不传 language 参数，行为与升级前完全一致
             language: "auto".into(),
             // 麦克风默认空 = 跟随系统默认设备（与升级前一致）
@@ -488,6 +556,46 @@ fn clamp_sound_volume(cfg: &mut Config) -> bool {
     }
 }
 
+/// 把腾讯引擎名整理成现行格式：旧预览名已下线、空值用默认 `Hy-ASR`，
+/// 主人自己填的其他引擎名只去首尾空白。读配置和导入备份都调用。
+fn normalize_tencent_engine(cfg: &mut Config) -> bool {
+    let current = cfg.tencent.engine_model_type.clone();
+    let trimmed = current.trim();
+    let next = if trimmed.is_empty() {
+        TENCENT_ENGINE
+    } else {
+        canonical_tencent_engine(trimmed)
+    };
+    if next != current {
+        cfg.tencent.engine_model_type = next.to_string();
+        true
+    } else {
+        false
+    }
+}
+
+/// 千问新增设置的范围兜底（读配置/导入备份都走这里）：
+/// - 「取最近 N 条」夹回 1~5（默认 3）；
+/// - 拾音模式只接受官方两个取值，其他值落回默认近场；
+///   已保存的合法值原样保留。
+fn normalize_qwen_options(cfg: &mut Config) -> bool {
+    let mut changed = false;
+    let n = cfg
+        .options
+        .qwen_history_context_count
+        .clamp(QWEN_CONTEXT_RECENT_MIN, QWEN_CONTEXT_RECENT_MAX);
+    if n != cfg.options.qwen_history_context_count {
+        cfg.options.qwen_history_context_count = n;
+        changed = true;
+    }
+    let next_vad = canonical_qwen_vad_model(&cfg.options.qwen_vad_model);
+    if cfg.options.qwen_vad_model != next_vad {
+        cfg.options.qwen_vad_model = next_vad.to_string();
+        changed = true;
+    }
+    changed
+}
+
 fn dir() -> Result<PathBuf> {
     crate::storage::data_dir().context("无法定位系统配置目录")
 }
@@ -532,8 +640,10 @@ fn load_from(file: &std::path::Path) -> Result<(Config, bool)> {
     match serde_json::from_str::<Config>(&text) {
         Ok(mut cfg) => {
             let volume_fixed = clamp_sound_volume(&mut cfg);
+            let engine_fixed = normalize_tencent_engine(&mut cfg);
+            let qwen_fixed = normalize_qwen_options(&mut cfg);
             let migrated = migrate(&mut cfg);
-            if migrated || volume_fixed {
+            if migrated || volume_fixed || engine_fixed || qwen_fixed {
                 // 写回**读的那个文件**（`save_to(file)`），不是默认路径：
                 // 否则从一个非默认路径读进来时，会把主人真正的配置覆盖掉。
                 if let Err(e) = cfg.save_to(file) {
@@ -550,7 +660,8 @@ fn load_from(file: &std::path::Path) -> Result<(Config, bool)> {
             if !backup_unreadable(file, &format!("解析失败：{e}")) {
                 bail!("配置文件解析失败且无法先备份原文件，为避免覆盖原配置本次不启动：{e}");
             }
-            Ok((salvage_keys(&text), false))
+            // 抢救回来的旧腾讯引擎名也要走同一套规范化（预览名已下线）。
+            Ok((normalize_imported(salvage_keys(&text)), false))
         }
     }
 }
@@ -577,8 +688,33 @@ fn salvage_keys(text: &str) -> Config {
     if let Some(k) = pick("doubao") {
         cfg.doubao.api_key = k;
     }
-    if let Some(k) = pick("tencent") {
-        cfg.tencent.api_key = k;
+    if let Some(t) = v.get("tencent") {
+        let pick = |field: &str| t.get(field).and_then(Value::as_str);
+        if let Some(s) = pick("app_id") {
+            cfg.tencent.app_id = s.to_owned();
+        }
+        if let Some(s) = pick("secret_id") {
+            cfg.tencent.secret_id = s.to_owned();
+        }
+        if let Some(s) = pick("secret_key") {
+            cfg.tencent.secret_key = s.to_owned();
+        }
+        if let Some(s) = pick("engine_model_type")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cfg.tencent.engine_model_type = s.to_owned();
+        }
+        // 旧版 TokenHub 的 Key/模型/地址也一起保住（虽然实时接口不用，但不能丢）。
+        for (field, slot) in [
+            ("api_key", &mut cfg.tencent.api_key),
+            ("model", &mut cfg.tencent.model),
+            ("base_url", &mut cfg.tencent.base_url),
+        ] {
+            if let Some(s) = pick(field) {
+                *slot = s.to_owned();
+            }
+        }
     }
     cfg
 }
@@ -632,13 +768,15 @@ fn bad_backup_path(file: &std::path::Path) -> std::path::PathBuf {
 /// 接口地址/资源 ID/模型名去首尾空白（和界面点保存时的处理保持一致）。
 pub(crate) fn normalize_imported(mut cfg: Config) -> Config {
     let _ = clamp_sound_volume(&mut cfg);
+    let _ = normalize_tencent_engine(&mut cfg);
+    let _ = normalize_qwen_options(&mut cfg);
     let _ = migrate(&mut cfg);
     cfg.trim_text_fields();
     cfg
 }
 
 impl Config {
-    /// 去掉接口地址 / 模型名 / 资源 ID 的首尾空白。
+    /// 去掉接口地址 / 模型名 / 资源 ID / 腾讯实时凭据的首尾空白。
     ///
     /// 粘贴进来的这些字段常带空格或换行：校验时会被忽略（照样放行），实际建连却用原串
     /// → 报"非法接口地址"或 404。界面点保存和导入备份都走这一处，口径保持一致。
@@ -646,6 +784,10 @@ impl Config {
         for field in [
             &mut self.qwen.base_url,
             &mut self.qwen.model,
+            &mut self.tencent.app_id,
+            &mut self.tencent.secret_id,
+            &mut self.tencent.secret_key,
+            &mut self.tencent.engine_model_type,
             &mut self.tencent.base_url,
             &mut self.tencent.model,
             &mut self.doubao.resource_id,
@@ -681,10 +823,10 @@ impl Config {
             (Provider::Qwen, CommonFeature::Punctuation) => {
                 Some("千问流式模型固定添加标点，官方未提供关闭参数")
             }
-            // 腾讯：TokenHub Hy ASR 3.0 同步接口只有 model / source_type / data_len /
-            // data / voice_encode_format，官方参数表里没有标点控制参数
+            // 腾讯 Hy-ASR：官方只有 filter_punc（是否过滤句末句号，且限中文普通话
+            // 引擎），不是「整体开关标点」；Hy-ASR 未提供该开关，如实禁用。
             (Provider::Tencent, CommonFeature::Punctuation) => {
-                Some("腾讯 TokenHub 同步接口未提供标点控制参数")
+                Some("腾讯 Hy-ASR 实时接口未提供整体标点开关（仅普通话引擎可过滤句末句号）")
             }
             // 千问：润色参数（disfluency_removal_enabled）官方只在 message（短语音/消息版）
             // 文档里提供；流式版文档里没有，所以选流式模型时如实灰掉并说明
@@ -695,17 +837,17 @@ impl Config {
                     Some("千问流式模型无润色参数（选 message 模型可用）")
                 }
             }
-            // 腾讯 TokenHub 同步接口官方参数表里没有语气词过滤参数
+            // filter_modal 官方标注限中文普通话引擎；Hy-ASR 没有可用的语气词开关。
             (Provider::Tencent, CommonFeature::Smooth) => {
-                Some("腾讯 TokenHub 同步接口未提供语气词过滤参数")
+                Some("腾讯 Hy-ASR 实时接口由模型自动处理语气词，未提供可调开关")
             }
             // 千问：官方没有 ITN 开关，模型自带数字书面化
             (Provider::Qwen, CommonFeature::Itn) => {
                 Some("千问模型自带数字书面化，官方未提供开关")
             }
-            // 腾讯 TokenHub 同步接口官方参数表里没有数字转换开关
+            // convert_num_mode 官方标注限中文普通话引擎；Hy-ASR 不让调。
             (Provider::Tencent, CommonFeature::Itn) => {
-                Some("腾讯 TokenHub 同步接口未提供数字转换开关")
+                Some("腾讯 Hy-ASR 实时接口由模型自动处理数字，未提供可调开关")
             }
             _ => None,
         }
@@ -724,10 +866,12 @@ impl Config {
                 !self.doubao.api_key.trim().is_empty() && !self.doubao.resource_id.trim().is_empty()
             }
             Provider::Tencent => {
-                !self.tencent.api_key.trim().is_empty()
-                    && !self.tencent.model.trim().is_empty()
-                    // 只认 https：明文 http 会把 API Key 裸着发出去
-                    && valid_endpoint(&self.tencent.base_url, &["https://"])
+                // 这里只检查“有没有填”。AppID 是否为纯数字由 signed_url 在连网前
+                // 给出具体原因，避免这里只回一句笼统的“请填写凭据”把真实错误盖掉。
+                !self.tencent.app_id.trim().is_empty()
+                    && !self.tencent.secret_id.trim().is_empty()
+                    && !self.tencent.secret_key.trim().is_empty()
+                    && !self.tencent.engine_model_type.trim().is_empty()
             }
         }
     }
@@ -746,10 +890,11 @@ mod tests {
         assert_eq!(cfg.qwen.base_url, QWEN_URL);
         assert_eq!(cfg.qwen.model, QWEN_MODEL);
         assert_eq!(cfg.doubao.resource_id, DOUBAO_RESOURCE);
-        assert_eq!(cfg.tencent.api_key, "");
-        assert_eq!(cfg.tencent.model, TENCENT_MODEL);
-        assert_eq!(cfg.tencent.base_url, TENCENT_URL);
-        assert_eq!(TENCENT_MODEL, "hy-asr-3.0");
+        assert_eq!(cfg.tencent.app_id, "");
+        assert_eq!(cfg.tencent.secret_id, "");
+        assert_eq!(cfg.tencent.secret_key, "");
+        assert_eq!(cfg.tencent.engine_model_type, TENCENT_ENGINE);
+        assert_eq!(TENCENT_ENGINE, "Hy-ASR");
     }
 
     /// 粘贴进来的地址/模型名常带首尾空白：保存与导入备份都要去掉（含千问模型名，
@@ -759,14 +904,18 @@ mod tests {
         let mut cfg = Config::default();
         cfg.qwen.base_url = " wss://dash.example/ws \n".into();
         cfg.qwen.model = "  qwen-audio-3.1-asr-flash-message ".into();
-        cfg.tencent.base_url = " https://tc.example/api ".into();
-        cfg.tencent.model = " hy-asr-3.0 ".into();
+        cfg.tencent.app_id = " 1259223000 ".into();
+        cfg.tencent.secret_id = " AKIDtest ".into();
+        cfg.tencent.secret_key = " secret-test ".into();
+        cfg.tencent.engine_model_type = " 16k_zh_en ".into();
         cfg.doubao.resource_id = " vol.seedasr.sauc.duration ".into();
         let normalized = normalize_imported(cfg);
         assert_eq!(normalized.qwen.base_url, "wss://dash.example/ws");
         assert_eq!(normalized.qwen.model, "qwen-audio-3.1-asr-flash-message");
-        assert_eq!(normalized.tencent.base_url, "https://tc.example/api");
-        assert_eq!(normalized.tencent.model, "hy-asr-3.0");
+        assert_eq!(normalized.tencent.app_id, "1259223000");
+        assert_eq!(normalized.tencent.secret_id, "AKIDtest");
+        assert_eq!(normalized.tencent.secret_key, "secret-test");
+        assert_eq!(normalized.tencent.engine_model_type, "16k_zh_en");
         assert_eq!(normalized.doubao.resource_id, "vol.seedasr.sauc.duration");
     }
 
@@ -970,6 +1119,19 @@ mod tests {
         .expect("老配置文件必须能读进来");
         assert_eq!(old.options.hotwords, "");
         assert!(old.options.hotwords_enabled, "老配置缺省时热词增强默认开");
+        assert!(
+            !old.options.qwen_history_context_enabled,
+            "老配置缺省时千问上下文提示词默认关"
+        );
+        assert_eq!(
+            old.options.qwen_history_context_count, QWEN_CONTEXT_RECENT_DEFAULT,
+            "老配置缺省时取最近 3 条"
+        );
+        assert_eq!(
+            old.options.qwen_vad_model, QWEN_VAD_NEAR,
+            "老配置缺省时拾音模式默认近场"
+        );
+        assert!(!old.options.smooth, "老配置缺省时口语顺滑默认关");
         assert_eq!(old.options.language, "auto");
         assert_eq!(
             old.options.mic_device, "",
@@ -1005,6 +1167,50 @@ mod tests {
     }
 
     /// 繁体选项写进配置文件必须是能看懂的小写串，不是数字。
+    /// 千问新增设置：未配置时默认（上下文关、取最近 3 条、近场、口语顺滑关），
+    /// 手改越界数字/非法拾音模式在读入和导入时夹回合法值，并写回文件。
+    #[test]
+    fn qwen_new_options_defaults_and_normalize_out_of_range_values() {
+        let defaults = Options::default();
+        assert!(!defaults.qwen_history_context_enabled);
+        assert_eq!(defaults.qwen_history_context_count, 3);
+        assert_eq!(defaults.qwen_vad_model, "near_meeting_16k");
+        assert!(!defaults.smooth);
+
+        let mut cfg = Config::default();
+        cfg.options.qwen_history_context_count = 0;
+        cfg.options.qwen_vad_model = "bogus".into();
+        assert!(normalize_qwen_options(&mut cfg));
+        assert_eq!(cfg.options.qwen_history_context_count, 1, "0 夹回下限 1");
+        assert_eq!(cfg.options.qwen_vad_model, "near_meeting_16k", "非法拾音模式回落近场");
+
+        cfg.options.qwen_history_context_count = 99;
+        cfg.options.qwen_vad_model = " FAR_FIELD_MEETING_16K ".into();
+        assert!(normalize_qwen_options(&mut cfg));
+        assert_eq!(cfg.options.qwen_history_context_count, 5, "99 夹回上限 5");
+        assert_eq!(cfg.options.qwen_vad_model, "far_field_meeting_16k");
+        assert!(!normalize_qwen_options(&mut cfg), "已合法时不再改动");
+
+        // 保存后读回完全一致（新字段确实落盘）
+        let dir = std::env::temp_dir().join(format!("bbvoxi_qwen_opts_{}", uuid::Uuid::new_v4()));
+        let path = dir.join("config.json");
+        let saved = Config {
+            options: Options {
+                qwen_history_context_enabled: true,
+                qwen_history_context_count: 5,
+                qwen_vad_model: "far_field_meeting_16k".into(),
+                smooth: true,
+                ..Options::default()
+            },
+            ..Config::default()
+        };
+        saved.save_to(&path).unwrap();
+        let (loaded, _) = load_from(&path).expect("读回配置");
+        assert_eq!(loaded, saved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 繁体选项写进配置文件必须是能看懂的小写串，不是数字。
     #[test]
     fn zh_variant_serializes_readable_names() {
         for (v, s) in [
@@ -1032,6 +1238,11 @@ mod tests {
                 sensitive_words: "密码\n身份证".into(),
                 first_word_accel: true,
                 hotwords_enabled: false,
+                qwen_history_context_enabled: true,
+                qwen_history_context_count: 5,
+                qwen_vad_model: QWEN_VAD_FAR.into(),
+                smooth: true,
+                qwen_context: "我在做语音输入法".into(),
                 ..Options::default()
             },
             ..Config::default()
@@ -1169,56 +1380,89 @@ mod tests {
         };
         let punc = tencent
             .disabled_reason(CommonFeature::Punctuation)
-            .expect("腾讯 TokenHub 接口没有标点参数，必须说明");
-        assert!(punc.contains("TokenHub"), "原因要写清真实能力：{punc}");
+            .expect("腾讯 Hy-ASR 接口没有整体标点开关，必须说明");
+        assert!(punc.contains("Hy-ASR"), "原因要写清真实能力：{punc}");
         assert!(
             tencent.disabled_reason(CommonFeature::Smooth).is_some(),
-            "腾讯 TokenHub 接口没有语气词参数，不能给假开关"
+            "腾讯 Hy-ASR 接口没有语气词开关，不能给假开关"
         );
         assert!(
             tencent.disabled_reason(CommonFeature::Itn).is_some(),
-            "腾讯 TokenHub 接口没有数字转换开关，不能给假开关"
+            "腾讯 Hy-ASR 接口没有数字转换开关，不能给假开关"
         );
     }
 
-    /// 腾讯改成 TokenHub 同步接口后，凭据只剩一个 API Key；
-    /// 老配置里的 app_id / secret_id / secret_key / engine_model_type 必须能被忽略，
-    /// 不能因为旧字段导致整份配置读不进来（那样会丢掉其他服务商的 Key）。
+    /// 腾讯切回实时 WebSocket 后，凭据恢复为官方 SDK 的 AppID / SecretID / SecretKey；
+    /// 旧预览引擎名自动升到 `Hy-ASR`；只有 TokenHub API Key 的配置不能冒充已配置。
     #[test]
-    fn old_tencent_fields_are_ignored_and_only_api_key_is_required() {
-        let old: Config = serde_json::from_str(
+    fn tencent_realtime_credentials_are_required_and_preview_engine_is_upgraded() {
+        let mut old: Config = serde_json::from_str(
             "{\"version\":3,\"provider\":\"tencent\",\
              \"tencent\":{\"app_id\":\"1259223000\",\"secret_id\":\"AKIDold\",\
              \"secret_key\":\"old\",\"engine_model_type\":\"Hy-ASR-3.0-preview\"},\
              \"options\":{\"tencent_modal_level\":2,\"tencent_filter_period\":true}}",
         )
-        .expect("带旧腾讯字段的老配置必须还能读");
-        assert_eq!(old.tencent.api_key, "");
+        .expect("带旧实时凭据的老配置必须还能读");
+        assert_eq!(old.tencent.app_id, "1259223000");
+        assert_eq!(old.tencent.secret_id, "AKIDold");
+        assert_eq!(old.tencent.secret_key, "old");
+        assert!(old.credentials_ready(), "三项凭据齐全时算已配置");
+        old = normalize_imported(old);
         assert_eq!(
-            old.tencent.model, TENCENT_MODEL,
-            "没有新模型字段的老配置要落到官方默认模型"
+            old.tencent.engine_model_type, TENCENT_ENGINE,
+            "已改名的旧预览引擎要升到现行的 Hy-ASR"
         );
+        // 实机截图里的错误值 hy-asr-3.0（TokenHub 同步模型名）也要自动纠正为 Hy-ASR
+        let wrong_engine: Config = serde_json::from_str(
+            "{\"version\":3,\"provider\":\"tencent\",\
+             \"tencent\":{\"app_id\":\"1302405161\",\"secret_id\":\"AKIDtest\",\
+             \"secret_key\":\"secret-test\",\"engine_model_type\":\"hy-asr-3.0\"}}",
+        )
+        .expect("带错误引擎名的配置必须能读");
+        let fixed = normalize_imported(wrong_engine);
         assert_eq!(
-            old.tencent.base_url, TENCENT_URL,
-            "没有新地址字段的老配置要落到官方默认地址"
+            fixed.tencent.engine_model_type, TENCENT_ENGINE,
+            "hy-asr-3.0 是 TokenHub 同步模型名，实时接口配置里必须纠正为 Hy-ASR"
         );
-        assert!(!old.credentials_ready(), "旧三元组不能冒充 TokenHub 的 API Key");
-        let with_key = Config {
+
+        // TokenHub 的 api_key / model / base_url 不参与实时鉴权，但必须原样保留在
+        // 配置里（保存/导出/导入/抢救都不能把主人的旧 Key 静默丢掉）。
+        let tokenhub: Config = serde_json::from_str(
+            "{\"version\":3,\"provider\":\"tencent\",\
+             \"tencent\":{\"api_key\":\"sk-tokenhub\",\"model\":\"hy-asr-3.0\",\
+             \"base_url\":\"https://tokenhub.tencentmaas.com/v1/x\"}}",
+        )
+        .expect("只有 TokenHub 字段的老配置也必须能读");
+        assert_eq!(tokenhub.tencent.engine_model_type, TENCENT_ENGINE);
+        assert!(!tokenhub.credentials_ready(), "TokenHub API Key 不能用于实时接口");
+        assert_eq!(tokenhub.tencent.api_key, "sk-tokenhub");
+        assert_eq!(tokenhub.tencent.model, "hy-asr-3.0");
+        assert_eq!(tokenhub.tencent.base_url, "https://tokenhub.tencentmaas.com/v1/x");
+        let kept = normalize_imported(tokenhub);
+        let saved = serde_json::to_string(&kept).unwrap();
+        assert!(saved.contains("sk-tokenhub"), "旧 TokenHub Key 保存时不能丢：{saved}");
+        assert!(saved.contains("hy-asr-3.0"), "旧模型字段也要保留");
+
+        let with_creds = Config {
             provider: Provider::Tencent,
             tencent: TencentConfig {
-                api_key: "sk-tokenhub".into(),
+                app_id: "1259223000".into(),
+                secret_id: "AKIDtest".into(),
+                secret_key: "secret-test".into(),
                 ..TencentConfig::default()
             },
             ..Config::default()
         };
-        assert!(with_key.credentials_ready(), "只填 API Key（模型/地址用默认）就该算配置完成");
-        // 模型或接口地址被手动删空时不能假装凭据齐全
-        let mut missing_model = with_key.clone();
-        missing_model.tencent.model = "  ".into();
-        assert!(!missing_model.credentials_ready());
-        let mut missing_url = with_key;
-        missing_url.tencent.base_url.clear();
-        assert!(!missing_url.credentials_ready());
+        assert!(with_creds.credentials_ready(), "三项凭据齐全 + 默认引擎就该算配置完成");
+        for broken in [
+            TencentConfig { app_id: " ".into(), ..with_creds.tencent.clone() },
+            TencentConfig { secret_id: "  ".into(), ..with_creds.tencent.clone() },
+            TencentConfig { secret_key: "".into(), ..with_creds.tencent.clone() },
+            TencentConfig { engine_model_type: "  ".into(), ..with_creds.tencent.clone() },
+        ] {
+            let cfg = Config { tencent: broken, ..with_creds.clone() };
+            assert!(!cfg.credentials_ready(), "缺凭据或空引擎都不能算已配置");
+        }
     }
 
     /// 选中的麦克风必须真的存下来、读回来还是同一台（否则主人每次开机都要重选）。
@@ -1382,7 +1626,10 @@ mod tests {
         let back: Config = serde_json::from_str(r#"{"provider":"tencent"}"#).unwrap();
         assert_eq!(back.provider, Provider::Tencent);
         assert!(back.options.auto_punctuation);
-        assert!(back.options.smooth);
+        assert!(
+            !back.options.smooth,
+            "未配置口语顺滑时官方新默认应为 false（网络兼容不破）"
+        );
         assert!(!back.credentials_ready());
     }
 
@@ -1482,9 +1729,9 @@ mod tests {
     /// 接口地址校验：合法 https/wss 放行，缺主机名/协议头/含空白要拦下
     #[test]
     fn endpoint_validation_catches_typos_before_recording() {
-        assert!(valid_endpoint("https://tokenhub.tencentmaas.com/v1/x", &["http://", "https://"]));
+        assert!(valid_endpoint("https://example.com/v1/x", &["http://", "https://"]));
         assert!(valid_endpoint("  wss://dashscope.aliyuncs.com/api-ws/v1/inference  ", &["ws://", "wss://"]));
-        for bad in ["", "https://", "https:///path", "https:// host/x", "tokenhub.tencentmaas.com/x"] {
+        for bad in ["", "https://", "https:///path", "https:// host/x", "example.com/x"] {
             assert!(
                 !valid_endpoint(bad, &["http://", "https://"]),
                 "非法地址应被拦下：{bad:?}"

@@ -9,8 +9,9 @@ use crate::audio;
 use crate::autostart;
 use crate::backup;
 use crate::config::{
-    qwen_model_is_message, CommonFeature, Config, OverlaySize, Provider, ThemeMode, ZhVariant,
-    LANGUAGES, QWEN_MODELS, SOUND_VOLUME_MAX,
+    canonical_qwen_vad_model, qwen_model_is_message, CommonFeature, Config, OverlaySize, Provider,
+    ThemeMode, ZhVariant, LANGUAGES, QWEN_CONTEXT_RECENT_MAX, QWEN_CONTEXT_RECENT_MIN,
+    QWEN_MODELS, QWEN_VAD_FAR, QWEN_VAD_NEAR, SOUND_VOLUME_MAX,
 };
 use crate::history;
 use crate::hotkey::{self, Hotkey};
@@ -364,7 +365,7 @@ impl Tab {
     /// 鼠标停在页签上时的一句说明（不需要开口就能知道这页放什么）
     fn hint(self) -> &'static str {
         match self {
-            Tab::Service => "服务商、API Key 与个人词典",
+            Tab::Service => "服务商、凭据与个人词典",
             Tab::Options => "日常最常用的识别开关",
             Tab::General => "快捷键、麦克风、开机自启、界面主题与当前服务商的模型开关",
             Tab::Overlay => "录音时屏幕底部的圆角音量悬浮条：显示、大小与锁定位置",
@@ -1082,8 +1083,7 @@ impl SettingsApp {
     // —— 四个页签的内容 ——
 
     /// 语音服务页：服务商选择 + 凭据 + 个人词典（一次性配置，配好就不动）。
-    /// 词典放这页而不是「识别选项」：它是"教当前服务商认词"——千问/豆包生效、
-    /// 腾讯 TokenHub 同步接口暂不支持，本来就跟着服务商走。
+    /// 词典放这页而不是「识别选项」：它是"教当前服务商认词"——三家实时接口都生效。
     fn service_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         card(p, ui, |ui, p| {
             form_row(ui, "服务商", p, |ui, w| {
@@ -1111,20 +1111,15 @@ impl SettingsApp {
     /// 模型专属的开关（数字转换、断句、方言、繁体、敏感词等）在「通用」页下半部分。
     fn options_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         card(p, ui, |ui, p| {
-            // 腾讯 TokenHub 是同步接口，松手后一次返回整段结果，做不了边说边打字；
-            // 如实灰掉并说明原因，不保留拨了没反应的开关。
-            let live_reason = (self.edit.provider == Provider::Tencent).then_some(
-                "腾讯 TokenHub 同步接口在松开快捷键后一次返回结果，不支持边说边打字",
-            );
+            // 三家现在都是实时 WebSocket（腾讯 Hy-ASR 也会返回 slice_type=1 的中间结果），
+            // 实时输入都能用。
             setting_row(
                 ui,
                 p,
                 "实时输入",
-                live_reason.unwrap_or(
-                    "边说话边打字，识别被修正时自动回退重打；关闭则只在松手后一次性输入",
-                ),
+                "边说话边打字，识别被修正时自动回退重打；关闭则只在松手后一次性输入",
                 &mut self.edit.options.live_typing,
-                live_reason.is_none(),
+                true,
             );
             sep(ui, p);
             setting_row(
@@ -1146,7 +1141,7 @@ impl SettingsApp {
             );
             sep(ui, p);
 
-            // 标点：千问固定开启、腾讯 TokenHub 接口没有该参数 —— 都不给假开关
+            // 标点：千问固定开启、腾讯 Hy-ASR 没有整体开关 —— 都不给假开关
             let punc_reason = self.edit.disabled_reason(CommonFeature::Punctuation);
             setting_row(
                 ui,
@@ -1158,9 +1153,9 @@ impl SettingsApp {
             );
             sep(ui, p);
 
-            // 顺滑：千问流式模型、腾讯 TokenHub 接口官方没有提供这个参数
+            // 顺滑：千问流式模型、腾讯 Hy-ASR 官方没有提供这个参数
             let smooth_reason = self.edit.disabled_reason(CommonFeature::Smooth);
-            let smooth_desc = smooth_reason.unwrap_or("过滤「嗯、啊」等语气词与重复表述");
+            let smooth_desc = smooth_reason.unwrap_or("仅最终结果生效：过滤「嗯、啊」等语气词与重复表述");
             setting_row(
                 ui,
                 p,
@@ -1174,19 +1169,15 @@ impl SettingsApp {
             self.language_row(ui, p);
             sep(ui, p);
 
-            // 热词增强：官方千问（即时热词 vocabulary + 上下文增强）与豆包（request.context 热词）
-            // 都支持，但都没有独立的总开关参数；这里由本程序决定是否把个人词典随请求发送。
-            // 腾讯 TokenHub 同步接口官方参数表里没有热词参数，如实灰掉并说明。
-            let hotword_reason = (self.edit.provider == Provider::Tencent).then_some(
-                "腾讯 TokenHub 同步接口未提供热词参数，此开关不生效",
-            );
+            // 热词增强：千问 vocabulary、豆包 request.corpus.context.hotwords、
+            // 腾讯握手地址里的 hotword_list 都支持；这是本程序自己的总开关。
             setting_row(
                 ui,
                 p,
                 "热词增强",
-                hotword_reason.unwrap_or("把个人词典作为即时热词传给服务商；关闭后词典不生效"),
+                "把个人词典作为即时热词传给服务商；关闭后词典不生效",
                 &mut self.edit.options.hotwords_enabled,
-                hotword_reason.is_none(),
+                true,
             );
 
             sep(ui, p);
@@ -1346,7 +1337,7 @@ impl SettingsApp {
         }
     }
 
-    /// 停顿断句：停顿超过多久就认为一句话说完（千问 / 豆包支持，腾讯没有该参数）。
+    /// 停顿断句：停顿超过多久就认为一句话说完（千问 / 豆包支持，腾讯 Hy-ASR 没有可调开关）。
     ///
     /// 只给安全档位（`SILENCE_CHOICES`）：天然落在千问 [200,6000] 与
     /// 豆包 [300,5000] 的交集里，用户不可能填出一个被服务端拒绝的值。
@@ -1424,10 +1415,11 @@ impl SettingsApp {
 
     /// 识别语言：单行（标签 + 下拉，与凭据区同款网格）；选「自动」时行为与从前完全一致。
     fn language_row(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let tencent = self.edit.provider == Provider::Tencent;
+        // 千问请求没有下发 language_hints、腾讯 Hy-ASR 也没有语言参数：这两家
+        // 只有“自动识别”。如实禁掉并显示自动，避免看起来能选、实际不生效的假控件。
+        let auto_only = matches!(self.edit.provider, Provider::Qwen | Provider::Tencent);
         form_row(ui, "识别语言", p, |ui, w| {
-            // 腾讯的同步接口没有语言参数：选了也不生效，所以灰掉并写明，不给假控件
-            let selected = if tencent {
+            let selected = if auto_only {
                 "自动"
             } else {
                 LANGUAGES
@@ -1436,7 +1428,7 @@ impl SettingsApp {
                     .map(|(_, label)| *label)
                     .unwrap_or("自动")
             };
-            ui.add_enabled_ui(!tencent, |ui| {
+            ui.add_enabled_ui(!auto_only, |ui| {
                 egui::ComboBox::from_id_salt("language")
                     .selected_text(body(selected))
                     .width(w)
@@ -1455,14 +1447,12 @@ impl SettingsApp {
     }
 
     /// 个人词典（即时热词）：与敏感词共用标签输入框（内部 Vec<String>，
-    /// 配置存英文逗号拼接）。千问走即时热词 + 上下文增强、
-    /// 豆包走请求级热词；腾讯 TokenHub 同步接口暂不支持，这里如实说明。
+    /// 配置存英文逗号拼接）。千问走即时热词、豆包走 corpus.context.hotwords、
+    /// 腾讯走握手地址里的临时热词表 hotword_list。
     /// 是否启用由「识别选项」页的「热词增强」开关控制。
     /// 注：千问的「预编译热词」（百炼词表 vocabulary_id）本软件暂未接入。
     fn hotwords_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let desc = if self.edit.provider == Provider::Tencent {
-            "腾讯 TokenHub 同步接口未提供热词参数，此处填写暂不生效（千问 / 豆包生效）"
-        } else if !self.edit.options.hotwords_enabled {
+        let desc = if !self.edit.options.hotwords_enabled {
             "「识别选项」里的热词增强已关闭，此处填写暂不生效"
         } else {
             "即时热词：用英文逗号隔开（人名、品牌、术语），识别时优先命中"
@@ -1477,6 +1467,76 @@ impl SettingsApp {
         });
         if changed {
             self.edit.options.hotwords = self.hotwords_input.to_csv();
+        }
+    }
+
+    /// 千问拾音模式：近场 / 远场，映射到 parameters.vad_model（默认近场）。
+    fn qwen_vad_row(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        form_row(ui, "拾音模式", p, |ui, w| {
+            let current = canonical_qwen_vad_model(&self.edit.options.qwen_vad_model);
+            let selected = if current == QWEN_VAD_FAR {
+                "远场（far_field_meeting_16k）"
+            } else {
+                "近场（near_meeting_16k）"
+            };
+            egui::ComboBox::from_id_salt("qwen_vad_model")
+                .selected_text(body(selected))
+                .width(w)
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for (value, label) in [
+                        (QWEN_VAD_NEAR, "近场（near_meeting_16k）"),
+                        (QWEN_VAD_FAR, "远场（far_field_meeting_16k）"),
+                    ] {
+                        ui.selectable_value(
+                            &mut self.edit.options.qwen_vad_model,
+                            value.to_string(),
+                            label,
+                        );
+                    }
+                });
+        });
+    }
+
+    /// 千问「上下文提示词」（仅千问显示）：开关 + 取最近 N 条。
+    /// 开启后 message 模型把最近 N 条已确认输入文本作为 input.context；
+    /// streaming 模型不支持该参数，开关与数字框置灰。
+    fn qwen_context_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let is_message = qwen_model_is_message(&self.edit.qwen.model);
+        let desc = if is_message {
+            "取最近 N 条已确认输入文本辅助识别；定稿变化时自动更新上下文"
+        } else {
+            "仅 message 模型生效；当前 streaming 模型不支持，此项已置灰"
+        };
+        setting_row(
+            ui,
+            p,
+            "上下文提示词",
+            desc,
+            &mut self.edit.options.qwen_history_context_enabled,
+            is_message,
+        );
+        ui.add_space(2.0);
+        let mut count = self
+            .edit
+            .options
+            .qwen_history_context_count
+            .clamp(QWEN_CONTEXT_RECENT_MIN, QWEN_CONTEXT_RECENT_MAX);
+        form_row(ui, "取最近 N 条", p, |ui, _w| {
+            ui.push_id("qwen_context_count", |ui| {
+                ui.add_enabled_ui(is_message, |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut count)
+                            .range(QWEN_CONTEXT_RECENT_MIN..=QWEN_CONTEXT_RECENT_MAX)
+                            .speed(1)
+                            .suffix(" 条"),
+                    )
+                    .on_hover_text("范围 1~5，默认 3 条；每条最多 400 个字符，超出从末尾截断");
+                });
+            });
+        });
+        if count != self.edit.options.qwen_history_context_count {
+            self.edit.options.qwen_history_context_count = count;
         }
     }
 
@@ -1614,7 +1674,7 @@ impl SettingsApp {
         );
         ui.add_space(4.0);
 
-        // 数字转书面格式：千问与腾讯 TokenHub 接口都没有这个开关（灰掉并写明）
+        // 数字转书面格式：千问与腾讯 Hy-ASR 接口都没有这个开关（灰掉并写明）
         let itn_reason = self.edit.disabled_reason(CommonFeature::Itn);
         let itn_desc = itn_reason.unwrap_or("把「一九七零年」这类口语数字写成 1970 年");
         setting_row(
@@ -1631,6 +1691,8 @@ impl SettingsApp {
                 sep_tight(ui, p);
                 self.silence_row(ui, p);
                 sep_tight(ui, p);
+                self.qwen_vad_row(ui, p);
+                sep_tight(ui, p);
                 setting_row(
                     ui,
                     p,
@@ -1641,6 +1703,8 @@ impl SettingsApp {
                 );
                 sep_tight(ui, p);
                 self.sensitive_words_section(ui, p);
+                sep_tight(ui, p);
+                self.qwen_context_section(ui, p);
             }
             Provider::Doubao => {
                 sep_tight(ui, p);
@@ -1669,12 +1733,11 @@ impl SettingsApp {
                 self.sensitive_words_section(ui, p);
             }
             Provider::Tencent => {
-                // 腾讯 TokenHub 同步接口没有模型开关参数：标点、数字、语气词
-                // 由模型自动处理。上面「数字转书面格式」已如实灰显并写明原因，
-                // 这里不再放任何拨了没反应的开关，只补一句说明免得页面显得空。
+                // 腾讯 Hy-ASR 没有标点/数字/语气词的可调开关，由模型自动处理；
+                // 上面「数字转书面格式」已如实灰显并写明原因。
                 ui.add_space(6.0);
                 ui.label(
-                    small("腾讯 TokenHub 同步接口由模型自动处理数字、标点与语气词，当前没有可调开关。")
+                    small("腾讯 Hy-ASR 实时接口由模型自动处理数字、标点与语气词，当前没有可调开关。")
                         .color(p.muted),
                 );
             }
@@ -2108,12 +2171,16 @@ impl SettingsApp {
                 // 高精度开关在「识别选项」页：它是识别行为，不是凭据
             }
             Provider::Tencent => {
-                // TokenHub 官方同步接口只要一个 API Key（Authorization: Bearer），
-                // 不再需要 App ID / Secret ID / Secret Key 三元组；
-                // 模型名与接口地址有内置官方默认值，也保留成可填写，方便按官网调整。
-                self.secret_row(ui, p, "API Key", "tc_key");
-                self.text_row(ui, p, "模型", "tc_model");
-                self.text_row(ui, p, "接口地址", "tc_url");
+                // 官方 Python SDK 构造实时识别器要的四项：APPID、SecretID、SecretKey、引擎名。
+                // 不显示 TokenHub 的 API Key / 接口地址，避免主人填错一套凭证。
+                self.text_row(ui, p, "AppID", "tc_app_id");
+                self.secret_row(ui, p, "SecretID", "tc_secret_id");
+                self.secret_row(ui, p, "SecretKey", "tc_secret_key");
+                form_row(ui, "引擎", p, |ui, _w| {
+                    ui.label(body("Hy-ASR").color(p.text)).on_hover_text(
+                        "腾讯混元实时语音识别引擎；旧名称 hy-asr-3.0 是 TokenHub 同步接口的模型名，实时接口不接受它",
+                    );
+                });
             }
         }
     }
@@ -2774,8 +2841,7 @@ impl SettingsApp {
             let value = match id {
                 "qwen_url" => &mut self.edit.qwen.base_url,
                 "doubao_res" => &mut self.edit.doubao.resource_id,
-                "tc_model" => &mut self.edit.tencent.model,
-                "tc_url" => &mut self.edit.tencent.base_url,
+                "tc_app_id" => &mut self.edit.tencent.app_id,
                 _ => return,
             };
             field_edit(ui, value, false, w);
@@ -2787,10 +2853,18 @@ impl SettingsApp {
         let value = match id {
             "qwen_key" => &mut self.edit.qwen.api_key,
             "doubao_key" => &mut self.edit.doubao.api_key,
-            "tc_key" => &mut self.edit.tencent.api_key,
+            "tc_secret_id" => &mut self.edit.tencent.secret_id,
+            "tc_secret_key" => &mut self.edit.tencent.secret_key,
             _ => return,
         };
-        if secret_form_row(ui, label, p, value, self.show_keys) {
+        let show = self.show_keys;
+        let mut toggled = false;
+        // 腾讯有 SecretID / SecretKey 两行：每行的「显示/隐藏」按钮 ID 必须按字段分开，
+        // 否则 egui 会把两个按钮当成同一个控件，一次点击同时触发两次翻转（等于没点）。
+        ui.push_id(id, |ui| {
+            toggled = secret_form_row(ui, label, p, value, show);
+        });
+        if toggled {
             self.show_keys = !self.show_keys;
         }
     }
@@ -5354,8 +5428,8 @@ mod layout {
         );
     }
 
-    /// 「识别选项」页三家都要一屏放得下，且都有「热词增强」开关：
-    /// 千问/豆包可拨、腾讯如实禁用并写明原因。
+    /// 「识别选项」页三家都要一屏放得下，且都有可用的「热词增强」开关
+    /// （腾讯换回实时 Hy-ASR 后也支持临时热词表）。
     ///
     /// 三家行数不一样（豆包多一行高精度、腾讯的说明更长会换行），
     /// 只量默认的千问会漏掉另外两家把页面顶高的情况。
@@ -5380,14 +5454,9 @@ mod layout {
                 snap.text_y("导出配置").is_some() && snap.text_y("导入配置").is_some(),
                 "{provider:?} 的识别选项页必须有「导出配置」「导入配置」按钮"
             );
-            let has_reason = snap
-                .texts
-                .iter()
-                .any(|t| t.s.contains("未提供热词参数"));
-            assert_eq!(
-                has_reason,
-                provider == Provider::Tencent,
-                "{provider:?} 的热词开关禁用说明不对"
+            assert!(
+                !snap.texts.iter().any(|t| t.s.contains("未提供热词参数")),
+                "{provider:?} 已支持热词，不能还显示旧的禁用说明"
             );
         }
     }
@@ -6110,27 +6179,73 @@ mod layout {
         }
     }
 
-    /// 腾讯云「模型」「接口地址」输入框必须真的显示在语音服务页里（含默认值），
-    /// 不能只剩一个 API Key 框。
+    /// 腾讯实时识别面板必须按官方 SDK 显示 AppID / SecretID / SecretKey / 引擎四个字段，
+    /// 引擎默认 `Hy-ASR`；不再显示旧 TokenHub 的 API Key 与接口地址。
     #[test]
-    fn tencent_page_exposes_model_and_endpoint_fields() {
+    fn tencent_page_exposes_sdk_credentials_and_engine() {
         let cfg = Config {
             provider: Provider::Tencent,
+            tencent: crate::config::TencentConfig {
+                // 实机旧配置里出现过这个错误模型名：界面必须固定显示现行实时引擎，
+                // 不能再把它当成可编辑值原样展示、诱主人继续发错请求。
+                engine_model_type: "hy-asr-3.0".into(),
+                ..Default::default()
+            },
             ..Config::default()
         };
         let snap = probe_tab(cfg, 580.0, 1500.0, |_| {}, Tab::Service);
-        assert!(snap.text_y("模型").is_some(), "腾讯页缺少「模型」输入框");
-        assert!(snap.text_y("接口地址").is_some(), "腾讯页缺少「接口地址」输入框");
+        assert!(snap.text_y("AppID").is_some(), "腾讯页缺少「AppID」输入框");
+        assert!(snap.text_y("SecretID").is_some(), "腾讯页缺少「SecretID」输入框");
+        assert!(snap.text_y("SecretKey").is_some(), "腾讯页缺少「SecretKey」输入框");
+        assert!(snap.text_y("引擎").is_some(), "腾讯页缺少「引擎」说明");
+        assert!(snap.text_y("接口地址").is_none(), "腾讯实时地址固定，不应再显示旧接口地址框");
         assert!(
-            snap.texts.iter().any(|t| t.s == "hy-asr-3.0"),
-            "默认模型 hy-asr-3.0 要显示在输入框里"
+            snap.texts.iter().any(|t| t.s == "Hy-ASR"),
+            "无论旧配置里存了什么旧模型名，面板都要显示固定引擎 Hy-ASR"
         );
         assert!(
-            snap.texts
-                .iter()
-                .any(|t| t.s.contains("tokenhub.tencentmaas.com")),
-            "默认接口地址要显示在输入框里"
+            !snap.texts.iter().any(|t| t.s == "hy-asr-3.0"),
+            "错误模型名 hy-asr-3.0 不能再显示在腾讯面板里"
         );
+    }
+
+    /// 千问的「上下文提示词」开关、取最近 N 条数字框、拾音模式下拉只在千问下显示，
+    /// 且数字框显示默认值 3 条；streaming 模型下写明置灰原因。
+    #[test]
+    fn qwen_context_control_is_visible_only_for_qwen() {
+        let qwen = probe_tab(Config::default(), 580.0, 1500.0, |_| {}, Tab::General);
+        assert!(qwen.text_y("上下文提示词").is_some(), "千问通用页缺少上下文提示词开关");
+        assert!(qwen.text_y("取最近 N 条").is_some(), "千问通用页缺少「取最近 N 条」数字框");
+        assert!(qwen.text_y("拾音模式").is_some(), "千问通用页缺少拾音模式下拉框");
+        assert!(
+            qwen.texts.iter().any(|t| t.s.contains("近场（near_meeting_16k）")),
+            "拾音模式默认应显示近场"
+        );
+        assert!(
+            qwen.texts.iter().any(|t| t.s.trim() == "3")
+                && qwen.texts.iter().any(|t| t.s.trim() == "条"),
+            "「取最近 N 条」数字框要显示默认值 3，实际文字：{:?}",
+            qwen.texts.iter().map(|t| t.s.as_str()).collect::<Vec<_>>()
+        );
+        assert!(
+            qwen.text_y("上下文热提示词").is_none(),
+            "旧版背景文字输入框已由「取最近 N 条」历史上下文功能替代"
+        );
+        // streaming 默认模型下：上下文参数仅 message 支持，提示里要说明置灰原因
+        assert!(
+            qwen.texts.iter().any(|t| t.s.contains("当前 streaming 模型不支持")),
+            "streaming 模型下要写明上下文提示词置灰原因"
+        );
+        for provider in [Provider::Doubao, Provider::Tencent] {
+            let cfg = Config { provider, ..Config::default() };
+            let snap = probe_tab(cfg, 580.0, 1500.0, |_| {}, Tab::General);
+            assert!(
+                snap.text_y("上下文提示词").is_none()
+                    && snap.text_y("取最近 N 条").is_none()
+                    && snap.text_y("拾音模式").is_none(),
+                "{provider:?} 不应显示千问专属的上下文开关"
+            );
+        }
     }
 
     /// 麦克风枚举失败时不能谎称已选设备"不在线（被拔掉或停用）"
@@ -6600,7 +6715,10 @@ mod layout {
         );
 
         // 3) 识别选项页：识别语言下拉、开关轨道、配置备份按钮都对齐同一条右边界
-        let opt = probe_tab(full_cfg(), 580.0, 1500.0, |_| {}, Tab::Options);
+        // 千问/腾讯的识别语言只有“自动”且禁用，这里用豆包（仍可选择语言）量可选下拉的边界。
+        let mut opt_cfg = full_cfg();
+        opt_cfg.provider = Provider::Doubao;
+        let opt = probe_tab(opt_cfg, 580.0, 1500.0, |_| {}, Tab::Options);
         let lang_ty = opt.text_y("识别语言").expect("识别语言行");
         let lang = opt
             .rects

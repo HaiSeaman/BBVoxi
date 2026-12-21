@@ -117,15 +117,26 @@ pub enum Parsed {
         finished: bool,
         id: Option<i64>,
     },
+    /// 同一个服务端数据包里同时带来「定稿更新」和「未定稿尾巴」。
+    /// 豆包开启二遍识别后，定稿快照改写的那一包常常还带着下一句的临时结果；
+    /// 两条都要交给累积层，否则尾巴会丢一帧（最终交付时则会丢字）。
+    TextAndPartial {
+        kind: Kind,
+        text: String,
+        partial: String,
+        finished: bool,
+        id: Option<i64>,
+    },
     Finished,
     Error(String),
     Ignored,
 }
 
-/// WebSocket 实时后端（千问 / 豆包）。
+/// WebSocket 实时后端（千问 / 豆包 / 腾讯 Hy-ASR）。
 pub enum Backend {
     Qwen(qwen::Qwen),
     Doubao(doubao::Doubao),
+    Tencent(tencent::Tencent),
 }
 
 impl Backend {
@@ -133,6 +144,7 @@ impl Backend {
         match self {
             Backend::Qwen(q) => q.ready,
             Backend::Doubao(_) => true,
+            Backend::Tencent(t) => t.ready,
         }
     }
 
@@ -142,6 +154,7 @@ impl Backend {
         match self {
             Backend::Qwen(q) => Ok(q.start_messages()),
             Backend::Doubao(d) => d.start_messages(),
+            Backend::Tencent(t) => Ok(t.start_messages()),
         }
     }
 
@@ -149,6 +162,7 @@ impl Backend {
         match self {
             Backend::Qwen(q) => q.audio_messages(pcm),
             Backend::Doubao(d) => d.audio_messages(pcm),
+            Backend::Tencent(t) => t.audio_messages(pcm),
         }
     }
 
@@ -156,6 +170,7 @@ impl Backend {
         match self {
             Backend::Qwen(q) => q.finish_messages(),
             Backend::Doubao(d) => d.finish_messages(),
+            Backend::Tencent(t) => t.finish_messages(),
         }
     }
 
@@ -163,6 +178,15 @@ impl Backend {
         match self {
             Backend::Qwen(q) => q.parse(msg),
             Backend::Doubao(d) => d.parse(msg),
+            Backend::Tencent(t) => t.parse(msg),
+        }
+    }
+
+    /// 接收识别结果后可能产生需要立即回给服务端的文本帧（千问 continue-task）。
+    fn take_outgoing(&mut self) -> Vec<Message> {
+        match self {
+            Backend::Qwen(q) => q.take_outgoing(),
+            Backend::Doubao(_) | Backend::Tencent(_) => Vec::new(),
         }
     }
 }
@@ -176,7 +200,7 @@ struct WsConn {
 }
 
 impl WsConn {
-    async fn connect(cfg: &Config) -> Result<Self> {
+    async fn connect(cfg: &Config, recent_newest_first: &[String]) -> Result<Self> {
         let (url, headers) = request_spec(cfg)?;
         let mut request = url
             .as_str()
@@ -205,7 +229,7 @@ impl WsConn {
             sink,
             msgs,
             reader,
-            backend: build_backend(cfg),
+            backend: build_backend(cfg, recent_newest_first),
         };
 
         for msg in conn.backend.start_messages()? {
@@ -301,14 +325,8 @@ impl Drop for WsConn {
     }
 }
 
-/// 识别传输层：千问 / 豆包走 WebSocket 实时流，腾讯云走 TokenHub 同步 HTTP。
-enum Transport {
-    Ws(Box<WsConn>),
-    Tencent(tencent::Tencent),
-}
-
 pub struct AsrClient {
-    transport: Transport,
+    conn: WsConn,
     /// 识别结果的累积状态（定稿文本 / 中间结果 / 是否结束 / 服务端错误）
     pub state: Transcript,
 }
@@ -335,9 +353,8 @@ pub struct Transcript {
     /// 重复一遍（正是"说话时会多打一份字"这个现象）。
     /// 有编号就能做幂等：同号 → 把上次那段替换掉；更旧的号 → 丢。
     ///
-    /// 千问用的是服务端的 `sentence_id`；豆包没有服务端编号，但它会给"整段
-    /// 定稿快照"一个固定编号来触发同样的替换语义（见 `doubao.rs`）。腾讯恒定
-    /// 为 None，行为与以前一模一样。
+    /// 千问用的是服务端的 `sentence_id`；腾讯用流式结果的 `index`（一句递增）；
+    /// 豆包没有服务端编号，但它会给"整段定稿快照"一个固定编号来触发同样的替换语义。
     ///
     /// **这两项必须成对**：`last_final_bytes` 永远是"最后追加的那一段"的长度，
     /// 而 `last_final_id` 是那一段的编号（那一段没带编号就是 None）。对不上，
@@ -364,6 +381,22 @@ impl Transcript {
                 // 内容没变（重复上报被挡住）就不回报，界面才不会跟着抖一下
                 changed.then(|| (kind, self.display_text()))
             }
+            Parsed::TextAndPartial {
+                kind,
+                text,
+                partial,
+                finished,
+                id,
+            } => {
+                let changed_final = self.apply_text(kind, &text, id);
+                // 尾巴没有自己的句子编号：它属于当前句，不能拿定稿编号去做
+                // 「迟到中间结果」判断，否则刚写进定稿的同号尾巴会被误丢。
+                let changed_partial = self.apply_text(Kind::Partial, &partial, None);
+                if finished {
+                    self.done = true;
+                }
+                (changed_final || changed_partial).then(|| (kind, self.display_text()))
+            }
             Parsed::Finished => {
                 self.done = true;
                 None
@@ -380,8 +413,7 @@ impl Transcript {
 
     /// 把一条文本并进累积状态，返回内容是否真的变了（重复上报返回 false）。
     ///
-    /// 幂等只对**带编号**的结果生效；没有编号时保持原来的"无条件追加"，
-    /// 免得改坏腾讯的行为（腾讯的协议没有编号）。
+    /// 幂等只对**带编号**的结果生效；没有编号时保持原来的"无条件追加"。
     fn apply_text(&mut self, kind: Kind, text: &str, id: Option<i64>) -> bool {
         match kind {
             Kind::Partial => {
@@ -423,9 +455,14 @@ impl Transcript {
                         return false;
                     }
                 }
+                let space = needs_latin_space(&self.final_text, text);
+                if space {
+                    self.final_text.push(' ');
+                }
                 self.final_text.push_str(text);
-                // 编号和长度必须成对更新，否则下一次"同号替换"会从错误的字节位置截断
-                self.last_final_bytes = text.len();
+                // 编号和长度必须成对更新，否则下一次"同号替换"会从错误的字节位置截断。
+                // 补上的边界空格也算进这一段：否则同号替换后会留下一个孤零零的空格。
+                self.last_final_bytes = text.len() + usize::from(space);
                 self.last_final_id = id;
                 if let Some(id) = id {
                     // 一条定稿只记一条日志（替换/首次各一种），免得排障时被刷屏
@@ -445,80 +482,60 @@ impl Transcript {
 
     /// 实时显示的完整文本（已定稿部分 + 当前中间结果）
     pub fn display_text(&self) -> String {
-        if self.partial_text.is_empty() {
-            self.final_text.clone()
-        } else {
-            format!("{}{}", self.final_text, self.partial_text)
+        let mut merged = self.final_text.clone();
+        if !self.partial_text.is_empty() {
+            if needs_latin_space(&merged, &self.partial_text) {
+                merged.push(' ');
+            }
+            merged.push_str(&self.partial_text);
         }
+        merged
     }
 }
 
 impl AsrClient {
-    pub async fn connect(cfg: &Config) -> Result<Self> {
+    /// `recent_newest_first`：最近已确认输入文本（最新在前），仅供千问 message 模型
+    /// 的「上下文提示词」使用；其他服务商忽略。
+    pub async fn connect(cfg: &Config, recent_newest_first: &[String]) -> Result<Self> {
         ensure_crypto_provider();
-        if cfg.provider == Provider::Tencent {
-            // 腾讯云 TokenHub 是同步 HTTP 接口：录音期间不发请求，松手后一次性识别
-            let backend = tencent::Tencent::new(&cfg.tencent)?;
-            crate::log::log("ASR 已就绪：腾讯云 TokenHub（松手后同步识别）");
-            return Ok(Self {
-                transport: Transport::Tencent(backend),
-                state: Transcript::default(),
-            });
-        }
-        let conn = WsConn::connect(cfg).await?;
+        let conn = WsConn::connect(cfg, recent_newest_first).await?;
         crate::log::log(format!("ASR 已连接：{}", cfg.provider.label()));
         Ok(Self {
-            transport: Transport::Ws(Box::new(conn)),
+            conn,
             state: Transcript::default(),
         })
     }
 
     pub async fn send_audio(&mut self, pcm: &[i16]) -> Result<()> {
-        match &mut self.transport {
-            Transport::Ws(ws) => ws.send_audio(pcm).await,
-            Transport::Tencent(t) => {
-                t.push_audio(pcm);
-                Ok(())
-            }
-        }
+        self.conn.send_audio(pcm).await
     }
 
     pub async fn finish(&mut self) -> Result<()> {
-        let results = match &mut self.transport {
-            Transport::Ws(ws) => {
-                ws.finish().await?;
-                return Ok(());
-            }
-            Transport::Tencent(t) => t.recognize().await,
-        };
-        for parsed in results {
-            self.state.absorb(parsed);
-        }
-        Ok(())
+        self.conn.finish().await
     }
 
     pub async fn close(&mut self) -> Result<()> {
-        match &mut self.transport {
-            Transport::Ws(ws) => ws.close().await,
-            Transport::Tencent(_) => Ok(()),
-        }
+        self.conn.close().await
     }
 
     /// 取一条消息（None 表示连接已结束）
     pub async fn recv(&mut self) -> Option<Message> {
-        match &mut self.transport {
-            Transport::Ws(ws) => ws.recv().await,
-            // 同步接口在录音期间没有下行消息；松手后的 finish() 会直接写满状态并结束会话
-            Transport::Tencent(_) => std::future::pending().await,
-        }
+        self.conn.recv().await
     }
 
     pub fn handle(&mut self, msg: Message) -> Option<(Kind, String)> {
-        let parsed = match &mut self.transport {
-            Transport::Ws(ws) => ws.handle(msg),
-            Transport::Tencent(_) => Parsed::Ignored,
-        };
+        let parsed = self.conn.handle(msg);
         self.state.absorb(parsed)
+    }
+
+    /// 发送后端在解析结果后排队的控制帧（目前是千问 continue-task）。
+    /// 失败只影响后续上下文增强，由调用方决定只记日志、不中断识别。
+    pub async fn flush_outgoing(&mut self) -> Result<()> {
+        let messages = self.conn.backend.take_outgoing();
+        for msg in messages {
+            self.conn.send(msg, "发送上下文更新").await?;
+        }
+        Ok(())
     }
 
     /// 最终交付文本：已定稿部分 + 还没定稿的尾部。
@@ -537,8 +554,29 @@ pub fn merge_result(final_text: &str, partial_text: &str) -> String {
     } else if final_text.is_empty() {
         partial_text.trim().to_string()
     } else {
-        format!("{}{}", final_text, partial_text).trim().to_string()
+        let mut merged = final_text.to_string();
+        if needs_latin_space(&merged, partial_text) {
+            merged.push(' ');
+        }
+        merged.push_str(partial_text);
+        merged.trim().to_string()
     }
+}
+
+/// 英文单词/句子之间被服务商拆成多段后，拼接时补一个空格；中文之间不加。
+/// 服务商会把每段首尾空白 trim 掉，所以英文两句直接 push_str 会粘成
+/// `Hello.How are you?`，这里在公共累积层统一修掉（千问/腾讯每句一段、
+/// 豆包整段快照、未定稿尾巴都走这一处）。
+fn needs_latin_space(left: &str, right: &str) -> bool {
+    let Some(last) = left.chars().last() else {
+        return false;
+    };
+    let Some(first) = right.chars().next() else {
+        return false;
+    };
+    let left_word = last.is_ascii_alphanumeric()
+        || matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}');
+    left_word && first.is_ascii_alphanumeric()
 }
 
 async fn forward_frames(mut stream: SplitStream<Ws>, tx: Sender<Message>) {
@@ -560,16 +598,23 @@ async fn forward_frames(mut stream: SplitStream<Ws>, tx: Sender<Message>) {
     }
 }
 
-fn build_backend(cfg: &Config) -> Backend {
+fn build_backend(cfg: &Config, recent_newest_first: &[String]) -> Backend {
     match cfg.provider {
-        Provider::Qwen => Backend::Qwen(qwen::Qwen::new(&cfg.qwen, &cfg.options)),
+        Provider::Qwen => Backend::Qwen(qwen::Qwen::new(
+            &cfg.qwen,
+            &cfg.options,
+            recent_newest_first,
+        )),
         Provider::Doubao => Backend::Doubao(doubao::Doubao::new(&cfg.doubao, &cfg.options)),
-        Provider::Tencent => unreachable!("腾讯云走同步接口，不构建 WebSocket 后端"),
+        Provider::Tencent => Backend::Tencent(
+            tencent::Tencent::new(&cfg.tencent, &cfg.options)
+                .expect("腾讯实时后端构造只初始化状态，凭据校验在 request_spec 里"),
+        ),
     }
 }
 
 /// 词表解析：用英文/中文逗号分隔（兼容旧配置里的换行），去首尾空格、去空项。
-/// 个人词典（千问 vocabulary + context、豆包 request.context 热词）和敏感词
+/// 个人词典（千问 vocabulary + context、豆包 corpus.context 热词、腾讯 hotword_list）和敏感词
 /// 共用这一份解析，保证所有词表行为一致。
 pub fn hotword_list(s: &str) -> Vec<String> {
     s.split([',', '，', '\n', '\r'])
@@ -614,7 +659,8 @@ pub fn request_spec(cfg: &Config) -> Result<(String, Vec<(String, String)>)> {
                 ),
             ],
         )),
-        Provider::Tencent => bail!("腾讯云使用 TokenHub 同步接口，不需要建立 WebSocket 连接"),
+        // 腾讯实时接口的握手参数与签名全在 URL 里，不需要额外的鉴权请求头。
+        Provider::Tencent => Ok((tencent::signed_url(&cfg.tencent, &cfg.options)?, vec![])),
     }
 }
 
@@ -639,7 +685,7 @@ mod tests {
     async fn connect_with_invalid_key_returns_error_instead_of_crashing() {
         let mut cfg = Config::default();
         cfg.qwen.api_key = "sk-invalid-for-test".into();
-        let result = AsrClient::connect(&cfg).await;
+        let result = AsrClient::connect(&cfg, &[]).await;
         assert!(result.is_err(), "无效 Key 必须返回错误而不是 panic / 成功");
         let msg = format!("{:#}", result.err().unwrap());
         assert!(!msg.is_empty());
@@ -653,6 +699,40 @@ mod tests {
         assert_eq!(merge_result("", "还在这句"), "还在这句");
         assert_eq!(merge_result("第一句。", "还在这句"), "第一句。还在这句");
         assert_eq!(merge_result("  有空白  ", ""), "有空白");
+        assert_eq!(
+            merge_result("Hello.", "How are you?"),
+            "Hello. How are you?",
+            "英文句子拼接要有空格，不能粘成 Hello.How"
+        );
+    }
+
+    /// 英文句子 / 英文预览与中文混排：拉丁字母边界补一个空格，中文之间保持原样；
+    /// 同一句修订（同号替换）后再次拼接仍要保留空格。
+    #[test]
+    fn latin_sentence_boundaries_get_a_space_when_joined() {
+        let mut t = Transcript::default();
+        t.absorb(text(Kind::Final, "Hello world.", Some(1)));
+        t.absorb(text(Kind::Final, "How are you?", Some(2)));
+        assert_eq!(t.display_text(), "Hello world. How are you?");
+
+        // 同号修订替换后，边界空格不能丢或多出来
+        let mut revised = Transcript::default();
+        revised.absorb(text(Kind::Final, "Hello.", Some(1)));
+        revised.absorb(text(Kind::Final, "How are you", Some(2)));
+        revised.absorb(text(Kind::Final, "How are you?", Some(2)));
+        assert_eq!(revised.final_text, "Hello. How are you?");
+
+        // 定稿 + 未定稿预览之间同样要空格
+        let mut live = Transcript::default();
+        live.absorb(text(Kind::Final, "First.", Some(1)));
+        live.absorb(text(Kind::Partial, "Second", Some(2)));
+        assert_eq!(live.display_text(), "First. Second");
+
+        // 中文仍直接拼接，不凭空加空格
+        let mut zh = Transcript::default();
+        zh.absorb(text(Kind::Final, "第一句。", Some(1)));
+        zh.absorb(text(Kind::Final, "第二句。", Some(2)));
+        assert_eq!(zh.display_text(), "第一句。第二句。");
     }
 
     /// 回归（结束标记与文本同包时 `done` 不置位 → 松手后白等 8 秒超时）：
@@ -809,25 +889,39 @@ mod tests {
         assert_eq!(hotword_list("旧词一\n旧词二\n\n"), vec!["旧词一", "旧词二"]);
     }
 
-    /// 腾讯 TokenHub 走同步接口：没有 Key 时 connect 就必须报错，不能等到录完才说；
-    /// 填了 Key 则不发任何网络请求就能就绪，空音频收尾直接结束会话（不联网）。
+    /// 腾讯走 WebSocket 实时接口：缺凭据时 connect 必须在连网前就报错；
+    /// 三项凭据齐全时 request_spec 生成签名地址（无额外请求头），
+    /// 后端要等收到 code=0 的握手确认才就绪。此测试不发真实网络请求。
     #[tokio::test]
-    async fn tencent_connect_requires_api_key_and_needs_no_websocket() {
+    async fn tencent_connect_requires_credentials_before_any_network() {
         let mut cfg = Config {
             provider: Provider::Tencent,
             ..Config::default()
         };
-        assert!(
-            AsrClient::connect(&cfg).await.is_err(),
-            "空 API Key 必须在开始录音前报错"
-        );
-        cfg.tencent.api_key = "sk-test".into();
-        let mut client = AsrClient::connect(&cfg)
+        let err = AsrClient::connect(&cfg, &[])
             .await
-            .expect("填了 API Key 就该就绪（不需要 WebSocket 连接）");
-        assert!(request_spec(&cfg).is_err(), "腾讯不走 WebSocket 请求规格");
-        client.finish().await.unwrap();
-        assert!(client.state.done, "空音频收尾也必须结束会话，不能让主人干等");
-        assert!(client.take_result().is_empty());
+            .err()
+            .expect("空凭据必须在开始录音前报错");
+        assert!(format!("{err:#}").contains("AppID"), "错误要说清缺 AppID：{err:#}");
+
+        cfg.tencent = crate::config::TencentConfig {
+            app_id: "1259223000".into(),
+            secret_id: "AKIDtest".into(),
+            secret_key: "secret-test".into(),
+            ..Default::default()
+        };
+        let (url, headers) = request_spec(&cfg).expect("三项凭据齐全应能生成签名地址");
+        assert!(url.starts_with("wss://asr.cloud.tencent.com/asr/v2/1259223000?"));
+        assert!(url.contains("engine_model_type=Hy-ASR"));
+        assert!(url.contains("signature="));
+        assert!(headers.is_empty(), "腾讯鉴权在 URL 里，不该多带请求头");
+
+        let mut backend = build_backend(&cfg, &[]);
+        assert!(!backend.ready(), "还没握手确认时不能提前发音频");
+        let ack = tokio_tungstenite::tungstenite::Message::text(
+            r#"{"code":0,"message":"success","voice_id":"v1"}"#,
+        );
+        assert!(matches!(backend.parse(ack), Parsed::Ignored));
+        assert!(backend.ready(), "收到 code=0 握手确认后必须就绪");
     }
 }

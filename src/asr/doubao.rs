@@ -54,6 +54,10 @@ pub struct Doubao {
     /// 追加，变成"多打一份字"。改用「上次报出去的完整快照」做比较基准，彻底不依赖
     /// 下标。
     reported: String,
+    /// 上次已上报过的「未定稿尾巴」文本快照。
+    /// 二遍识别可能把尾巴改写或整段撤回；只比较非空尾巴会让撤回后的旧尾巴
+    /// 永远留在累积层里，所以空尾巴也必须与上次不同就上报，让上层清掉。
+    reported_partial: String,
     /// 连续解帧失败次数（成功一次即清零）
     decode_failures: u32,
     finished: bool,
@@ -94,6 +98,7 @@ impl Doubao {
             options: options.clone(),
             buffered: None,
             reported: String::new(),
+            reported_partial: String::new(),
             decode_failures: 0,
             finished: false,
         }
@@ -143,13 +148,14 @@ impl Doubao {
             });
             body["request"]["sensitive_words_filter"] = json!(rule.to_string());
         }
-        // 识别语言（官方参数，仅整句端点生效——stream_mode/端点选择已在上面联动）
+        // 识别语言（官方参数表在 audio.language，仅整句端点生效——
+        // stream_mode/端点选择已在上面联动）
         if let Some(code) = language_code(&self.options.language) {
-            body["request"]["language"] = json!(code);
+            body["audio"]["language"] = json!(code);
         }
-        // 个人词典（热词）。注意官方格式：request.context 是**序列化后的 JSON 字符串**，
-        // 不是嵌套对象（文档原例：{"hotwords":[{"word":"..."}]} 要整体当字符串传）。
-        // 开关关闭时不传 context（官方没有独立开关参数，由本程序决定是否启用）。
+        // 个人词典（热词）。官方层级是 request.corpus.context，值是**序列化后的
+        // JSON 字符串**，不是嵌套对象（{"hotwords":[{"word":"..."}]} 要整体当字符串传）。
+        // 开关关闭时不传 corpus（官方没有独立开关参数，由本程序决定是否启用）。
         let hotwords = if self.options.hotwords_enabled {
             hotword_list(&self.options.hotwords)
         } else {
@@ -157,7 +163,7 @@ impl Doubao {
         };
         if !hotwords.is_empty() {
             let ctx = json!({ "hotwords": hotwords.iter().map(|w| json!({ "word": w })).collect::<Vec<_>>() });
-            body["request"]["context"] = json!(ctx.to_string());
+            body["request"]["corpus"] = json!({ "context": ctx.to_string() });
         }
         let payload = gzip(body.to_string().as_bytes())?;
         Ok(vec![frame(
@@ -278,33 +284,36 @@ impl Doubao {
             self.finished = true;
         }
         // 定稿快照和上次一样（重复帧）就不再上报：不重复是"多打一份字"的另一半保证
-        let mut newly_final = String::new();
-        let mut final_snapshot_changed = false;
         // 空快照也算变化：二遍识别可能把之前定稿的内容整段撤回，
         // 只比"非空才更新"会让旧文字永远留着、或者和整段文本拼出重复。
-        if definite != self.reported {
-            self.reported = definite.clone();
-            newly_final = definite;
-            final_snapshot_changed = true;
-        }
+        let final_snapshot_changed = definite != self.reported;
         // `finished` 必须跟着文本一起上报：最后一包可能同时带着新定稿的句子，
         // 只回文本的话会话就等不到结束（主人松手后白等 8 秒超时）。
         if final_snapshot_changed {
-            // 最后一包可能同时带着「新定稿」和「还没定稿的尾巴」：定稿会清空状态里
-            // 上一帧的未定稿尾部，而这一包就是终点、不会再有下一帧把尾巴补回来 ——
-            // 所以收尾时直接把尾巴接在定稿后面一起交出去，否则最后几个字会被吞掉。
-            let text = if self.finished && !partial.is_empty() {
-                format!("{newly_final}{partial}")
+            self.reported = definite.clone();
+            self.reported_partial = partial.clone();
+            // 定稿快照和未定稿尾巴可能在同一包里一起变化（尤其二遍识别改写定稿时，
+            // 这一包还带着下一句的临时结果）。两条都交给累积层：定稿走同号替换，
+            // 尾巴留在 partial_text 里，后续帧仍可修正它；最后一包同理。
+            if partial.is_empty() {
+                Parsed::Text {
+                    kind: Kind::Final,
+                    text: definite,
+                    finished: self.finished,
+                    id: Some(DOUBAO_FINAL_ID),
+                }
             } else {
-                newly_final
-            };
-            Parsed::Text {
-                kind: Kind::Final,
-                text,
-                finished: self.finished,
-                id: Some(DOUBAO_FINAL_ID),
+                Parsed::TextAndPartial {
+                    kind: Kind::Final,
+                    text: definite,
+                    partial,
+                    finished: self.finished,
+                    id: Some(DOUBAO_FINAL_ID),
+                }
             }
-        } else if !partial.is_empty() {
+        } else if partial != self.reported_partial {
+            // 包括「尾巴被撤回成空」：必须上报空 Partial，让 Transcript 清掉旧尾巴。
+            self.reported_partial = partial.clone();
             Parsed::Text {
                 kind: Kind::Partial,
                 text: partial,
@@ -610,7 +619,9 @@ mod tests {
         GzDecoder::new(&bytes[8..]).read_to_end(&mut out).unwrap();
         let body: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(body["request"]["StreamMode"], 1, "选语言必须强制整句模式");
-        assert_eq!(body["request"]["language"], "ja-JP");
+        // 官方参数表：language 挂在 audio 下，不是 request 下
+        assert_eq!(body["audio"]["language"], "ja-JP");
+        assert!(body["request"]["language"].is_null(), "request 下没有 language 字段");
         assert_eq!(body["request"]["enable_nonstream"], false);
 
         // 自动：不传 language
@@ -622,10 +633,10 @@ mod tests {
         let mut out = Vec::new();
         GzDecoder::new(&bytes[8..]).read_to_end(&mut out).unwrap();
         let body: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        assert!(body["request"]["language"].is_null(), "自动模式不带 language");
+        assert!(body["audio"]["language"].is_null(), "自动模式不带 language");
     }
 
-    /// 个人词典（热词）：豆包的 request.context 必须是**序列化后的 JSON 字符串**
+    /// 个人词典（热词）：豆包的 request.corpus.context 必须是**序列化后的 JSON 字符串**
     /// （官方文档格式），不是嵌套对象；没填词时字段完全不出现。
     #[test]
     fn hotwords_go_into_context_as_serialized_string() {
@@ -641,8 +652,15 @@ mod tests {
         let mut out = Vec::new();
         GzDecoder::new(&bytes[8..]).read_to_end(&mut out).unwrap();
         let body: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        // 关键断言：context 是字符串，值解析回来恰好是两个词（空行/空格被去掉）
-        let ctx = body["request"]["context"].as_str().expect("context 必须是字符串");
+        // 官方参数表：request.corpus.context，且值必须是序列化后的 JSON 字符串
+        // （不是嵌套对象）。旧代码漏了 corpus 这一层，服务端不会把它当热词。
+        assert!(
+            body["request"]["context"].is_null(),
+            "不能把 context 直接挂在 request 下面"
+        );
+        let ctx = body["request"]["corpus"]["context"]
+            .as_str()
+            .expect("request.corpus.context 必须是字符串");
         let parsed: serde_json::Value = serde_json::from_str(ctx).unwrap();
         assert_eq!(parsed["hotwords"][0]["word"], "宝可梦");
         assert_eq!(parsed["hotwords"][1]["word"], "张三丰");
@@ -657,7 +675,7 @@ mod tests {
         let mut out = Vec::new();
         GzDecoder::new(&bytes[8..]).read_to_end(&mut out).unwrap();
         let body: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        assert!(body["request"]["context"].is_null(), "没填词不带 context");
+        assert!(body["request"]["corpus"].is_null(), "没填词不带 corpus");
 
         // 关闭「热词增强」开关：即使填了词也不发 context
         let off = Options {
@@ -673,7 +691,7 @@ mod tests {
         let mut out = Vec::new();
         GzDecoder::new(&bytes[8..]).read_to_end(&mut out).unwrap();
         let body: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        assert!(body["request"]["context"].is_null(), "开关关闭时不能发 hotwords");
+        assert!(body["request"]["corpus"].is_null(), "开关关闭时不能发 hotwords");
     }
 
     #[test]
@@ -775,11 +793,12 @@ mod tests {
         });
         let parsed = d.parse(server_frame(&body.to_string()));
         match parsed {
-            Parsed::Text { kind, text, .. } => {
+            Parsed::TextAndPartial { kind, text, partial, .. } => {
                 assert_eq!(kind, Kind::Final);
                 assert_eq!(text, "你好");
+                assert_eq!(partial, "世界", "同包的未定稿尾巴不能被稳态结果吞掉");
             }
-            _ => panic!("应返回稳态结果"),
+            other => panic!("应同时返回稳态快照与未定稿尾巴，实际：{other:?}"),
         }
         // 下一包：第二句也变为稳态，且标记为最后一包 → 快照为全部定稿
         let body2 = json!({
@@ -797,6 +816,68 @@ mod tests {
             _ => panic!("应返回稳态结果"),
         }
         assert!(d.finished);
+    }
+
+    /// 非末包：定稿快照与未定稿尾巴同时变化时，两条都必须上报给累积层；
+    /// 英文定稿与英文尾巴之间要补空格，不能粘成 Hello.How。
+    #[test]
+    fn rewritten_definite_with_tail_keeps_tail_and_english_spacing() {
+        use crate::asr::Transcript;
+
+        let mut d = Doubao::new(&cfg(), &Options::default());
+        let mut t = Transcript::default();
+        let body = json!({ "result": { "utterances": [
+            { "text": "Hello world.", "definite": true },
+            { "text": "How are you", "definite": false }
+        ] } });
+        t.absorb(d.parse(server_frame(&body.to_string())));
+        assert_eq!(t.display_text(), "Hello world. How are you");
+
+        // 定稿被二遍识别改写，同时新的尾词也换了
+        let body2 = json!({ "result": { "utterances": [
+            { "text": "Hello, world!", "definite": true },
+            { "text": "Nice to meet you", "definite": false }
+        ] } });
+        t.absorb(d.parse(server_frame(&body2.to_string())));
+        assert_eq!(t.display_text(), "Hello, world! Nice to meet you");
+        // 最终包即使仍带定稿与尾词，也要保持空格且不丢尾巴
+        assert_eq!(
+            crate::asr::merge_result(&t.final_text, &t.partial_text),
+            "Hello, world! Nice to meet you"
+        );
+    }
+
+    /// 回归：定稿不变、未定稿尾巴被二遍识别撤回为空时，必须通知上层清掉旧尾词；
+    /// 否则最终交付仍会带上已经撤回的文字。
+    #[test]
+    fn retracted_partial_tail_is_cleared_and_not_delivered() {
+        use crate::asr::Transcript;
+
+        let mut d = Doubao::new(&cfg(), &Options::default());
+        let mut t = Transcript::default();
+        let b1 = json!({ "result": { "utterances": [
+            { "text": "第一句", "definite": true },
+            { "text": "不要的尾巴", "definite": false }
+        ] } });
+        t.absorb(d.parse(server_frame(&b1.to_string())));
+        assert_eq!(t.display_text(), "第一句不要的尾巴");
+
+        // 同一份定稿，尾巴被撤回（同一包只剩定稿）
+        let b2 = json!({ "result": { "utterances": [
+            { "text": "第一句", "definite": true }
+        ] } });
+        let parsed = d.parse(server_frame(&b2.to_string()));
+        assert!(
+            matches!(&parsed, Parsed::Text { kind: Kind::Partial, text, .. } if text.is_empty()),
+            "尾巴撤回为空必须上报空 Partial 以清除旧预览，实际：{parsed:?}"
+        );
+        t.absorb(parsed);
+        assert_eq!(t.display_text(), "第一句");
+        assert_eq!(
+            crate::asr::merge_result(&t.final_text, &t.partial_text),
+            "第一句",
+            "被撤回的尾巴不能出现在最终结果里"
+        );
     }
 
     /// 回归（"后半段话没了"）：二遍识别会把 utterances 数组改写变短。

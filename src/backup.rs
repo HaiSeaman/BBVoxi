@@ -43,6 +43,10 @@ impl ImportPreview {
     pub fn has_any_key(&self) -> bool {
         !self.config.qwen.api_key.trim().is_empty()
             || !self.config.doubao.api_key.trim().is_empty()
+            || !self.config.tencent.app_id.trim().is_empty()
+            || !self.config.tencent.secret_id.trim().is_empty()
+            || !self.config.tencent.secret_key.trim().is_empty()
+            // 旧版 TokenHub 的 Key 实时接口不用，但备份里确实含密钥，预览不能谎称没有。
             || !self.config.tencent.api_key.trim().is_empty()
     }
 }
@@ -147,13 +151,19 @@ mod tests {
                 high_accuracy: false,
             },
             tencent: crate::config::TencentConfig {
-                api_key: "sk-tencent-test".into(),
+                app_id: "1259223000".into(),
+                secret_id: "AKIDtest".into(),
+                secret_key: "secret-test".into(),
                 ..Default::default()
             },
             options: crate::config::Options {
                 hotwords: "宝可梦,张三丰".into(),
                 sensitive_words: "密码,身份证".into(),
                 hotwords_enabled: false,
+                qwen_history_context_enabled: true,
+                qwen_history_context_count: 5,
+                qwen_vad_model: crate::config::QWEN_VAD_FAR.into(),
+                smooth: true,
                 sound_volume: 135,
                 ..Default::default()
             },
@@ -231,7 +241,7 @@ mod tests {
                 "hotkey": "ctrl+win",
                 "qwen": {"api_key":"k", "model":"qwen-audio-3.0-asr-flash-streaming", "base_url":" wss://x.test "},
                 "doubao": {},
-                "tencent": {"base_url":" https://t.test ", "model":" hy-asr-3.0 "},
+                "tencent": {"api_key":"sk-old-tokenhub", "base_url":" https://t.test ", "model":" hy-asr-3.0 "},
                 "options": {"sound_volume": 999}
             }
         });
@@ -240,8 +250,24 @@ mod tests {
         assert_eq!(preview.config.version, 3, "老版本的备份也要按当前版本升级");
         assert_eq!(preview.config.qwen.model, "qwen-audio-3.1-asr-flash-streaming");
         assert_eq!(preview.config.qwen.base_url, "wss://x.test");
+        assert_eq!(
+            preview.config.tencent.engine_model_type,
+            crate::config::TENCENT_ENGINE,
+            "旧 TokenHub 模型的备份要用现行实时默认引擎，不能发错模型名"
+        );
+        assert!(
+            preview.config.tencent.app_id.is_empty()
+                && preview.config.tencent.secret_id.is_empty()
+                && preview.config.tencent.secret_key.is_empty(),
+            "旧备份里只有 TokenHub 字段，不能当成腾讯实时凭据"
+        );
+        assert_eq!(preview.config.tencent.api_key, "sk-old-tokenhub", "旧 TokenHub Key 必须原样保留");
         assert_eq!(preview.config.tencent.base_url, "https://t.test");
         assert_eq!(preview.config.tencent.model, "hy-asr-3.0");
+        assert!(!preview.config.options.qwen_history_context_enabled, "旧备份没有新字段时默认关");
+        assert_eq!(preview.config.options.qwen_history_context_count, 3);
+        assert_eq!(preview.config.options.qwen_vad_model, crate::config::QWEN_VAD_NEAR);
+        assert!(!preview.config.options.smooth, "旧备份没有平滑字段时默认关");
         assert_eq!(preview.config.options.sound_volume, 200);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
