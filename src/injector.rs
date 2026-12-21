@@ -1,9 +1,7 @@
 //! 文字注入：SendInput + KEYEVENTF_UNICODE 逐字符模拟打字。
 //!
-//! 首选路径不碰剪贴板，因此不会破坏用户正在复制的内容。
-//! 逐字注入被目标程序拒掉时，由 `typer` 改用 [`paste`] 走剪贴板兜底 ——
-//! 两条通道在 Windows 里是**不同**的路径，认后者的程序并不少。
-//! 本模块只负责按键合成，剪贴板的读写都在 `clipboard` 里。
+//! 只负责逐字注入与按键合成，不碰剪贴板；注入失败时由会话把完整识别结果
+//! 留在剪贴板，主人可手动按 Ctrl+V 粘贴。
 
 use anyhow::{anyhow, Result};
 use std::mem::size_of;
@@ -11,7 +9,7 @@ use windows::Win32::Foundation::{GetLastError, SetLastError, ERROR_SUCCESS};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
-    VK_BACK, VK_LCONTROL, VK_RETURN, VK_TAB, VK_V,
+    VK_BACK, VK_RETURN, VK_TAB,
 };
 
 /// 一次 SendInput 提交的 **UTF-16 编码单元**数（每个单元 2 个事件：按下 + 抬起）。
@@ -25,9 +23,8 @@ pub const INJECT_TAG: usize = 0x4242_564F_5849; // "BBVOXI"
 
 /// 目标窗口以管理员权限运行 —— Windows 的 UIPI 会拦下我们**整个** `SendInput`。
 ///
-/// 单独立一个类型、而不是只留一句错误消息，是为了让上层能分辨出它：
-/// 这种情况下 `Ctrl+V` 走的同样是 `SendInput`，一样会被拦，再试一次粘贴
-/// 只会白等 80ms 并多报一次错。
+/// 单独立一个类型、而不是只留一句错误消息，是为了让上层能分辨出它并给出
+/// 明确的“请改用普通权限窗口”提示。
 #[derive(Debug)]
 pub struct AccessDenied;
 
@@ -156,56 +153,13 @@ fn flush_batch(buf: &mut Vec<INPUT>, units: usize, header: usize) -> Result<usiz
         return Ok(units);
     }
     // 只进去一部分：每单元 2 个事件（按下 + 抬起），先扣掉不占字符的修饰键重置头。
-    // 返回真实提交数，让上层只对没进去的那段尾巴做兜底，避免重复粘贴。
+    // 返回真实提交数，让上层如实知道有多少字符已经进入目标程序。
     //
     // 事件数可能是**奇数**（按下进去了、抬起被丢）：字符在按下时就打出来了，
     // 这时必须**向上**取整把它算作已提交 —— 向下取整会让上层把它再粘一遍，
     // 目标里就多出一个重复的字。
     let events = sent.saturating_sub(header);
     Ok(events.div_ceil(2).min(units))
-}
-
-/// 剪贴板粘贴：注入一次 `Ctrl+V`。
-///
-/// 为什么值得单独做一条通道：`KEYEVENTF_UNICODE` 和 `Ctrl+V` 在 Windows 里走的是
-/// 两条不同的路径 —— 忽略前者的程序（远程桌面、部分 Electron/Java/老 MFC）
-/// 认后者，所以它是逐字注入被拒之后唯一有意义的备选。
-///
-/// 三处与 `type_text` 不同，都不是随手写的：
-/// - 这里要**按下** Ctrl。逐字注入反而是先把修饰键清掉（按住快捷键说话时
-///   Ctrl 一直按着，不清就会变成 Ctrl+字符）；
-/// - 必须带**扫描码**。有些程序只读硬件的扫描码，`wScan` 为 0 的按键它们
-///   根本看不见 —— 而那正是需要走粘贴兜底的那类目标；
-/// - 末尾再清一次修饰键。目标程序若在粘贴过程中吞掉了某个 KEYUP，Ctrl 会卡住，
-///   之后主人敲的每个键都会变成 `Ctrl+键`。`push_modifier_reset` 覆盖了全部左右变体，
-///   重复一次是幂等的。
-pub fn paste() -> Result<()> {
-    let mut buf: Vec<INPUT> = Vec::with_capacity(crate::hotkey::MODIFIERS.len() * 2 + 5);
-    paste_events(&mut buf);
-    // 粘贴是一串有先后的按键（Ctrl↓ V↓ V↑ Ctrl↑），只进去一半会留下卡住的 Ctrl，
-    // 所以这里要求整批都必须成功，不能用"部分成功也算过"的宽松口径。
-    // 真失败时必须补救：丢掉的很可能正是末尾那次 Ctrl 抬起
-    // （见 `best_effort_release_modifiers`）。
-    match flush_all(&mut buf) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            // 半途失败可能已经按下 V 而没来得及抬起：除了修饰键，V 也要补一次 KEYUP。
-            best_effort_release_keys(&[(VK_V, scan_code(VK_V), false)]);
-            Err(e)
-        }
-    }
-}
-
-/// 组装一次粘贴的按键序列（与 `paste` 分开，便于单测校验顺序与扫描码）
-fn paste_events(buf: &mut Vec<INPUT>) {
-    let (ctrl, ctrl_scan) = (VK_LCONTROL, scan_code(VK_LCONTROL));
-    let v_scan = scan_code(VK_V);
-    push_modifier_reset(buf);
-    push_key(buf, ctrl, ctrl_scan, false);
-    push_key(buf, VK_V, v_scan, false);
-    push_key(buf, VK_V, v_scan, true);
-    push_key(buf, ctrl, ctrl_scan, true);
-    push_modifier_reset(buf);
 }
 
 /// 虚拟键码 → 扫描码。查不到时返回 0，此时事件依然合法
@@ -220,8 +174,7 @@ fn scan_code(vk: VIRTUAL_KEY) -> u16 {
 ///
 /// 为什么专门抽出来：退格/回车/Tab 这类命名键以前传的是 `wScan = 0`，
 /// 而只读扫描码的程序（游戏、部分远程桌面）根本看不见它们 ——
-/// 会出现"字打出去了、退格却删不掉，回车也不换行"。这里和 `paste_events`
-/// 用同一套真实扫描码，两条路径的口径就一致了。
+/// 会出现"字打出去了、退格却删不掉，回车也不换行"。
 fn push_key_stroke(buf: &mut Vec<INPUT>, vk: VIRTUAL_KEY) {
     let scan = scan_code(vk);
     push_key(buf, vk, scan, false);
@@ -271,8 +224,7 @@ pub fn press_win(win: u32) -> Result<()> {
 /// 逐字注入那条路不需要它：它的修饰键重置在**开头**（见 `type_text_with`），
 /// 部分失败丢的是尾巴上的字符，不是抬起。
 fn release_events(keys: &[(VIRTUAL_KEY, u16, bool)]) -> Vec<INPUT> {
-    let mut buf: Vec<INPUT> =
-        Vec::with_capacity(crate::hotkey::MODIFIERS.len() + keys.len());
+    let mut buf: Vec<INPUT> = Vec::with_capacity(crate::hotkey::MODIFIERS.len() + keys.len());
     push_modifier_reset(&mut buf);
     for &(vk, scan, extended) in keys {
         let mut flags = KEYEVENTF_KEYUP;
@@ -477,6 +429,7 @@ fn flush_all(buf: &mut Vec<INPUT>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_V;
 
     fn key_of(input: &INPUT) -> (u16, u32) {
         let ki = unsafe { input.Anonymous.ki };
@@ -591,89 +544,6 @@ mod tests {
         );
     }
 
-    /// 粘贴是一条独立的注入批次，同样必须带标记 —— 否则钩子会把它
-    /// 当成主人的按键，我们注入的 Ctrl+V 就会去触发主人自己的快捷键
-    #[test]
-    fn paste_events_carry_our_tag() {
-        let mut buf = Vec::new();
-        paste_events(&mut buf);
-        assert!(
-            buf.iter()
-                .all(|i| unsafe { i.Anonymous.ki.dwExtraInfo } == INJECT_TAG),
-            "粘贴事件缺少标记"
-        );
-    }
-
-    /// 读扫描码的程序（游戏、部分远程桌面）看不到 `wScan` 为 0 的按键 ——
-    /// 而那正是需要靠粘贴兜底救回来的那类目标，所以这里的扫描码不能是 0
-    #[test]
-    fn paste_carries_real_scan_codes() {
-        assert_ne!(scan_code(VK_V), 0, "V 的扫描码不该是 0");
-        assert_ne!(scan_code(VK_LCONTROL), 0, "左 Ctrl 的扫描码不该是 0");
-
-        let mut buf = Vec::new();
-        paste_events(&mut buf);
-        let v_down = buf
-            .iter()
-            .find(|i| {
-                let ki = unsafe { i.Anonymous.ki };
-                ki.wVk == VK_V && ki.dwFlags.0 & KEYEVENTF_KEYUP.0 == 0
-            })
-            .expect("应有 V 的按下事件");
-        assert_eq!(unsafe { v_down.Anonymous.ki.wScan }, scan_code(VK_V));
-    }
-
-    /// 顺序错了就不是粘贴：Ctrl 少按一次会打出字面的 v，
-    /// Ctrl 少松一次会让主人之后敲的每个键都变成 Ctrl+键
-    #[test]
-    fn paste_is_ctrl_down_v_down_v_up_ctrl_up() {
-        let mut buf = Vec::new();
-        paste_events(&mut buf);
-        let seq: Vec<(u16, bool)> = buf
-            .iter()
-            .map(|i| {
-                let ki = unsafe { i.Anonymous.ki };
-                (ki.wVk.0, ki.dwFlags.0 & KEYEVENTF_KEYUP.0 != 0)
-            })
-            .collect();
-
-        let ctrl_down = seq
-            .iter()
-            .position(|(vk, up)| *vk == VK_LCONTROL.0 && !up)
-            .expect("缺 Ctrl 按下");
-        let v_down = seq
-            .iter()
-            .position(|(vk, up)| *vk == VK_V.0 && !up)
-            .expect("缺 V 按下");
-        let v_up = seq
-            .iter()
-            .position(|(vk, up)| *vk == VK_V.0 && *up)
-            .expect("缺 V 松开");
-        let ctrl_up = seq
-            .iter()
-            .rposition(|(vk, up)| *vk == VK_LCONTROL.0 && *up)
-            .expect("缺 Ctrl 松开");
-
-        assert!(
-            ctrl_down < v_down && v_down < v_up && v_up < ctrl_up,
-            "顺序必须是 Ctrl↓ V↓ V↑ Ctrl↑，实际 {seq:?}"
-        );
-    }
-
-    /// 批次末尾必须再清一次修饰键：目标程序吞掉某个 KEYUP 时 Ctrl 会卡住
-    #[test]
-    fn paste_ends_with_modifier_reset() {
-        let mut buf = Vec::new();
-        paste_events(&mut buf);
-        let muts = crate::hotkey::MODIFIERS.len();
-        let tail = &buf[buf.len() - muts..];
-        assert!(
-            tail.iter()
-                .all(|i| unsafe { i.Anonymous.ki.dwFlags.0 } & KEYEVENTF_KEYUP.0 != 0),
-            "批次末尾必须是全部修饰键的 KEYUP"
-        );
-    }
-
     #[test]
     fn surrogate_pairs_are_split_into_two_events_each() {
         // "𠮷" 是一个代理对，编码后 2 个 u16 → 每个 2 个事件，共 4 个
@@ -777,7 +647,10 @@ mod tests {
         assert_eq!(seq[0].1 & KEYEVENTF_KEYUP.0, 0, "Win 是按下");
         assert_eq!(seq[1].0, 0x45, "紧接着才是当前键");
         assert_eq!(seq[1].1 & KEYEVENTF_KEYUP.0, 0, "当前键也是按下");
-        assert_eq!(seq[1].2, 0x12, "当前键的扫描码要原样带上（读扫描码的程序才认）");
+        assert_eq!(
+            seq[1].2, 0x12,
+            "当前键的扫描码要原样带上（读扫描码的程序才认）"
+        );
         assert_ne!(seq[0].1 & KEYEVENTF_EXTENDEDKEY.0, 0, "Win 是扩展键");
 
         // 扩展键的另一侧：当前键带扩展位时也要照带上（如 Win+方向键）
@@ -797,7 +670,11 @@ mod tests {
     #[test]
     fn stale_error_code_never_turns_a_partial_success_into_denial() {
         // 部分成功：不管错误码是什么，都如实按"进去了这么多"返回
-        assert_eq!(classify(32, 10, 5), Ok(10), "陈旧的 5 不能把部分成功变成拦截");
+        assert_eq!(
+            classify(32, 10, 5),
+            Ok(10),
+            "陈旧的 5 不能把部分成功变成拦截"
+        );
         assert_eq!(classify(32, 10, 0), Ok(10));
         assert_eq!(classify(32, 1, 5), Ok(1));
         // 全部成功也一样
@@ -882,7 +759,11 @@ mod tests {
         let first = first_batch_units();
         let text: String = "字".repeat(first + 16 + 13); // 三批
         let (out, calls) = run(&text, vec![Ok(first), Ok(4)]);
-        assert_eq!(out.committed, first + 4, "前缀 = 第一批 + 第二批进去的 4 个");
+        assert_eq!(
+            out.committed,
+            first + 4,
+            "前缀 = 第一批 + 第二批进去的 4 个"
+        );
         assert!(out.error.is_some(), "批内部分成功也要报失败");
         assert_eq!(calls, 2, "第三批绝不能发出去");
     }

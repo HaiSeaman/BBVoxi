@@ -16,10 +16,7 @@ pub fn data_dir() -> Option<PathBuf> {
 /// 文件名必须带进程 id：两个实例同时保存时会各写各的临时文件，不会互相覆盖
 /// 写到一半的内容，也就不会把半截文件改名成正式配置。
 pub fn temp_path(path: &Path) -> PathBuf {
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("data");
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("data");
     path.with_file_name(format!("{stem}.{}.tmp", std::process::id()))
 }
 
@@ -70,10 +67,8 @@ mod tests {
     use super::*;
 
     fn test_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "bbvoxi-storage-test-{}-{name}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("bbvoxi-storage-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
@@ -95,7 +90,10 @@ mod tests {
         let dir = test_dir("fail");
         let path = dir.join("data.json");
         std::fs::create_dir_all(&path).unwrap();
-        assert!(atomic_write(&path, b"payload").is_err(), "目标是目录时改名必然失败");
+        assert!(
+            atomic_write(&path, b"payload").is_err(),
+            "目标是目录时改名必然失败"
+        );
         assert!(
             !temp_path(&path).exists(),
             "失败后临时文件必须删掉，不能留在磁盘上"

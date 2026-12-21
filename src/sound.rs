@@ -35,16 +35,10 @@ const DONG_HZ: f32 = 784.0;
 
 /// 音色：`(频率倍数, 音量, 衰减时间常数/秒)`。
 /// 高泛音衰减得更快 —— 开头亮、收尾干净，听起来就是「清脆」。
-const DING_PARTIALS: [(f32, f32, f32); 3] = [
-    (1.0, 1.0, 0.06),
-    (2.0, 0.30, 0.04),
-    (2.76, 0.16, 0.025),
-];
-const DONG_PARTIALS: [(f32, f32, f32); 3] = [
-    (1.0, 1.0, 0.075),
-    (2.0, 0.20, 0.045),
-    (3.0, 0.07, 0.03),
-];
+const DING_PARTIALS: [(f32, f32, f32); 3] =
+    [(1.0, 1.0, 0.06), (2.0, 0.30, 0.04), (2.76, 0.16, 0.025)];
+const DONG_PARTIALS: [(f32, f32, f32); 3] =
+    [(1.0, 1.0, 0.075), (2.0, 0.20, 0.045), (3.0, 0.07, 0.03)];
 /// 总时长（秒）：短到不拖音（尾巴比开头弱 20 倍以上，见测试）
 const DING_SECS: f32 = 0.26;
 const DONG_SECS: f32 = 0.30;
@@ -115,11 +109,7 @@ fn wav_for(kind: Kind, volume: u32) -> &'static [u8] {
     let bucket = volume_bucket(volume);
     let key = (kind == Kind::Ding, bucket);
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(&wav) = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-    {
+    if let Some(&wav) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return wav;
     }
     let wav: &'static [u8] = Box::leak(chime_wav(kind, bucket).into_boxed_slice());
@@ -153,7 +143,9 @@ fn play(wav: &'static [u8], name: &str) {
     // `SND_ASYNC` 让 `PlaySoundW` 立刻返回，不阻塞调用线程。
     let ok = unsafe { PlaySoundW(data, None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT) };
     if !ok.as_bool() {
-        crate::log::log(format!("提示音「{name}」播放失败（可能没有可用的音频输出设备）"));
+        crate::log::log(format!(
+            "提示音「{name}」播放失败（可能没有可用的音频输出设备）"
+        ));
     }
 }
 
@@ -287,10 +279,7 @@ mod tests {
             }
             // 超出上限的音量夹到 200%，同样不越界
             let w = samples(&chime_wav(kind, 999));
-            assert!(
-                (rms(&w) - 0.20).abs() < 0.002,
-                "超限音量必须夹到 200%"
-            );
+            assert!((rms(&w) - 0.20).abs() < 0.002, "超限音量必须夹到 200%");
             assert!(peak(&w) <= 1.0 + 1e-4, "超限音量不能破音");
         }
     }
@@ -326,8 +315,14 @@ mod tests {
         let ding = samples(&chime_wav(Kind::Ding, 100));
         let dong = samples(&chime_wav(Kind::Dong, 100));
         let (fd, fg) = (zero_cross_hz(&ding), zero_cross_hz(&dong));
-        assert!(fd > 1400.0 && fd < 1800.0, "「叮」应落在 1568 Hz 附近，实际 {fd}");
-        assert!(fg > 700.0 && fg < 950.0, "「咚」应落在 784 Hz 附近，实际 {fg}");
+        assert!(
+            fd > 1400.0 && fd < 1800.0,
+            "「叮」应落在 1568 Hz 附近，实际 {fd}"
+        );
+        assert!(
+            fg > 700.0 && fg < 950.0,
+            "「咚」应落在 784 Hz 附近，实际 {fg}"
+        );
         assert!(fd > fg * 1.6, "「叮」要比「咚」明显高");
     }
 
@@ -348,7 +343,11 @@ mod tests {
     #[test]
     fn volume_is_bucketed_rounded_and_scaled() {
         assert_eq!(volume_bucket(0), 0);
-        assert_eq!(volume_bucket(1), 5, "大于 0 的音量最少按 5% 播，不能变成静音");
+        assert_eq!(
+            volume_bucket(1),
+            5,
+            "大于 0 的音量最少按 5% 播，不能变成静音"
+        );
         assert_eq!(volume_bucket(13), 15, "四舍五入到最近的 5%");
         assert_eq!(volume_bucket(100), 100);
         assert_eq!(volume_bucket(200), 200);
@@ -369,7 +368,11 @@ mod tests {
         let a = wav_for(Kind::Ding, 100);
         let b = wav_for(Kind::Ding, 100);
         assert!(std::ptr::eq(a, b), "同一音量应命中缓存、不重复生成");
-        assert_eq!(a, chime_wav(Kind::Ding, 100).as_slice(), "缓存内容与现合成一致");
+        assert_eq!(
+            a,
+            chime_wav(Kind::Ding, 100).as_slice(),
+            "缓存内容与现合成一致"
+        );
         // 13% 归到 15% 档：与 15% 共用同一份缓存
         assert!(
             std::ptr::eq(wav_for(Kind::Ding, 15), wav_for(Kind::Ding, 13)),

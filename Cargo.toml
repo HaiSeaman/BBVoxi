@@ -1,9 +1,9 @@
 [package]
 name = "bbvoxi"
-# Cargo 要求 version 为 SemVer 三段式（1.7.0）；界面上以 v1.7.0 原样显示，
+# Cargo 要求 version 为 SemVer 三段式（1.7.1）；界面上以 v1.7.1 原样显示，
 # 主人靠它分辨"我测的到底是不是新版"，**自动更新也是拿它跟 GitHub 上的最新版本比**。
 # 发新版时务必改这里（只改发布产物名不行），详见 README「发布新版本」一节。
-version = "1.7.0"
+version = "1.7.1"
 edition = "2021"
 description = "BBVoxi - Windows 语音输入法：按住快捷键说话，松开即自动输入到光标处"
 rust-version = "1.80"
@@ -35,7 +35,6 @@ rustls = { version = "0.23", default-features = false, features = [
     "tls12",
 ] }
 cpal = "0.17"
-flate2 = "1"
 base64 = "0.22"
 percent-encoding = "2.3" # 腾讯握手地址的签名/参数 URL 编码（已随依赖树存在）
 uuid = { version = "1", features = ["v4"] }
@@ -51,6 +50,7 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Gdi",             # SetWindowRgn/CreateRoundRectRgn：悬浮条圆角窗口
     "Win32_Graphics_Dwm",             # DwmEnableBlurBehindWindow：恢复悬浮条前景逐像素透明
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_HiDpi",                # 悬浮条隐藏建窗时读取窗口真实 DPI
     "Win32_UI_Shell",                 # ShellExecuteW：用系统浏览器打开项目地址
     "Win32_UI_WindowsAndMessaging",
     "Win32_Media_Audio",              # PlaySoundW：开始录音「咚」、识别完成「叮」的提示音

@@ -22,12 +22,28 @@ pub const QWEN_MODELS: [(&str, &str); 2] = [
 pub fn qwen_model_is_message(model: &str) -> bool {
     model.to_ascii_lowercase().contains("message")
 }
+
+/// 千问哪些模型支持「上下文提示词」（run-task 的 payload.input.context 以及运行中
+/// 用 continue-task 更新）：官方《Qwen-Audio-ASR-Streaming 客户端事件》写明
+/// `qwen-audio-3.1-asr-flash-streaming` 与 message 模型都支持；3.0 及更早模型不支持。
+pub fn qwen_model_supports_context(model: &str) -> bool {
+    qwen_model_is_message(model) || qwen_model_is_31(model)
+}
+
+/// 千问 3.1 系列模型：vad_model / keep_dialect 等参数仅官方 3.1 文档提供。
+pub fn qwen_model_is_31(model: &str) -> bool {
+    model.contains("3.1")
+}
 /// 旧默认模型（3.0）。只用于配置迁移：老配置里存的还是它时自动升级到 3.1；
 /// 主人自己改过的其他模型名（如 fun-asr-realtime）原样保留。
 const QWEN_MODEL_LEGACY: &str = "qwen-audio-3.0-asr-flash-streaming";
-pub const DOUBAO_URL_STREAM: &str = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async";
-pub const DOUBAO_URL_NOSTREAM: &str =
-    "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream";
+/// 豆包新版实时语音识别接口（纯 JSON 文本事件，官方推荐）。
+/// 官方文档：<https://docs.volcengine.com/docs/doubao-voice/real-time-speech-recognition?lang=zh>
+pub const DOUBAO_URL_REALTIME: &str =
+    "wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime";
+/// 新版实时接口固定使用的模型名。
+pub const DOUBAO_MODEL: &str = "seed-asr-realtime-2.0";
+/// 旧版二进制接口的资源 ID，仅保留给老配置里的 `resource_id` 字段做兼容，不再发送。
 pub const DOUBAO_RESOURCE: &str = "volc.seedasr.sauc.duration";
 /// 腾讯云实时语音识别（WebSocket）的默认引擎名。
 /// 官方文档：<https://cloud.tencent.com/document/product/1093/48982>（2026-12-15）
@@ -82,22 +98,6 @@ pub fn valid_endpoint(raw: &str, schemes: &[&str]) -> bool {
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     !host.is_empty() && !s.chars().any(char::is_whitespace)
 }
-
-/// 识别语言选项（内部代码 → 界面显示名），`Options.language` 存代码。
-/// 三家落实方式不同：豆包映射官方 language 参数（并切整句端点）、
-/// 千问与腾讯 Hy-ASR 模型自身自动检测（无需参数）。
-pub const LANGUAGES: [(&str, &str); 10] = [
-    ("auto", "自动"),
-    ("zh", "中文"),
-    ("en", "英语"),
-    ("yue", "粤语"),
-    ("ja", "日语"),
-    ("ko", "韩语"),
-    ("fr", "法语"),
-    ("de", "德语"),
-    ("ru", "俄语"),
-    ("es", "西班牙语"),
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -176,9 +176,9 @@ pub enum OverlaySize {
     Large,
 }
 
-/// 三家理论都有、但官方支持程度不同的三个开关（标点 / 顺滑 / 数字）。
+/// 三家理论都有、但官方支持程度不同的两个开关（标点 / 顺滑）。
 ///
-/// 只有这三项需要"按服务商判断能不能拨"：其余都是服务商专属，
+/// 只有这两项需要"按服务商判断能不能拨"：数字转书面格式等其他项都是服务商专属，
 /// 哪家支持就在哪家显示，不存在"拨了没反应"的问题。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommonFeature {
@@ -186,8 +186,6 @@ pub enum CommonFeature {
     Punctuation,
     /// 口语顺滑（去语气词）
     Smooth,
-    /// 数字转书面格式（ITN）
-    Itn,
 }
 
 impl Provider {
@@ -219,13 +217,42 @@ impl Default for QwenConfig {
     }
 }
 
+/// 豆包新版实时接口的延迟档位（官方 `session.audio.input.transcription.delay`）。
+/// 取值就是官方的小写英文：`low` / `medium` / `high`；不传时官方默认 `high`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DoubaoDelay {
+    /// 侧重低延迟，准确率相对较低，适合实时性要求高的场景
+    Low,
+    /// 兼顾延迟与准确率
+    Medium,
+    /// 侧重高准确率，延迟相对较高（官方默认）
+    #[default]
+    High,
+}
+
+impl DoubaoDelay {
+    /// 下拉栏里的三档（顺序：低延迟 → 均衡 → 高准确）
+    pub const ALL: [DoubaoDelay; 3] = [DoubaoDelay::Low, DoubaoDelay::Medium, DoubaoDelay::High];
+
+    /// 官方接口实际发送的小写取值。
+    pub fn as_api_str(self) -> &'static str {
+        match self {
+            DoubaoDelay::Low => "low",
+            DoubaoDelay::Medium => "medium",
+            DoubaoDelay::High => "high",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DoubaoConfig {
     pub api_key: String,
+    /// 旧版二进制接口的资源 ID，仅兼容旧配置/旧备份保留，新版实时接口不再使用。
     pub resource_id: String,
-    /// true = bigmodel_nostream（整句二次识别，准确率优先）；false = bigmodel_async（实时优先）
-    pub high_accuracy: bool,
+    /// 新版实时接口的延迟/准确率档位（默认 high）。
+    pub delay: DoubaoDelay,
 }
 
 impl Default for DoubaoConfig {
@@ -233,17 +260,7 @@ impl Default for DoubaoConfig {
         Self {
             api_key: String::new(),
             resource_id: DOUBAO_RESOURCE.into(),
-            high_accuracy: false,
-        }
-    }
-}
-
-impl DoubaoConfig {
-    pub fn endpoint(&self) -> &'static str {
-        if self.high_accuracy {
-            DOUBAO_URL_NOSTREAM
-        } else {
-            DOUBAO_URL_STREAM
+            delay: DoubaoDelay::High,
         }
     }
 }
@@ -292,8 +309,6 @@ pub struct Options {
     pub smooth: bool,
     /// 边说话边打字（识别中间结果实时写入目标程序，被修正时自动回退重打）
     pub live_typing: bool,
-    /// 逐字注入被目标程序拒掉时，改用剪贴板粘贴兜底
-    pub clipboard_fallback: bool,
     /// 识别结果总留一份到剪贴板（成功输入也留）
     pub keep_on_clipboard: bool,
     /// 个人词典（即时热词），用英文/中文逗号分隔（兼容旧换行）：人名、品牌名、术语等会被优先识别。
@@ -314,10 +329,6 @@ pub struct Options {
     /// 上一版千问上下文背景文字：已不参与识别，仅原样保留在配置里避免静默丢内容。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub qwen_context: String,
-    /// 识别语言（"auto" = 跟随各家默认的中英自动检测）。
-    /// 非自动时：豆包传官方 audio.language 参数（自动切整句端点）、千问与腾讯
-    /// 模型自身多语种自动检测（无需参数）。
-    pub language: String,
     /// 录音用哪台麦克风：存设备的唯一编号（形如
     /// `wasapi:{0.0.1.00000000}.{...}`，见 `audio::MicDevice`）。
     /// **空字符串 = 跟随系统默认设备** —— 老配置文件里没有这一项，读出来就是空，
@@ -377,8 +388,6 @@ impl Default for Options {
             // 官方默认 false：只有主人明确打开「口语顺滑」才润色/去语气词。
             smooth: false,
             live_typing: true,
-            // 兜底默认开。
-            clipboard_fallback: true,
             // 默认**开**（1.3.2 起改的，老配置会被迁移过来）。
             //
             // 改它的原因：这个开关叫"识别结果总留一份到剪贴板"，而主人真正需要它
@@ -396,8 +405,6 @@ impl Default for Options {
             qwen_history_context_count: QWEN_CONTEXT_RECENT_DEFAULT,
             qwen_vad_model: QWEN_VAD_NEAR.into(),
             qwen_context: String::new(),
-            // 语言默认"自动"：不传 language 参数，行为与升级前完全一致
-            language: "auto".into(),
             // 麦克风默认空 = 跟随系统默认设备（与升级前一致）
             mic_device: String::new(),
             // 数字转换一直开着（升级前豆包/腾讯都是写死的"开"）
@@ -815,7 +822,7 @@ impl Config {
     /// 「看起来能拨、实际不接线」的假开关。判断依据全部来自各家官方文档
     /// （见 `docs/AI语音模型功能开关模块开发方案.md` 的能力核对表）。
     ///
-    /// 只有"三家常驻的那三行"走这里；服务商专属的开关本来就只在该家显示，
+    /// 只有"三家常驻的那两行"走这里；服务商专属的开关本来就只在该家显示，
     /// 不存在拨了没反应的问题。
     pub fn disabled_reason(&self, f: CommonFeature) -> Option<&'static str> {
         match (self.provider, f) {
@@ -841,14 +848,6 @@ impl Config {
             (Provider::Tencent, CommonFeature::Smooth) => {
                 Some("腾讯 Hy-ASR 实时接口由模型自动处理语气词，未提供可调开关")
             }
-            // 千问：官方没有 ITN 开关，模型自带数字书面化
-            (Provider::Qwen, CommonFeature::Itn) => {
-                Some("千问模型自带数字书面化，官方未提供开关")
-            }
-            // convert_num_mode 官方标注限中文普通话引擎；Hy-ASR 不让调。
-            (Provider::Tencent, CommonFeature::Itn) => {
-                Some("腾讯 Hy-ASR 实时接口由模型自动处理数字，未提供可调开关")
-            }
             _ => None,
         }
     }
@@ -863,7 +862,8 @@ impl Config {
                     && valid_endpoint(&self.qwen.base_url, &["wss://"])
             }
             Provider::Doubao => {
-                !self.doubao.api_key.trim().is_empty() && !self.doubao.resource_id.trim().is_empty()
+                // 新版实时接口（模型 seed-asr-realtime-2.0）只需要 API Key。
+                !self.doubao.api_key.trim().is_empty()
             }
             Provider::Tencent => {
                 // 这里只检查“有没有填”。AppID 是否为纯数字由 signed_url 在连网前
@@ -923,8 +923,14 @@ mod tests {
     /// 主人升级后界面行为一个字都不变（不需要版本迁移）。
     #[test]
     fn theme_defaults_to_system_and_serializes_lowercase() {
-        assert_eq!(serde_json::to_string(&ThemeMode::System).unwrap(), "\"system\"");
-        assert_eq!(serde_json::to_string(&ThemeMode::Light).unwrap(), "\"light\"");
+        assert_eq!(
+            serde_json::to_string(&ThemeMode::System).unwrap(),
+            "\"system\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ThemeMode::Light).unwrap(),
+            "\"light\""
+        );
         assert_eq!(serde_json::to_string(&ThemeMode::Dark).unwrap(), "\"dark\"");
         // 老配置文件：没有任何 theme 字段
         let old: Config = serde_json::from_str(
@@ -1132,14 +1138,12 @@ mod tests {
             "老配置缺省时拾音模式默认近场"
         );
         assert!(!old.options.smooth, "老配置缺省时口语顺滑默认关");
-        assert_eq!(old.options.language, "auto");
         assert_eq!(
             old.options.mic_device, "",
             "老配置没有「麦克风」这一项时必须落回跟随系统默认设备"
         );
         // 默认值本身
         assert_eq!(Options::default().hotwords, "");
-        assert_eq!(Options::default().language, "auto");
         assert_eq!(Options::default().mic_device, "");
     }
 
@@ -1160,7 +1164,10 @@ mod tests {
         );
         assert!(!old.options.keep_dialect, "升级前方言一律转普通话");
         assert_eq!(old.options.zh_variant, ZhVariant::Simplified);
-        assert!(old.options.sensitive_words.is_empty(), "升级前不做敏感词过滤");
+        assert!(
+            old.options.sensitive_words.is_empty(),
+            "升级前不做敏感词过滤"
+        );
         assert!(!old.options.first_word_accel, "升级前没有首字加速");
         // 默认值本身也要对（新装用户走这一条）
         assert_eq!(Options::default(), old.options);
@@ -1182,7 +1189,10 @@ mod tests {
         cfg.options.qwen_vad_model = "bogus".into();
         assert!(normalize_qwen_options(&mut cfg));
         assert_eq!(cfg.options.qwen_history_context_count, 1, "0 夹回下限 1");
-        assert_eq!(cfg.options.qwen_vad_model, "near_meeting_16k", "非法拾音模式回落近场");
+        assert_eq!(
+            cfg.options.qwen_vad_model, "near_meeting_16k",
+            "非法拾音模式回落近场"
+        );
 
         cfg.options.qwen_history_context_count = 99;
         cfg.options.qwen_vad_model = " FAR_FIELD_MEETING_16K ".into();
@@ -1357,14 +1367,14 @@ mod tests {
     }
 
     /// 「这个开关对当前服务商能不能拨」必须说实话：
-    /// 千问的标点/顺滑/数字三个开关是假开关，豆包三个都能拨，腾讯只有标点是假的。
+    /// 千问的标点/顺滑是假开关，豆包两个都能拨，腾讯两个都是假的；
+    /// 数字转书面格式是豆包专属项，已不在通用开关判断里。
     #[test]
     fn disabled_reason_tells_the_truth_per_provider() {
         let qwen = Config::default();
         assert_eq!(qwen.provider, Provider::Qwen);
         assert!(qwen.disabled_reason(CommonFeature::Punctuation).is_some());
         assert!(qwen.disabled_reason(CommonFeature::Smooth).is_some());
-        assert!(qwen.disabled_reason(CommonFeature::Itn).is_some());
 
         let doubao = Config {
             provider: Provider::Doubao,
@@ -1372,7 +1382,6 @@ mod tests {
         };
         assert!(doubao.disabled_reason(CommonFeature::Punctuation).is_none());
         assert!(doubao.disabled_reason(CommonFeature::Smooth).is_none());
-        assert!(doubao.disabled_reason(CommonFeature::Itn).is_none());
 
         let tencent = Config {
             provider: Provider::Tencent,
@@ -1385,10 +1394,6 @@ mod tests {
         assert!(
             tencent.disabled_reason(CommonFeature::Smooth).is_some(),
             "腾讯 Hy-ASR 接口没有语气词开关，不能给假开关"
-        );
-        assert!(
-            tencent.disabled_reason(CommonFeature::Itn).is_some(),
-            "腾讯 Hy-ASR 接口没有数字转换开关，不能给假开关"
         );
     }
 
@@ -1434,13 +1439,22 @@ mod tests {
         )
         .expect("只有 TokenHub 字段的老配置也必须能读");
         assert_eq!(tokenhub.tencent.engine_model_type, TENCENT_ENGINE);
-        assert!(!tokenhub.credentials_ready(), "TokenHub API Key 不能用于实时接口");
+        assert!(
+            !tokenhub.credentials_ready(),
+            "TokenHub API Key 不能用于实时接口"
+        );
         assert_eq!(tokenhub.tencent.api_key, "sk-tokenhub");
         assert_eq!(tokenhub.tencent.model, "hy-asr-3.0");
-        assert_eq!(tokenhub.tencent.base_url, "https://tokenhub.tencentmaas.com/v1/x");
+        assert_eq!(
+            tokenhub.tencent.base_url,
+            "https://tokenhub.tencentmaas.com/v1/x"
+        );
         let kept = normalize_imported(tokenhub);
         let saved = serde_json::to_string(&kept).unwrap();
-        assert!(saved.contains("sk-tokenhub"), "旧 TokenHub Key 保存时不能丢：{saved}");
+        assert!(
+            saved.contains("sk-tokenhub"),
+            "旧 TokenHub Key 保存时不能丢：{saved}"
+        );
         assert!(saved.contains("hy-asr-3.0"), "旧模型字段也要保留");
 
         let with_creds = Config {
@@ -1453,14 +1467,32 @@ mod tests {
             },
             ..Config::default()
         };
-        assert!(with_creds.credentials_ready(), "三项凭据齐全 + 默认引擎就该算配置完成");
+        assert!(
+            with_creds.credentials_ready(),
+            "三项凭据齐全 + 默认引擎就该算配置完成"
+        );
         for broken in [
-            TencentConfig { app_id: " ".into(), ..with_creds.tencent.clone() },
-            TencentConfig { secret_id: "  ".into(), ..with_creds.tencent.clone() },
-            TencentConfig { secret_key: "".into(), ..with_creds.tencent.clone() },
-            TencentConfig { engine_model_type: "  ".into(), ..with_creds.tencent.clone() },
+            TencentConfig {
+                app_id: " ".into(),
+                ..with_creds.tencent.clone()
+            },
+            TencentConfig {
+                secret_id: "  ".into(),
+                ..with_creds.tencent.clone()
+            },
+            TencentConfig {
+                secret_key: "".into(),
+                ..with_creds.tencent.clone()
+            },
+            TencentConfig {
+                engine_model_type: "  ".into(),
+                ..with_creds.tencent.clone()
+            },
         ] {
-            let cfg = Config { tencent: broken, ..with_creds.clone() };
+            let cfg = Config {
+                tencent: broken,
+                ..with_creds.clone()
+            };
             assert!(!cfg.credentials_ready(), "缺凭据或空引擎都不能算已配置");
         }
     }
@@ -1512,12 +1544,39 @@ mod tests {
         );
     }
 
+    /// 豆包新版实时接口：延迟档位默认 high、三档取官方小写值；老配置没有该字段也要正常读入。
     #[test]
-    fn doubao_endpoint_follows_accuracy_mode() {
-        let mut d = DoubaoConfig::default();
-        assert_eq!(d.endpoint(), DOUBAO_URL_STREAM);
-        d.high_accuracy = true;
-        assert_eq!(d.endpoint(), DOUBAO_URL_NOSTREAM);
+    fn doubao_delay_defaults_to_high_and_serializes_as_lowercase() {
+        let cfg = Config::default();
+        assert_eq!(cfg.doubao.delay, DoubaoDelay::High, "官方默认 high");
+        for (value, text) in [
+            (DoubaoDelay::Low, "low"),
+            (DoubaoDelay::Medium, "medium"),
+            (DoubaoDelay::High, "high"),
+        ] {
+            assert_eq!(value.as_api_str(), text);
+            assert_eq!(
+                serde_json::to_string(&value).unwrap(),
+                format!("\"{text}\"")
+            );
+        }
+        // 老配置里只有旧字段：照样读入，延迟档位落回官方默认 high
+        let old: Config = serde_json::from_str(
+            r#"{"provider":"doubao","doubao":{"api_key":"sk-old","high_accuracy":false,"resource_id":"vol.old"}}"#,
+        )
+        .expect("旧配置必须还能读");
+        assert_eq!(old.doubao.delay, DoubaoDelay::High);
+        assert!(
+            old.credentials_ready(),
+            "新版实时接口只需要 API Key，不再要求旧资源 ID"
+        );
+        let json = serde_json::to_string(&old).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, old, "延迟档位保存后读回不变");
+        assert_eq!(
+            old.doubao.resource_id, "vol.old",
+            "旧资源 ID 原样保留但不参与请求"
+        );
     }
 
     /// 回归（配置读坏 / 被临时锁住时，密钥会被默认值盖掉 —— 再也找不回来）：
@@ -1539,10 +1598,7 @@ mod tests {
         assert!(!first_run, "读失败不算首次运行（界面不该显示成全新安装）");
         assert_eq!(cfg, Config::default(), "读不出来时先用默认值启动");
         let backup = path.with_extension("json.bad");
-        assert!(
-            backup.exists(),
-            "必须留下备份，否则主人的密钥再也找不回来"
-        );
+        assert!(backup.exists(), "必须留下备份，否则主人的密钥再也找不回来");
         assert_eq!(
             std::fs::read_to_string(&backup).unwrap(),
             broken,
@@ -1648,9 +1704,10 @@ mod tests {
     /// 主人报的"输入没进去、剪贴板里也找不到"就是这个默认值造成的。
     #[test]
     fn clipboard_options_default_for_old_configs() {
+        // 旧配置里的 clipboard_fallback（已删除的自动粘贴兜底）要被安静忽略，不能导致解析失败
         let cfg: Config =
-            serde_json::from_str(r#"{"options":{"live_typing":true}}"#).expect("旧配置必须还能读");
-        assert!(cfg.options.clipboard_fallback, "兜底应默认开");
+            serde_json::from_str(r#"{"options":{"live_typing":true,"clipboard_fallback":false}}"#)
+                .expect("旧配置必须还能读");
         assert!(cfg.options.keep_on_clipboard, "留一份应默认开");
     }
 
@@ -1729,9 +1786,21 @@ mod tests {
     /// 接口地址校验：合法 https/wss 放行，缺主机名/协议头/含空白要拦下
     #[test]
     fn endpoint_validation_catches_typos_before_recording() {
-        assert!(valid_endpoint("https://example.com/v1/x", &["http://", "https://"]));
-        assert!(valid_endpoint("  wss://dashscope.aliyuncs.com/api-ws/v1/inference  ", &["ws://", "wss://"]));
-        for bad in ["", "https://", "https:///path", "https:// host/x", "example.com/x"] {
+        assert!(valid_endpoint(
+            "https://example.com/v1/x",
+            &["http://", "https://"]
+        ));
+        assert!(valid_endpoint(
+            "  wss://dashscope.aliyuncs.com/api-ws/v1/inference  ",
+            &["ws://", "wss://"]
+        ));
+        for bad in [
+            "",
+            "https://",
+            "https:///path",
+            "https:// host/x",
+            "example.com/x",
+        ] {
             assert!(
                 !valid_endpoint(bad, &["http://", "https://"]),
                 "非法地址应被拦下：{bad:?}"

@@ -101,17 +101,25 @@ fn read_backup(path: &Path) -> Result<ImportPreview> {
     if raw.get("format").and_then(|v| v.as_str()) != Some(BACKUP_FORMAT) {
         bail!("这不是 BBVoxi 的配置备份文件");
     }
-    let file: BackupFile =
-        serde_json::from_value(raw).context("备份文件内容不完整或格式不对")?;
-    if file.format_version > BACKUP_VERSION {
+    // 版本号必须在反序列化完整 Config 之前检查：未来新版备份里可能有本版不认识的
+    // 枚举值/字段，先解析 config 会报成「内容不完整或格式不对」，误导主人以为备份坏了。
+    let version_num = raw
+        .get("format_version")
+        .and_then(|v| v.as_u64())
+        .context("备份文件缺少有效的 format_version")?;
+    if version_num > BACKUP_VERSION as u64 {
         bail!(
             "备份文件版本较新（v{}），当前软件最高支持 v{}，请先升级软件",
-            file.format_version,
+            version_num,
             BACKUP_VERSION
         );
     }
-    if file.format_version == 0 {
+    if version_num == 0 {
         bail!("备份文件版本无效（0）");
+    }
+    let file: BackupFile = serde_json::from_value(raw).context("备份文件内容不完整或格式不对")?;
+    if file.format_version != version_num as u32 {
+        bail!("备份文件版本号格式不正确");
     }
     let config = crate::config::normalize_imported(file.config);
     crate::hotkey::parse(&config.hotkey).context("备份里的快捷键格式无效，已拒绝导入")?;
@@ -128,10 +136,8 @@ mod tests {
     use super::*;
 
     fn temp_path(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "bbvoxi-backup-test-{}-{name}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("bbvoxi-backup-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir.join(BACKUP_FILE_NAME)
     }
@@ -148,7 +154,7 @@ mod tests {
             doubao: crate::config::DoubaoConfig {
                 api_key: "sk-doubao-test".into(),
                 resource_id: "vol.custom".into(),
-                high_accuracy: false,
+                delay: crate::config::DoubaoDelay::Low,
             },
             tencent: crate::config::TencentConfig {
                 app_id: "1259223000".into(),
@@ -177,7 +183,10 @@ mod tests {
         let cfg = sample_cfg();
         write_backup(&cfg, &path).unwrap();
         let preview = read_backup(&path).unwrap();
-        assert_eq!(preview.config, crate::config::normalize_imported(cfg.clone()));
+        assert_eq!(
+            preview.config,
+            crate::config::normalize_imported(cfg.clone())
+        );
         assert_eq!(preview.hotword_count(), 2);
         assert_eq!(preview.sensitive_count(), 2);
         assert!(preview.has_any_key());
@@ -226,6 +235,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    /// 回归：未来新版备份里即使带了本版不认识的配置字段，也要先报「版本较新」，
+    /// 不能先反序列化 Config 失败而误导成备份损坏。
+    #[test]
+    fn future_backup_reports_version_before_parsing_new_config_fields() {
+        let path = temp_path("future");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let future = serde_json::json!({
+            "format": BACKUP_FORMAT,
+            "format_version": 2,
+            "exported_at": "2027-01-01 00:00:00",
+            "app_version": "2.0.0",
+            "config": {
+                "provider": "some_future_provider",
+                "qwen": {}, "doubao": {}, "tencent": {}, "options": {}
+            }
+        });
+        std::fs::write(&path, future.to_string()).unwrap();
+        let err = read_backup(&path).unwrap_err().to_string();
+        assert!(err.contains("版本较新"), "应先提示升级软件，实际：{err}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     #[test]
     fn imported_old_config_is_migrated_and_trimmed() {
         let path = temp_path("old");
@@ -248,7 +279,10 @@ mod tests {
         std::fs::write(&path, old.to_string()).unwrap();
         let preview = read_backup(&path).unwrap();
         assert_eq!(preview.config.version, 3, "老版本的备份也要按当前版本升级");
-        assert_eq!(preview.config.qwen.model, "qwen-audio-3.1-asr-flash-streaming");
+        assert_eq!(
+            preview.config.qwen.model,
+            "qwen-audio-3.1-asr-flash-streaming"
+        );
         assert_eq!(preview.config.qwen.base_url, "wss://x.test");
         assert_eq!(
             preview.config.tencent.engine_model_type,
@@ -261,14 +295,32 @@ mod tests {
                 && preview.config.tencent.secret_key.is_empty(),
             "旧备份里只有 TokenHub 字段，不能当成腾讯实时凭据"
         );
-        assert_eq!(preview.config.tencent.api_key, "sk-old-tokenhub", "旧 TokenHub Key 必须原样保留");
+        assert_eq!(
+            preview.config.tencent.api_key, "sk-old-tokenhub",
+            "旧 TokenHub Key 必须原样保留"
+        );
         assert_eq!(preview.config.tencent.base_url, "https://t.test");
         assert_eq!(preview.config.tencent.model, "hy-asr-3.0");
-        assert!(!preview.config.options.qwen_history_context_enabled, "旧备份没有新字段时默认关");
+        assert!(
+            !preview.config.options.qwen_history_context_enabled,
+            "旧备份没有新字段时默认关"
+        );
         assert_eq!(preview.config.options.qwen_history_context_count, 3);
-        assert_eq!(preview.config.options.qwen_vad_model, crate::config::QWEN_VAD_NEAR);
+        assert_eq!(
+            preview.config.options.qwen_vad_model,
+            crate::config::QWEN_VAD_NEAR
+        );
         assert!(!preview.config.options.smooth, "旧备份没有平滑字段时默认关");
         assert_eq!(preview.config.options.sound_volume, 200);
+        assert_eq!(
+            preview.config.doubao.delay,
+            crate::config::DoubaoDelay::High,
+            "旧备份没有延迟档位字段时默认 high"
+        );
+        assert_eq!(
+            preview.config.doubao.resource_id,
+            crate::config::DOUBAO_RESOURCE
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

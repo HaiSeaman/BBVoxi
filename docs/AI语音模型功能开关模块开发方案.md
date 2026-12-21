@@ -3,7 +3,7 @@
 > 目标：把三家语音识别服务**官方真实支持**的可调功能，做成软件里看得见、拨得动、拨了真生效的开关；
 > 同时把现在那些「拨了也不接线」的假开关修掉。
 >
-> 核对时间：2026-12-15。官方文档随时会变，所有结论都标了来源链接（见文末）。
+> 核对时间：2026-12-15；最新增补：2026-12-21（v1.7.1，见 §十九）。官方文档随时会变，所有结论都标了来源链接（见文末）。
 >
 > **状态：已实施，随 v1.5.0（2026-12-15）发布。** 实施结果与偏差记录见 §5.4 与 §7 的说明；
 > 实际测试为 258 条通过 / 0 失败 / 8 条标 `ignore` 的手动用例。
@@ -49,7 +49,9 @@
 > 本轮只改悬浮条 HUD（`src/overlay.rs`：去麦克风图标、紧凑粉彩波形+计时、固定区域、物理像素对齐、Esc 0.18s 淡出）、主界面自适应布局/表单对齐/彩虹控件（`src/ui.rs`）、标签输入框自绘换行（`src/tag_input.rs`）。
 > 详见 [悬浮条与界面视觉优化实现报告-v1.6.4.md](./悬浮条与界面视觉优化实现报告-v1.6.4.md) 与 [RELEASE_v1.6.4.md](./RELEASE_v1.6.4.md)；测试为 **349 条通过 / 0 失败 / 8 ignored**。
 >
-> **v1.7.0（2026-12-21）重要变更（当前实现以此为准）**：腾讯云已从 TokenHub 同步接口**改回官方实时 WebSocket Hy-ASR**（AppID+SecretID+SecretKey、HMAC-SHA1、`engine_model_type=Hy-ASR`；旧名 `hy-asr-3.0`/`Hy-ASR-3.0-preview` 自动归一，修复实机 4001 报错）；面板固定显示 Hy-ASR，旧 TokenHub 字段仅保留配置不参与识别。豆包热词改到 `request.corpus.context`、语言改到 `audio.language`，并修复同帧定稿+尾巴/尾巴撤回/英文空格。千问新增「上下文提示词」开关（默认关，`message` 仅生效，`streaming` 置灰，取最近 N 条默认 3/范围 1~5，最近 N 条已确认 `input_text` 上下文、每条 ≤400 字符末尾截断、识别中定稿用 `continue-task` 更新）、「拾音模式」下拉（默认 `near_meeting_16k`/可选 `far_field_meeting_16k` → `vad_model`，仅 3.1 模型发送）；现有「实时输入」映射 message `intermediate_result_enabled`、「口语顺滑」映射 message `disfluency_removal_enabled`（默认改 false，仅最终结果生效）；中间结果按 `sentence_id` 整句替换。测试 **396 通过 / 0 失败 / 9 ignored**；现行字段、能力、迁移与官方依据详见文末 **§十八** 与 [RELEASE_v1.7.0.md](./RELEASE_v1.7.0.md)、[实现报告](./语音识别实时流式与千问上下文升级实现报告-v1.7.0.md)。本文 §十二、§十三、§十七保留为对应历史版本快照。
+> **v1.7.0（2026-12-21）重要变更（当时实现）**：腾讯云已从 TokenHub 同步接口**改回官方实时 WebSocket Hy-ASR**（AppID+SecretID+SecretKey、HMAC-SHA1、`engine_model_type=Hy-ASR`；旧名 `hy-asr-3.0`/`Hy-ASR-3.0-preview` 自动归一，修复实机 4001 报错）；面板固定显示 Hy-ASR，旧 TokenHub 字段仅保留配置不参与识别。豆包热词改到 `request.corpus.context`、语言改到 `audio.language`，并修复同帧定稿+尾巴/尾巴撤回/英文空格。千问新增「上下文提示词」开关（默认关，`message` 仅生效，`streaming` 置灰，取最近 N 条默认 3/范围 1~5，最近 N 条已确认 `input_text` 上下文、每条 ≤400 字符末尾截断、识别中定稿用 `continue-task` 更新）、「拾音模式」下拉（默认 `near_meeting_16k`/可选 `far_field_meeting_16k` → `vad_model`，仅 3.1 模型发送）；现有「实时输入」映射 message `intermediate_result_enabled`、「口语顺滑」映射 message `disfluency_removal_enabled`（默认改 false，仅最终结果生效）；中间结果按 `sentence_id` 整句替换。测试 **396 通过 / 0 失败 / 9 ignored**；现行字段、能力、迁移与官方依据详见文末 **§十八** 与 [RELEASE_v1.7.0.md](./RELEASE_v1.7.0.md)、[实现报告](./语音识别实时流式与千问上下文升级实现报告-v1.7.0.md)。本文 §十二、§十三、§十七保留为对应历史版本快照。
+>
+> **v1.7.1（2026-12-21）重要变更（当前实现以此为准）**：豆包整体升级到官方推荐的新版实时 JSON 事件接口 `wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime`（模型 `seed-asr-realtime-2.0`、只带 `X-Api-Key`）；新增 `DoubaoDelay {Low,Medium,High}` 映射 `session.audio.input.transcription.delay`（默认 high，识别选项页豆包专属区下拉）；热词改为 `transcription.keywords` 字符串数组、扩展参数移到会话顶层 `extension.request`（敏感词为对象），旧 `bigmodel_async/nostream` 与 `resource_id`（仅兼容保留不发送）、手选语言已移除；`Transcript` 改按句号保存以支持前后句乱序定稿，`error` 就绪后改 `Warning` 继续。腾讯握手新增 `needvad=1`、界面按实际引擎显示（默认 `Hy-ASR（混元 Hy ASR 3.0）`）。千问 3.1 streaming 放开官方确认支持的 `input.context`/`continue-task`，非 3.1 模型下拾音/方言/上下文全部置灰说明。设置页签四→三（语音服务/识别选项/通用）：原悬浮条设置全部搬到通用页顶部，识别选项页上半部分为共用开关、下半部分按服务商显示豆包/千问/腾讯专属区。删除 `clipboard_fallback` 字段、开关及 `typer`/`injector` 自动粘贴代码，只保留默认开启的「结果总留一份到剪贴板」。悬浮条先隐藏创建并设置圆角/DWM/不抢焦点（DPI×界面缩放）后再显示，修复启动白/半透明闪层。另完成全仓审查修复（慢网队列、热键、Esc、音频采样格式、标签粘贴、密钥显示、导入拦截、更新资产匹配、备份版本校验等）。测试 **399 通过 / 0 失败 / 8 ignored**，clippy 零警告，配置版本仍为 3；直接依赖 21→20（移除未再使用的直接 `flate2`，无新增包）。现行细节见文末 **§十九** 与 [RELEASE_v1.7.1.md](./RELEASE_v1.7.1.md)、[实现报告](./豆包实时接口升级与界面设置整理实现报告-v1.7.1.md)；§十八保留为 v1.7.0 当时快照。
 
 ---
 
@@ -57,7 +59,7 @@
 
 > ⚠️ **以下三条是 v1.5.0 当时对腾讯实时接口的核对结论**；v1.5.2～v1.6.7 曾改为 TokenHub 同步接口
 > （那一时期官方参数表不再提供标点 / 语气词 / 数字转换 / 语言 / 热词参数，相关开关统一灰显禁用），
-> **v1.7.0 起腾讯已改回实时 WebSocket Hy-ASR**（固定引擎 `Hy-ASR`），现行腾讯行为以 §十八为准。
+> **v1.7.0 起腾讯已改回实时 WebSocket Hy-ASR**（默认引擎 `Hy-ASR`，v1.7.1 起握手加 `needvad=1`），现行行为以 **§十九** 为准（§十八为 v1.7.0 快照）。
 
 1. **「自动添加标点」不是三家都能关（v1.5.0 实时接口结论）。**
    - 豆包：`enable_punc` 可以真正开关。
@@ -84,24 +86,24 @@
 
 ## 二、软件现状：代码与可调功能盘点
 
-### 2.1 软件整体模块（21 个源文件，一句话一个）
+### 2.1 软件整体模块（23 个源文件，一句话一个；下表为早期版本快照，v1.7.1 现行模块说明见 §十九）
 
 | 模块 | 文件 | 一句话职责 |
 |---|---|---|
 | 程序入口 | `main.rs` | 加载配置、开托盘、建设置窗、接收快捷键事件、拉起会话 |
 | 录音会话 | `session.rs` | 一次"按住说话"的完整流程：开麦 → 连服务 → 边发边收 → 收尾打字/对账 |
 | 麦克风 | `audio.rs` | 枚举设备、按选定设备采集 16k/16bit 单声道 PCM；**v1.6.0 起** 同时输出 RMS 音量原子值供悬浮条波形 |
-| 识别统一层 | `asr/mod.rs` | 识别抽象与结果累积（定稿/中间结果/去重/`TextAndPartial`/英文边界空格）；**v1.7.0 起三家统一走 WebSocket 实时流** |
+| 识别统一层 | `asr/mod.rs` | 识别抽象与结果累积（v1.7.1 起按句号 `BTreeMap` 保存定稿/临时、支持乱序定稿；`Parsed::Warning`；英文边界空格已含引号/括号/百分号/重音）；三家统一走 WebSocket 实时流 |
 | 千问 | `asr/qwen.rs` | 千问 `run-task` 帧与结果解析 |
-| 豆包 | `asr/doubao.rs` | 豆包二进制协议、gzip、整段快照解析 |
+| 豆包 | `asr/doubao.rs` | **v1.7.1 起**：官方新版实时 JSON 事件接口（`session.create`、`input_audio_buffer.append`、`session.close`；`transcription.delay/keywords`、`turn_detection`、顶层 `extension.request`；`session.created`/`partial`/`completed`/`error`/`session.closed` 解析）；旧二进制协议为历史 |
 | 腾讯 | `asr/tencent.rs` | **v1.7.0 起**：实时 Hy-ASR WebSocket（AppID+SecretID+SecretKey、HMAC-SHA1、PCM、Hy-ASR 引擎、热词与结果解析）；v1.5.2～v1.6.7 的 TokenHub 同步实现为历史 |
-| 实时打字 | `typer.rs` | 边识别边写、被修正时回退重打、失败改走粘贴；**v1.6.0 起** 取消录音时退格撤回预览文字 |
-| 文字注入 | `injector.rs` | 用 `SendInput` 往目标窗口发按键（含中文 Unicode 注入）|
-| 剪贴板 | `clipboard.rs` | 读写剪贴板、粘贴兜底、留一份结果 |
+| 实时打字 | `typer.rs` | 边识别边写、被修正时回退重打；**v1.7.1 起** 删除自动剪贴板粘贴兜底，注入失败只记录原因由会话把完整结果留到剪贴板供手动粘贴；取消录音时退格撤回预览文字 |
+| 文字注入 | `injector.rs` | 用 `SendInput` 往目标窗口发按键（含中文 Unicode 注入、Win 补发）；**v1.7.1 起** 不再包含 `Ctrl+V` 自动粘贴 |
+| 剪贴板 | `clipboard.rs` | 读写剪贴板与回读校验，供「结果总留一份到剪贴板」/失败交付使用（v1.7.1 起无自动粘贴兜底） |
 | 全局快捷键 | `hotkey.rs` | 低级键盘钩子、按住/松开识别、改键捕捉；**v1.6.0 起** 录音中 Esc 取消 |
 | 悬浮录音条 | `overlay.rs` | **v1.6.0 新增**：录音中屏幕底部圆角彩虹波形 + 大号等宽计时、拖动记住位置、锁定穿透、三档大小；同进程 deferred 视口、Win32 圆角窗口区域、不抢焦点；**v1.6.1** 留白对称重做、计时彩虹色、三档尺寸重排 |
 | 提示音 | `sound.rs` | **v1.6.1 新增**：运行时长弦波合成提示音（开始录音「咚」G5 / 识别出文字「叮」G6）、0~200% 音量分档缓存、`PlaySoundW` 异步播放；与模型无关 |
-| 设置界面 | `ui.rs` | 四个页签（语音服务 / 识别选项 / 通用 / 悬浮条，v1.6.3 起）、所有开关、键帽式快捷键、状态条、"测试识别"；「极光青春」深/浅配色；顶部统计/状态胶囊、个人词典下方识别历史；**v1.7.0** 腾讯固定引擎 Hy-ASR、千问上下文提示词/拾音模式等 |
+| 设置界面 | `ui.rs` | **v1.7.1 起三个页签**（语音服务 / 识别选项 / 通用；原悬浮条设置并入通用页顶部，识别选项按共用/服务商专属分区）；所有开关、键帽式快捷键、状态条、"测试识别"；「极光青春」深/浅配色；顶部统计/状态胶囊、个人词典下方识别历史；豆包延迟下拉/腾讯实际引擎显示/千问特性置灰/密钥独立显示/导入拦截/更新弹窗保存并重启等 |
 | 使用统计 | `stats.rs` | **v1.6.2 新增**：累计录音毫秒 / 识别条数 / 识别字数，`stats.json` 加载与原子写盘（与模型无关） |
 | 识别历史 | `history.rs` | **v1.6.2 新增**：最多 500 条识别记录（时间/耗时/文字），`history.json` 加载与原子写盘、记录/清空写锁、时间与耗时格式化（与模型无关） |
 | 公共存储 | `storage.rs` | **v1.6.2 新增**：数据目录 `%APPDATA%\BBVoxi` 与原子写盘工具，配置 / 统计 / 历史 / 日志共用 |
@@ -918,9 +920,9 @@ HMAC-SHA1 签名；而 **腾讯云 TokenHub 大模型服务平台**的语音识�
 
 ---
 
-## 十八、v1.7.0 补充：腾讯实时 Hy-ASR、千问上下文/拾音模式与豆包修复（2026-12-21，当前实现）
+## 十八、v1.7.0 当时实现：腾讯实时 Hy-ASR、千问上下文/拾音模式与豆包旧接口修复（2026-12-21；v1.7.1 已被 §十九 取代）
 
-> 本节是 v1.7.0 的现行实现依据；本文更早的 §一～§十七 是当时版本的设计/核对快照（尤其 v1.5.2～v1.6.7 的腾讯 TokenHub 同步实现已不再适用）。详细测试、官方文档引用与改动文件见 [实现报告](./语音识别实时流式与千问上下文升级实现报告-v1.7.0.md)。
+> 本节保留为 v1.7.0 的历史快照；**v1.7.1 起豆包改走新版实时 JSON 事件接口（不再使用 `bigmodel_async/nostream` / `corpus.context` / `audio.language`）、千问放开了 3.1 streaming 上下文、腾讯新增 `needvad=1` 且界面三页签/剪贴板开关/悬浮条均已变化**，现行实现以文末 §十九为准。详细测试、官方文档引用与改动文件见 [实现报告](./语音识别实时流式与千问上下文升级实现报告-v1.7.0.md)。
 
 ### 18.1 三家现行端点、鉴权与默认模型
 
@@ -980,3 +982,154 @@ HMAC-SHA1 签名；而 **腾讯云 TokenHub 大模型服务平台**的语音识�
 - 测试：**396 通过 / 0 失败 / 9 ignored**（覆盖腾讯签名/URL/解析、豆包字段/快照/尾巴、千问上下文/continue-task/拾音模式/实时输入/口语顺滑/句级替换、配置默认与归一/备份往返、界面布局）；`cargo clippy --all-targets -- -D warnings` 零警告；`cargo build --release` 成功。
 - 版本与产物：`Cargo.toml`/`Cargo.lock` `1.7.0`；直接依赖 21 个（新增直接依赖 `ring`、`percent-encoding`，无新增传递包）；`dist\BBVoxi-1.7.0.exe`，9,241,088 字节，SHA-256 `32b4ae14ba911e7a829d7b67c7166adc2e512a819d619d50685e7e81c20045a5`。
 - 未用维护者真实密钥在线调用，未做真机 GUI/麦克风人工验收；腾讯修复后需用户点「测试识别（5 秒）」实机确认（见 [RELEASE_v1.7.0.md](./RELEASE_v1.7.0.md)）。
+
+---
+
+## 十九、v1.7.1 补充：豆包新版实时接口、设置分区与全仓修复（2026-12-21，当前实现）
+
+> 本节是 v1.7.1 的现行实现依据；§一～§十八均为历史版本快照。完整官方核对、逐项实现与测试记录见 [实现报告](./豆包实时接口升级与界面设置整理实现报告-v1.7.1.md) 与 [RELEASE_v1.7.1.md](./RELEASE_v1.7.1.md)。
+
+### 19.1 三家现行端点、鉴权与默认模型
+
+| 服务商 | 端点/路径 | 鉴权 | 默认模型/引擎 | v1.7.1 状态 |
+|---|---|---|---|---|
+| 千问（阿里云百炼） | `wss://dashscope.aliyuncs.com/api-ws/v1/inference`（可改，只认 `wss://`） | `Authorization: Bearer <API Key>` | `qwen-audio-3.1-asr-flash-streaming`；可选 `qwen-audio-3.1-asr-flash-message` 或自定义 | 3.1 streaming 与 message 都支持 `input.context` / `continue-task`；旧 3.0 的拾音/方言/上下文灰显说明 |
+| 豆包（火山引擎） | `wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime` | `X-Api-Key`（只此一个头） | 固定 `seed-asr-realtime-2.0`（模型在 `session.audio.input.transcription.model`） | **v1.7.1 从旧二进制 `bigmodel_async/nostream` 整体升级**；延迟档位 low/medium/high（默认 high） |
+| 腾讯云（实时语音识别） | `wss://asr.cloud.tencent.com/asr/v2/<AppID>?...` | AppID + SecretID + SecretKey；HMAC-SHA1 | 默认 **`Hy-ASR`**（对应混元 Hy ASR 3.0）；旧自定义引擎保留时如实显示/发送 | v1.7.1 新增 `needvad=1`；界面按实际引擎显示 |
+
+三家统一 `AsrClient → WsConn → Backend` 实时链路。
+
+### 19.2 豆包新版协议现行字段（`src/asr/doubao.rs`）
+
+**会话创建事件** `session.create`：
+
+```json
+{
+  "type": "session.create",
+  "event_id": "evt_随机UUID",
+  "session": {
+    "id": "随机UUID",
+    "type": "transcription",
+    "audio": {
+      "input": {
+        "format": {"type": "pcm", "rate": 16000},
+        "transcription": {"model": "seed-asr-realtime-2.0", "delay": "high", "keywords": ["热词"]},
+        "turn_detection": {"type": "server_vad", "silence_duration_ms": 800}
+      }
+    }
+  },
+  "extension": {
+    "request": {
+      "enable_itn": true,
+      "enable_punc": true,
+      "enable_ddc": false,
+      "output_zh_variant": "traditional | tw | hk（简体不发）",
+      "enable_accelerate_text": true,
+      "accelerate_score": 10,
+      "sensitive_words_filter": {"system_reserved_filter": false, "filter_with_signed": ["敏感词"]}
+    }
+  }
+}
+```
+
+- `delay` 必显式发送 `cfg.delay.as_api_str()`（`low`/`medium`/`high`，默认 `high`）；`keywords` 仅「热词增强」开启且词表非空时发送；`enable_accelerate_text`/`accelerate_score` 仅首字加速开启时发送；`sensitive_words_filter` 仅非空时发送，且为新版对象格式。
+- `silence_duration_ms`：0→官方默认 800ms；其余夹 100–5000。
+
+**收发流程**：
+
+1. 连接后发 `session.create`；`Doubao.ready=false`，收到 `session.created` 才 `true`；`Backend::ready()` 用它阻止提前发音频。
+2. 每 100ms PCM（`i16` 小端，16k 单声道）一帧 → Base64 → `{"type":"input_audio_buffer.append","event_id":"evt_<uuid>","audio":"..."}` 文本帧；空 PCM 不发。
+3. 结束发 `{"type":"session.close","event_id":"evt_<uuid>"}`；继续收包直到 `session.closed` 才 `Parsed::Finished`。
+
+**下行事件**：
+
+| 事件 | 处理 |
+|---|---|
+| `session.created` | `ready=true`；记录 session id 日志；Ignored |
+| `input_audio_buffer.speech_started` | 用 `item_id` 登记句序（`sentence_id`） |
+| `conversation.item.added` | 用 `item["id"]` 登记句序 |
+| `...transcription.partial` | `partial_transcript`（trim）→ `Parsed::Text{Partial, id}`；同一句整句覆盖 |
+| `...transcription.completed` | `transcript`（trim）→ `Parsed::Text{Final, id}`；同号修订替换，不置 `done` |
+| `session.closed` | `closed=true, finished=true` → `Parsed::Finished` |
+| `error` | 未就绪时致命 `Parsed::Error("豆包创建会话被拒绝…")`；就绪后 `Parsed::Warning`（日志+保留 `last_error`，会话继续） |
+| `session.failed` | 致命 `Parsed::Error("豆包会话失败…")` |
+| 其他事件 | Ignored |
+| 二进制帧 / 非法 JSON | `Parsed::Error`（明确报错，不静默吞） |
+| 未收到 `session.closed` 的正常关闭 / 异常关闭码 | `Parsed::Error`（异常关闭码带原因）；已收到 `session.closed` 后正常关闭仍 Finished |
+
+**错误文案格式**：`format_error` 拼接错误类别（`invalid_request_error` / `server_error` 等）、`code`、`message`、`param`（如有）。
+
+**`Transcript` 现行结构（`src/asr/mod.rs`）**：
+
+- `finals: BTreeMap<i64, String>`、`partials: BTreeMap<i64, String>`、`legacy_final`/`legacy_partial`；对外仍暴露 `final_text`/`partial_text`/`done`/`last_error`。
+- `display_text()`：按句号升序，每句有定稿显示定稿，否则显示该句临时结果；最后接无编号 legacy 文本；`append_piece()` 负责英文/中文边界空格。
+- `take_result()` = `display_text().trim()`。
+- 迟到临时结果（该句已定稿）丢弃；重复同号定稿/修订原地替换；旧编号修订也原地更新（不再整句丢弃旧号修订）；无编号保持旧行为。
+- `Parsed::Warning(e)`：只设 `last_error`、不置 `done`；会话结束若存在警告会作为提示显示。
+
+**豆包配置字段**：
+
+| 字段 | 类型/默认 | 说明 |
+|---|---|---|
+| `api_key` | `String` / 空 | 只此必填；`credentials_ready()` 只检查非空 |
+| `resource_id` | `String` / `volc.seedasr.sauc.duration` | 旧版二进制资源 ID，仅兼容旧配置/旧备份保留；不发送、不显示 |
+| `delay` | `DoubaoDelay` / `High` | `Low / Medium / High`，serde lowercase；对应 `transcription.delay` |
+| 旧 `high_accuracy` | 已删除 | 旧配置字段被 serde 忽略 |
+| `Options.language` / `LANGUAGES` | 已删除 | 新版自动识别中文、汉语方言与英语；UI 不再提供手选 |
+
+### 19.3 腾讯/千问现行变化
+
+**腾讯（`src/asr/tencent.rs`、`src/ui.rs`）**：
+
+- 握手参数新增 `needvad=1`（参与字典序签名），其余不变（`engine_model_type、expired、nonce、secretid、timestamp、voice_format=1、voice_id、[hotword_list]`）。
+- 默认引擎仍归一为 `Hy-ASR`；`canonical_tencent_engine()` 对 `hy-asr-3.0`/旧预览名归一，其他名字保留。
+- 界面引擎栏按实际值显示：默认（空或 `Hy-ASR`）显示 `Hy-ASR（混元 Hy ASR 3.0）`；其他（如 `16k_zh_en`）显示 `xxx（非默认，实际发送此引擎）` 并提示可在配置中改回 `Hy-ASR`。
+
+**千问（`src/asr/qwen.rs`、`src/config.rs`、`src/ui.rs`）**：
+
+- `qwen_model_supports_context(model) = qwen_model_is_message(model) || qwen_model_is_31(model)`；`qwen_model_is_31(model) = model.contains("3.1")`。
+- 3.1 streaming 与 message：`qwen_history_context_enabled` 开启时 `run-task` 带 `payload.input.context`，识别中定稿用 `continue-task` 更新；`vad_model`、`keep_dialect` 仅 3.1 系列发送；`intermediate_result_enabled`/`disfluency_removal_enabled` 仍仅 message 发送。
+- 3.0/自定义旧模型：上下文提示词、拾音模式、保留方言说法均置灰并写明原因，后端不发送。
+- 敏感词 `special_word_filter` 仍仅非 message 模型；界面超过 32 个时提示只使用前 32 个。
+
+### 19.4 设置界面现行布局（`src/ui.rs`）
+
+- `Tab::ALL = [Service, Options, General]`（三页签；`Tab::Overlay` 已删除）。
+- **语音服务**：服务商下拉、凭据（千问/豆包仅 API Key；腾讯 AppID/SecretID/SecretKey+实际引擎只读）、个人词典、识别历史。
+- **识别选项**：
+  - 上半部分共用：实时输入、结果总留一份到剪贴板、自动添加标点、口语顺滑、热词增强；
+  - 下半部分 `provider_specific_options`：
+    - 豆包：延迟档位、数字转书面格式、停顿断句、输出繁体、首字加速、敏感词；
+    - 千问：停顿断句、拾音模式、保留方言说法、敏感词、上下文提示词（含取最近 N 条）；
+    - 腾讯：说明文字（无专属可调项）；
+  - 底部：配置备份导出/导入。
+- **通用**：顶部 `overlay_section`（录音悬浮条开关、大小三档、固定位置、位置说明/恢复默认位置、Esc 提示）→ 快捷键 → 麦克风 → 提示音 → 开机自启 → 主题。
+- 敏感词输入框组字取消条件：仅 `Tab::Options` 且（豆包或千问非 message）显示时保留组字；其他情况取消组字。
+- 界面修复：`shown_key: Option<String>` 单字段明文、切服务商/导入/放弃复位；`begin_import_config()` 有未保存改动时拦下；更新弹窗有未保存时显示「保存并重启」；腾讯实际引擎显示；千问敏感词超 32 提示。
+
+### 19.5 剪贴板开关、悬浮条与其它全仓修复
+
+- **剪贴板**：删除 `Options.clipboard_fallback`、界面「剪贴板粘贴兜底」、`LiveTyper` 的 `paste_fallback`/`with_paste_fallback`/`paste_via_clipboard`/`tail_after_units`/`paste` 与 `injector::paste/paste_events`；保留 `keep_on_clipboard`（默认开）与失败时完整结果进剪贴板（`hand_off_suffix`），用户手动 Ctrl+V。旧配置 `clipboard_fallback` 被忽略。
+- **悬浮条（`src/overlay.rs`）**：
+  - 根因：延迟创建的子视口直接显示，圆角区域/DWM 透明首次 paint 才设置，启动瞬间偶发原生矩形底色露出。
+  - 修复：`frame()` 中 `prepared = sync_window_style(...)`，`ViewportBuilder::with_visible(prepared.is_some())`；首次隐藏创建，下一帧找到隐藏 HWND 设置样式/圆角/`DwmEnableBlurBehindWindow` 后再显示；未就绪 1 秒内 `ctx.request_repaint()` 加速；`window_pixels_per_point()` + `overlay_ppp(native,fallback,zoom)` 计入显示器 DPI × egui `zoom_factor()`；`revealed`/`restore_style_after_reveal` 在显示后下一帧补回被 winit `set_visible(true)` 重写的 `GWL_EXSTYLE`。
+  - `Cargo.toml` windows 特性新增 `Win32_UI_HiDpi`；单测 `overlay_region_ppp_includes_monitor_scale_and_ui_zoom`。
+- **会话/热键/音频**：
+  - `wait_for_foreign_foreground()` 移到开麦/连接前；
+  - 采集队列 160 帧；`DRAIN_BUDGET=20s`，按 `DRAIN_FRAME_PACE=100ms` 节奏补发全部缓冲；
+  - `owns_win_in_system(pending,session,replayed_win)`（不含 `replayed_vk`）；`prefer_physical_on_modifier_down()`；
+  - `client.close()` 后 `drain_pending_commands()` 取消；成功收尾的空闲状态更新移到 `discard_tail_commands()` 后；
+  - `audio.rs` 新增 F64/I8/I24/I64/U8/U24/U32/U64 转 f32 与单测；
+  - 英文 `needs_latin_space()` 增补引号/括号/百分号/重音拉丁字符。
+- **标签/更新/备份**：
+  - `tag_input.rs` 含分隔符粘贴：规范换行转逗号、补收尾逗号，交给 TextEdit 插入后统一拆分；IME 组字时收到该粘贴先取消组字；
+  - `update.rs` `parse_release` 优先精确匹配 `BBVoxi-<version>.exe`（忽略大小写），单 exe 兼容旧名，多 exe 不匹配报错；
+  - `backup.rs` 先校验 `format_version` 再反序列化 Config。
+- **清理**：删除 `flate2` 直接依赖（仍由 eframe→image→png 传递引入）、`Parsed::TextAndPartial`、`CommonFeature::Itn`、`Tab::Overlay`、旧自动粘贴代码/测试与陈旧注释。
+
+### 19.6 测试与产物（v1.7.1）
+
+- `cargo fmt --check` 通过；`cargo test` **399 passed / 0 failed / 8 ignored**；`cargo clippy --all-targets -- -D warnings` 零警告；`cargo build --release` 成功（Rust 1.97.1）。
+- `Cargo.toml`/`Cargo.lock` 版本 `1.7.1`，配置版本仍 `3`；直接依赖 `21 → 20`（移除未使用的 `flate2`，无新增包）。
+- 产物 `dist\BBVoxi-1.7.1.exe`，**9,287,680 字节**，SHA-256 `9b19a0f394dbb78ad772491105825052b8c23f0e78f823d5229ca6bbf859994e`。
+- 未使用维护者真实密钥在线调用，未做真机 GUI/麦克风人工验收；豆包新接口需账号开通新版实时语音识别 2.0，悬浮条防闪观感需主人实机确认。

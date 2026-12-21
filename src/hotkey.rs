@@ -587,7 +587,9 @@ fn spawn_replay_worker() {
         .spawn(move || replay_worker(rx))
     {
         // 补发线程起不来只影响"Win 键还账"，钩子本身照常工作 —— 记日志即可
-        crate::log::log(format!("Win 键补发线程启动失败（按 Win 可能打不开开始菜单）：{e}"));
+        crate::log::log(format!(
+            "Win 键补发线程启动失败（按 Win 可能打不开开始菜单）：{e}"
+        ));
     }
 }
 
@@ -701,17 +703,30 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
     let paused = ctx.paused.load(Ordering::Relaxed);
     let tracked = apply_mods(read_mods(ctx), vk, down);
     let mods = if down && !paused {
+        let hk = current();
         let mut physical = apply_mods(query_mods(), vk, down);
         // 被我们接管并吞掉的 Win 不会进入系统的实时按键状态，查询不到；
         // 这时要保留钩子自己的记账，否则「先 Win 后 Ctrl」会被校准坏。
-        if ctx.pending_win.load(Ordering::Relaxed) != 0
-            || ctx.session_win.load(Ordering::Relaxed) != 0
-            || ctx.replayed_win.load(Ordering::Relaxed) != 0
-            || ctx.replayed_vk.load(Ordering::Relaxed) != 0
-        {
+        // 只看真正还按着的 Win（待补发 / 已收编 / 已补发且未松开）；
+        // replayed_vk 是 Win+X 里那个普通主键，不代表 Win 还按着，不能把物理 Win 补成真。
+        if owns_win_in_system(
+            ctx.pending_win.load(Ordering::Relaxed),
+            ctx.session_win.load(Ordering::Relaxed),
+            ctx.replayed_win.load(Ordering::Relaxed),
+        ) {
             physical.win = true;
         }
-        reconcile_mods(current(), tracked, physical)
+        let mut resolved = reconcile_mods(hk, tracked, physical);
+        if prefer_physical_on_modifier_down(
+            hk,
+            tracked,
+            physical,
+            vk,
+            ctx.armed.load(Ordering::Relaxed),
+        ) {
+            resolved = physical;
+        }
+        resolved
     } else {
         tracked
     };
@@ -798,10 +813,14 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             && REPLAY_PENDING.load(Ordering::Acquire);
         ctx.armed.store(decision.armed, Ordering::Relaxed);
         ctx.held_vk.store(decision.held_vk, Ordering::Relaxed);
-        ctx.pending_win.store(decision.pending_win, Ordering::Relaxed);
-        ctx.session_win.store(decision.session_win, Ordering::Relaxed);
-        ctx.replayed_win.store(decision.replayed_win, Ordering::Relaxed);
-        ctx.replayed_vk.store(decision.replayed_vk, Ordering::Relaxed);
+        ctx.pending_win
+            .store(decision.pending_win, Ordering::Relaxed);
+        ctx.session_win
+            .store(decision.session_win, Ordering::Relaxed);
+        ctx.replayed_win
+            .store(decision.replayed_win, Ordering::Relaxed);
+        ctx.replayed_vk
+            .store(decision.replayed_vk, Ordering::Relaxed);
 
         // 还账：Win 的按下被我们接管了，主人真正想干的那件事交给**补发线程**去做
         // （见 `ReplayJob` 与 `replay_worker`）。
@@ -824,16 +843,14 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             }
         }
         let swallow_replayed_release = if releasing_injected {
-            REPLAY_TX
-                .get()
-                .is_some_and(|tx| {
-                    tx.send(ReplayJob::ReleaseKey {
-                        vk,
-                        scan: kb.scanCode as u16,
-                        extended: kb.flags.0 & LLKHF_EXTENDED != 0,
-                    })
-                    .is_ok()
+            REPLAY_TX.get().is_some_and(|tx| {
+                tx.send(ReplayJob::ReleaseKey {
+                    vk,
+                    scan: kb.scanCode as u16,
+                    extended: kb.flags.0 & LLKHF_EXTENDED != 0,
                 })
+                .is_ok()
+            })
         } else {
             false
         };
@@ -975,6 +992,30 @@ fn reconcile_mods(hk: Hotkey, tracked: Mods, physical: Mods) -> Mods {
     } else {
         physical
     }
+}
+
+/// 系统里是否还有被本程序接管、尚未松开的 Win（用于判断要不要用钩子记账补物理状态）。
+fn owns_win_in_system(pending_win: u32, session_win: u32, replayed_win: u32) -> bool {
+    pending_win != 0 || session_win != 0 || replayed_win != 0
+}
+
+/// 锁屏 / UAC / 切桌面可能让钩子漏收某个修饰键的松开：比如 Win 记账一直卡在“按着”，
+/// 解锁后单按 Ctrl，`tracked` 恰好等于 Ctrl+Win，校准旧逻辑就直接当成快捷键触发。
+///
+/// 返回 true 的条件故意收得很窄：还没进入按住状态、此刻按下的是非 Win 修饰键、
+/// 钩子记账会凑成整个快捷键、但系统实时状态凑不齐 —— 此时采用系统实时状态。
+/// 按 Win 作为第二个键凑 Ctrl+Win 的情况不走这条路（Win 被我们吞掉，实时查询本来就可能看不到）。
+fn prefer_physical_on_modifier_down(
+    hk: Hotkey,
+    tracked: Mods,
+    physical: Mods,
+    vk: u32,
+    armed: bool,
+) -> bool {
+    if armed || classify_modifier(vk).is_none() || classify_modifier(vk) == Some(ModKind::Win) {
+        return false;
+    }
+    mods_match(hk, tracked) && !mods_match(hk, physical)
 }
 
 /// 当前按住的修饰键
@@ -1135,7 +1176,11 @@ pub fn decide(hk: Hotkey, mods: Mods, vk: u32, down: bool, hold: Hold) -> Decisi
             };
             return Decision {
                 // 长按时系统会重复发 keydown，不能重复触发
-                trigger: if hold.armed { None } else { Some(Trigger::Start) },
+                trigger: if hold.armed {
+                    None
+                } else {
+                    Some(Trigger::Start)
+                },
                 swallow: true,
                 armed: true,
                 // 纯修饰键组合（Ctrl+Win）下，两个修饰键都会发长按自动重复：
@@ -1510,7 +1555,11 @@ mod tests {
     /// 这条用例把"该补什么"钉死，剩下的交给线程池。
     #[test]
     fn replay_jobs_are_built_from_the_decision() {
-        assert_eq!(replay_job(Replay::None, 0x45, 0, 0x12), None, "不用补就什么都不发");
+        assert_eq!(
+            replay_job(Replay::None, 0x45, 0, 0x12),
+            None,
+            "不用补就什么都不发"
+        );
         assert_eq!(
             replay_job(Replay::WinPress(0x5B), 0x5B, 0, 0),
             Some(ReplayJob::WinPress { win: 0x5B }),
@@ -1665,7 +1714,10 @@ mod tests {
         // 松开 Win：结束录音，吞掉 Win 的 keyup，且不补发
         let stop = decide(hk, CTRL, 0x5B, false, next(repeat));
         assert_eq!(stop.trigger, Some(Trigger::Stop));
-        assert!(stop.swallow, "Win 的 keydown 吞了，keyup 也得吞，否则会弹开始菜单");
+        assert!(
+            stop.swallow,
+            "Win 的 keydown 吞了，keyup 也得吞，否则会弹开始菜单"
+        );
         assert_eq!(stop.replay, Replay::None, "这里补发就等于把开始菜单弹出来");
         assert!(!stop.armed);
         assert_eq!(stop.held_vk, 0, "Win 的 keyup 已经处理过，不该再留着");
@@ -1756,7 +1808,10 @@ mod tests {
 
         // 松开 E、松开 Win 都原样放行：外壳已经拿到完整的一次 Win+E
         let e_up = decide(hk, NONE, 0x45, false, next(key));
-        assert!(!e_up.swallow, "E 的按下我们没吞（补发的是另一份），松开要放行");
+        assert!(
+            !e_up.swallow,
+            "E 的按下我们没吞（补发的是另一份），松开要放行"
+        );
         let win_up = decide(hk, NONE, 0x5B, false, next(e_up));
         assert!(!win_up.swallow, "外壳看过完整的 Win 按键，松开必须放行");
         assert_eq!(win_up.replay, Replay::None, "再补发一次就会多弹开始菜单");
@@ -1802,7 +1857,10 @@ mod tests {
         let ctrl_up = decide(hk, WIN_ONLY, 0xA2, false, next(ctrl));
         assert_eq!(ctrl_up.trigger, Some(Trigger::Stop));
         let win_up = decide(hk, NONE, 0x5B, false, next(ctrl_up));
-        assert!(!win_up.swallow, "Win 的物理松开必须放行，否则注入的 Win↓ 卡住");
+        assert!(
+            !win_up.swallow,
+            "Win 的物理松开必须放行，否则注入的 Win↓ 卡住"
+        );
         assert_eq!(win_up.replay, Replay::None);
         assert_eq!(win_up.replayed_win, 0);
     }
@@ -1876,7 +1934,10 @@ mod tests {
         let hk = parse("ctrl+win").unwrap();
         let win = decide(hk, WIN_ONLY, 0x5B, true, idle());
         let start = decide(hk, CTRL_WIN, 0xA2, true, next(win));
-        assert!(start.armed && start.pending_win == 0, "收编之后不再欠 Win 的账");
+        assert!(
+            start.armed && start.pending_win == 0,
+            "收编之后不再欠 Win 的账"
+        );
         let stray = decide(hk, CTRL_WIN, 0x45, true, next(start));
         assert!(!stray.swallow, "录音途中的普通按键要放行");
         assert_eq!(stray.replay, Replay::None);
@@ -1920,7 +1981,10 @@ mod tests {
     fn hotkey_without_win_does_not_touch_the_win_key() {
         let hk = parse("ctrl+1").unwrap();
         let down = decide(hk, NONE, 0x5B, true, idle());
-        assert!(!down.swallow, "组合里没有 Win 就不许碰它，否则开始菜单打不开");
+        assert!(
+            !down.swallow,
+            "组合里没有 Win 就不许碰它，否则开始菜单打不开"
+        );
         assert_eq!(down.pending_win, 0);
         let up = decide(hk, NONE, 0x5B, false, next(down));
         assert!(!up.swallow);
@@ -2109,7 +2173,10 @@ mod tests {
         hold = next(win_up);
         for _ in 0..3 {
             let repeat = decide(hk, CTRL, 0xA2, true, hold);
-            assert!(repeat.swallow, "已吞过 keydown 的 Ctrl 自动重复不能漏给前台");
+            assert!(
+                repeat.swallow,
+                "已吞过 keydown 的 Ctrl 自动重复不能漏给前台"
+            );
             assert_eq!(repeat.trigger, None);
             hold = next(repeat);
         }
@@ -2190,6 +2257,39 @@ mod tests {
         );
     }
 
+    /// 回归：锁屏漏收 Win 松开后，单按 Ctrl 不能让记账里的 Ctrl+Win 误触发；
+    /// 但按下 Win 作为第二键凑组合、以及已进入按住状态时仍以钩子记账为准。
+    #[test]
+    fn stale_win_does_not_trigger_on_ctrl_only_but_win_second_still_works() {
+        let hk = parse("ctrl+win").unwrap();
+        // 解锁后单独按 Ctrl：钩子记账是卡住的 Ctrl+Win，系统实时只有 Ctrl
+        assert!(
+            prefer_physical_on_modifier_down(hk, CTRL_WIN, CTRL, 0xA2, false),
+            "按 Ctrl 时应采用系统实时状态，不能凭卡住的 Win 误启动录音"
+        );
+        // 先按 Ctrl、再按 Win 凑组合：当前按的是 Win，允许使用钩子记账
+        assert!(!prefer_physical_on_modifier_down(
+            hk, CTRL_WIN, CTRL, 0x5B, false
+        ));
+        // 已经按住录音时不能用实时状态覆盖钩子（注入打字会临时重置系统修饰键）
+        assert!(!prefer_physical_on_modifier_down(
+            hk, CTRL_WIN, CTRL, 0xA2, true
+        ));
+        // 平时记录还没凑齐快捷键：不乱改
+        assert!(!prefer_physical_on_modifier_down(
+            hk, CTRL, NONE, 0xA2, false
+        ));
+
+        // 补物理 Win 只认真正还按着的 Win；Win+X 的主键记录不算 Win 还按着
+        assert!(owns_win_in_system(0, 0x5B, 0));
+        assert!(owns_win_in_system(0x5B, 0, 0));
+        assert!(owns_win_in_system(0, 0, 0x5B));
+        assert!(
+            !owns_win_in_system(0, 0, 0),
+            "Win 已松开就不能再把它补成按着"
+        );
+    }
+
     /// 回归（纯修饰键组合里长按自动重复）：两个修饰键都会重复发 keydown，
     /// `held_vk` 必须记住最先吞掉的那个，不能被另一个键的重复事件改写，
     /// 否则它的 keyup 漏给外壳、出现键状态错乱。
@@ -2220,7 +2320,10 @@ mod tests {
         let c = decide(hk, WIN_ONLY, 0x5B, false, next(b));
         let d = decide(hk, NONE, 0xA2, false, next(c));
         for step in [a, b, c, d] {
-            assert!(!(step.armed && step.pending_win != 0), "armed 时不该欠 Win 的账");
+            assert!(
+                !(step.armed && step.pending_win != 0),
+                "armed 时不该欠 Win 的账"
+            );
         }
         // 先 Ctrl 后 Win
         let a = decide(hk, CTRL, 0xA2, true, idle());
@@ -2228,7 +2331,10 @@ mod tests {
         let c = decide(hk, CTRL, 0x5B, false, next(b));
         let d = decide(hk, NONE, 0xA2, false, next(c));
         for step in [a, b, c, d] {
-            assert!(!(step.armed && step.pending_win != 0), "armed 时不该欠 Win 的账");
+            assert!(
+                !(step.armed && step.pending_win != 0),
+                "armed 时不该欠 Win 的账"
+            );
             assert_eq!(step.replay, Replay::None, "这条路径上不该有任何补发");
         }
     }

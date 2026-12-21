@@ -2,16 +2,17 @@
 //!
 //! 设计基调取自应用 Logo 的彩虹渐变（蓝紫麦克风 → 青绿声波 → 珊瑚粉暖色），
 //! 主题叫「极光青春」：蓝紫主色 + 青绿辅色 + 珊瑚粉点缀，背景压低饱和度保证不刺眼；
-//! 顶部品牌栏 + 四页签分区 + 卡片行布局 + 底部固定操作条；所有颜色来自
+//! 顶部品牌栏 + 三页签分区 + 卡片行布局 + 底部固定操作条；所有颜色来自
 //! `Palette`，支持「跟随系统 / 浅色 / 深色」三选一（见 `ThemeMode`）。
 
 use crate::audio;
 use crate::autostart;
 use crate::backup;
 use crate::config::{
-    canonical_qwen_vad_model, qwen_model_is_message, CommonFeature, Config, OverlaySize, Provider,
-    ThemeMode, ZhVariant, LANGUAGES, QWEN_CONTEXT_RECENT_MAX, QWEN_CONTEXT_RECENT_MIN,
-    QWEN_MODELS, QWEN_VAD_FAR, QWEN_VAD_NEAR, SOUND_VOLUME_MAX,
+    canonical_qwen_vad_model, canonical_tencent_engine, qwen_model_is_31, qwen_model_is_message,
+    qwen_model_supports_context, CommonFeature, Config, DoubaoDelay, OverlaySize, Provider,
+    ThemeMode, ZhVariant, QWEN_CONTEXT_RECENT_MAX, QWEN_CONTEXT_RECENT_MIN, QWEN_MODELS,
+    QWEN_VAD_FAR, QWEN_VAD_NEAR, SOUND_VOLUME_MAX, TENCENT_ENGINE,
 };
 use crate::history;
 use crate::hotkey::{self, Hotkey};
@@ -271,7 +272,11 @@ enum UpdateState {
     /// 查到新版本，**等主人点确认**才下载（主人选的"先问一句再装"）
     Found(Box<Release>),
     /// 正在下载
-    Downloading { version: String, done: u64, total: u64 },
+    Downloading {
+        version: String,
+        done: u64,
+        total: u64,
+    },
     /// 已经装好，重启才生效
     Installed { version: String },
     /// 正在起新版本（起完由 `main` 收尾退出）；保留版本号，退出被拦下时恢复「已装好」弹窗
@@ -334,9 +339,9 @@ fn pill_state(
     }
 }
 
-/// 设置窗口的四个页签。
+/// 设置窗口的三个页签（悬浮条已并入「通用」页顶部）。
 ///
-/// 为什么用顶部页签而不是侧边栏：设置的分组只有 4 个，
+/// 为什么用顶部页签而不是侧边栏：设置的分组只有 3 个，
 /// 窄窗口（580px）里侧边栏要吃掉三分之一宽度；顶部页签让每个分组
 /// 独占一屏，改一个开关不用再从一堆 API Key 里翻山越岭。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -345,20 +350,17 @@ enum Tab {
     Service,
     /// 识别行为开关（日常最常调的一页）
     Options,
-    /// 快捷键 / 麦克风 / 提示音 / 开机自启 / 界面主题 + 当前服务商的模型专属开关
+    /// 三家共用的应用设置：悬浮条 / 快捷键 / 麦克风 / 提示音 / 开机自启 / 界面主题
     General,
-    /// 录音悬浮条（音量波形胶囊）的显示、大小、锁定与位置
-    Overlay,
 }
 
 impl Tab {
-    const ALL: [Tab; 4] = [Tab::Service, Tab::Options, Tab::General, Tab::Overlay];
+    const ALL: [Tab; 3] = [Tab::Service, Tab::Options, Tab::General];
     fn label(self) -> &'static str {
         match self {
             Tab::Service => "语音服务",
             Tab::Options => "识别选项",
             Tab::General => "通用",
-            Tab::Overlay => "悬浮条",
         }
     }
 
@@ -366,9 +368,8 @@ impl Tab {
     fn hint(self) -> &'static str {
         match self {
             Tab::Service => "服务商、凭据与个人词典",
-            Tab::Options => "日常最常用的识别开关",
-            Tab::General => "快捷键、麦克风、开机自启、界面主题与当前服务商的模型开关",
-            Tab::Overlay => "录音时屏幕底部的圆角音量悬浮条：显示、大小与锁定位置",
+            Tab::Options => "共用识别开关与当前服务商的专属设置",
+            Tab::General => "录音悬浮条、快捷键、麦克风、提示音、开机自启、界面主题",
         }
     }
 }
@@ -394,7 +395,10 @@ pub struct SettingsApp {
     shared: Arc<Shared>,
     cmd_tx: UnboundedSender<Cmd>,
     paused: Arc<AtomicBool>,
-    show_keys: bool,
+    /// 当前以明文显示的那一个密钥字段 id（其余密钥一律遮挡）。
+    /// 按字段分开后，切服务商不会把新服务商的密钥直接亮出来，腾讯的 SecretID/SecretKey
+    /// 也能各自点各自的「显示」。
+    shown_key: Option<String>,
     status: Option<Status>,
     /// 关窗确认对话框开着吗（点 ✕ 时若有没保存的改动就打开）
     confirm_close: bool,
@@ -462,7 +466,7 @@ impl SettingsApp {
             shared,
             cmd_tx,
             paused,
-            show_keys: false,
+            shown_key: None,
             status: None,
             confirm_close: false,
             history_clear_confirm: false,
@@ -699,7 +703,7 @@ impl SettingsApp {
         // 这里**不替主人自动保存**：他可能正打到一半的 API Key，写进文件反而是添乱。
         // 提示他先点保存，弹窗保持不动，保存完再点一次「立刻重启」即可。
         if self.has_unsaved_changes() {
-            let why = "有改动还没保存：先点「保存」，再点「立刻重启」，否则改动会丢";
+            let why = "有改动还没保存：可以点弹窗里的「保存并重启」，或选「稍后」保存后再退出重启，否则改动会丢";
             self.restart_block = Some(why.to_string());
             self.set_status(false, why);
             return;
@@ -771,7 +775,10 @@ impl SettingsApp {
 
     /// 托盘「退出」被"正在录音/识别"拦下时：亮出设置窗并在底部状态条说明原因
     pub fn warn_busy_before_quit(&mut self) {
-        self.set_status(false, "正在录音或识别：等这句话说完再退出，不然这次就白说了");
+        self.set_status(
+            false,
+            "正在录音或识别：等这句话说完再退出，不然这次就白说了",
+        );
     }
 
     /// 更新重启在等待确认期间主人又开始了录音：本次不退出，说明稍后再点一次重启
@@ -783,7 +790,7 @@ impl SettingsApp {
 
     /// 更新重启在等待确认期间主人又改出了未保存内容：本次不退出，避免静默丢改动
     pub fn warn_restart_unsaved(&mut self) {
-        let why = "有改动还没保存：先点「保存」，再点「立刻重启」，否则改动会丢";
+        let why = "有改动还没保存：可以点弹窗里的「保存并重启」，或选「稍后」保存后再退出重启，否则改动会丢";
         self.restart_block = Some(why.to_string());
         self.set_status(false, why);
     }
@@ -845,10 +852,16 @@ impl SettingsApp {
         if self.tab != Tab::Service {
             self.hotwords_input.cancel_composition();
         }
-        let sensitive_hidden = self.tab != Tab::Options
-            || (self.edit.provider == Provider::Qwen
-                && qwen_model_is_message(&self.edit.qwen.model));
-        if sensitive_hidden {
+        // 敏感词输入框只在「识别选项」页、且当前服务商真的显示它时存在：
+        // 豆包始终显示；千问仅流式模型显示；腾讯不显示。隐藏/禁用时取消输入法组字，
+        // 避免组字状态留在内存里污染保存判定；显示时绝不能每帧清掉正在选的词。
+        let sensitive_visible = self.tab == Tab::Options
+            && match self.edit.provider {
+                Provider::Doubao => true,
+                Provider::Qwen => !qwen_model_is_message(&self.edit.qwen.model),
+                Provider::Tencent => false,
+            };
+        if !sensitive_visible {
             self.sensitive_words_input.cancel_composition();
         }
 
@@ -912,9 +925,7 @@ impl SettingsApp {
                         .max_height(ui.available_height().max(0.0))
                         // 滚动条平时不占位置（滚轮照样能滚）：界面更干净，
                         // 而且省下的一条竖向空间正好给内容用
-                        .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                        )
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                         .show(ui, |ui| {
                             // ScrollArea 会继承外层 bottom_up 布局；页面内部必须显式切回
                             // 从上到下，否则各行顺序会倒过来、高度也会算乱。
@@ -926,7 +937,6 @@ impl SettingsApp {
                                     Tab::Service => self.service_page(ui, &p),
                                     Tab::Options => self.options_page(ui, &p),
                                     Tab::General => self.general_page(ui, &p),
-                                    Tab::Overlay => self.overlay_page(ui, &p),
                                 });
                                 ui.add_space(6.0);
                             });
@@ -998,7 +1008,7 @@ impl SettingsApp {
 
     // —— 页签栏 ——
 
-    /// 四个页签做成一条「导航轨」：底轨是浅凹槽，选中项浮起成白卡片 + 字色 accent，
+    /// 三个页签做成一条「导航轨」：底轨是浅凹槽，选中项浮起成白卡片 + 字色 accent，
     /// 底下压一小段 accent 线；未选中项无底色，悬停才出现很淡的 accent 底。
     /// 比原来"四个大按钮平铺"安静得多，也不会和卡片的操作按钮抢视线。
     fn tabs_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1047,10 +1057,8 @@ impl SettingsApp {
                                 v.widgets.active.bg_stroke = Stroke::NONE;
                                 ui.add_sized(
                                     [w, 30.0],
-                                    egui::Button::new(
-                                        button_text(item.label()).color(p.muted),
-                                    )
-                                    .corner_radius(CornerRadius::same(9)),
+                                    egui::Button::new(button_text(item.label()).color(p.muted))
+                                        .corner_radius(CornerRadius::same(9)),
                                 )
                             })
                             .inner
@@ -1080,14 +1088,19 @@ impl SettingsApp {
         self.tab = tab;
     }
 
-    // —— 四个页签的内容 ——
+    // —— 三个页签的内容 ——
 
     /// 语音服务页：服务商选择 + 凭据 + 个人词典（一次性配置，配好就不动）。
     /// 词典放这页而不是「识别选项」：它是"教当前服务商认词"——三家实时接口都生效。
     fn service_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         card(p, ui, |ui, p| {
             form_row(ui, "服务商", p, |ui, w| {
+                let before = self.edit.provider;
                 provider_selector(ui, &mut self.edit.provider, w);
+                if self.edit.provider != before {
+                    // 切服务商时收起上一位的明文密钥，新服务商的密钥默认遮挡
+                    self.shown_key = None;
+                }
             });
             // 分出一条细线，把「选哪家」和「填什么凭据」分成两个清楚的区块
             sep(ui, p);
@@ -1108,7 +1121,8 @@ impl SettingsApp {
     ///
     /// 标点 / 顺滑这两行能不能拨，由 [`Config::disabled_reason`]
     /// 按官方能力说实话：不能拨就灰掉并写清原因，绝不出现「拨了没反应」的假开关。
-    /// 模型专属的开关（数字转换、断句、方言、繁体、敏感词等）在「通用」页下半部分。
+    /// 通用识别开关在上半部分，当前服务商独有的设置（豆包延迟/数字/繁体/首字加速等、
+    /// 千问拾音/方言/上下文等）在下半部分；「通用」页只放全服务商共用的应用设置。
     fn options_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         card(p, ui, |ui, p| {
             // 三家现在都是实时 WebSocket（腾讯 Hy-ASR 也会返回 slice_type=1 的中间结果），
@@ -1119,15 +1133,6 @@ impl SettingsApp {
                 "实时输入",
                 "边说话边打字，识别被修正时自动回退重打；关闭则只在松手后一次性输入",
                 &mut self.edit.options.live_typing,
-                true,
-            );
-            sep(ui, p);
-            setting_row(
-                ui,
-                p,
-                "剪贴板粘贴兜底",
-                "输入被目标程序拒绝时改走粘贴；管理员窗口连粘贴也会被拦，那种不白试",
-                &mut self.edit.options.clipboard_fallback,
                 true,
             );
             sep(ui, p);
@@ -1155,7 +1160,8 @@ impl SettingsApp {
 
             // 顺滑：千问流式模型、腾讯 Hy-ASR 官方没有提供这个参数
             let smooth_reason = self.edit.disabled_reason(CommonFeature::Smooth);
-            let smooth_desc = smooth_reason.unwrap_or("仅最终结果生效：过滤「嗯、啊」等语气词与重复表述");
+            let smooth_desc =
+                smooth_reason.unwrap_or("仅最终结果生效：过滤「嗯、啊」等语气词与重复表述");
             setting_row(
                 ui,
                 p,
@@ -1166,10 +1172,7 @@ impl SettingsApp {
             );
             sep(ui, p);
 
-            self.language_row(ui, p);
-            sep(ui, p);
-
-            // 热词增强：千问 vocabulary、豆包 request.corpus.context.hotwords、
+            // 热词增强：千问 vocabulary、豆包 transcription.keywords、
             // 腾讯握手地址里的 hotword_list 都支持；这是本程序自己的总开关。
             setting_row(
                 ui,
@@ -1180,6 +1183,8 @@ impl SettingsApp {
                 true,
             );
 
+            sep(ui, p);
+            self.provider_specific_options(ui, p);
             sep(ui, p);
             ui.horizontal(|ui| {
                 ui.label(body("配置备份").color(p.muted));
@@ -1218,10 +1223,7 @@ impl SettingsApp {
         match backup::export(&self.edit) {
             Ok(path) => self.set_status(
                 true,
-                format!(
-                    "配置已导出（含明文 API Key，请勿外传）：{}",
-                    path.display()
-                ),
+                format!("配置已导出（含明文 API Key，请勿外传）：{}", path.display()),
             ),
             Err(e) => self.set_status(false, format!("导出配置失败：{e:#}")),
         }
@@ -1230,6 +1232,15 @@ impl SettingsApp {
     /// 点「导入配置」：只读取备份并弹出确认框，不立刻覆盖
     fn begin_import_config(&mut self) {
         self.end_capture();
+        // 有没保存的改动时先拦住：导入会整份替换编辑区，旧实现只备份了 saved，
+        // 刚改的 API Key/开关既没落盘也没进备份，会静默消失。
+        if self.has_unsaved_changes() {
+            self.set_status(
+                false,
+                "有改动还没保存：请先点「保存」或「放弃改动」，再导入配置",
+            );
+            return;
+        }
         match backup::preview_default() {
             Ok(preview) => self.import_preview = Some(preview),
             Err(e) => self.set_status(false, format!("导入配置失败：{e:#}")),
@@ -1244,7 +1255,8 @@ impl SettingsApp {
                 .save_to(&dir.join("config.before-import.json"))
                 .map_err(|e| anyhow::anyhow!("备份当前配置失败，已取消导入：{e:#}"))?;
         }
-        cfg.save().map_err(|e| anyhow::anyhow!("写入配置失败：{e:#}"))?;
+        cfg.save()
+            .map_err(|e| anyhow::anyhow!("写入配置失败：{e:#}"))?;
         self.edit = cfg.clone();
         self.saved = cfg.clone();
         self.sensitive_words_input
@@ -1252,6 +1264,7 @@ impl SettingsApp {
         self.hotwords_input
             .set_from_csv(&self.edit.options.hotwords);
         self.hotkey_error = None;
+        self.shown_key = None;
         if let Err(e) = hotkey::apply_from_config(&self.saved.hotkey) {
             self.hotkey_error = Some(format!("导入的快捷键生效失败：{e}"));
         }
@@ -1360,6 +1373,26 @@ impl SettingsApp {
         });
     }
 
+    /// 豆包延迟档位：官方新版实时接口 transcription.delay，三档 low / medium / high（默认 high）。
+    /// 只在识别选项页对豆包显示；选完保存后，下次录音连接时生效。
+    fn doubao_delay_row(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        form_row(ui, "延迟档位", p, |ui, w| {
+            let selected = doubao_delay_label(self.edit.doubao.delay);
+            let resp = egui::ComboBox::from_id_salt("doubao_delay")
+                .selected_text(body(selected))
+                .width(w)
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for v in DoubaoDelay::ALL {
+                        ui.selectable_value(&mut self.edit.doubao.delay, v, doubao_delay_label(v));
+                    }
+                });
+            resp.response.on_hover_text(
+                "low：侧重低延迟，准确率相对较低；medium：兼顾延迟与准确率；high：侧重高准确率，识别延迟相对较高（默认）",
+            );
+        });
+    }
+
     /// 繁体输出（豆包专属）：官方 4 种，选「简体」时不传参数。
     fn zh_variant_row(&mut self, ui: &mut egui::Ui, p: &Palette) {
         form_row(ui, "输出繁体", p, |ui, w| {
@@ -1400,50 +1433,27 @@ impl SettingsApp {
         let mut changed = false;
         form_row(ui, "敏感词", p, |ui, _w| {
             ui.push_id("sensitive_words_editor", |ui| {
-                changed = self.sensitive_words_input.ui(
-                    ui,
-                    "sensitive_words",
-                    hint,
-                    !qwen_message,
-                );
+                changed = self
+                    .sensitive_words_input
+                    .ui(ui, "sensitive_words", hint, !qwen_message);
             });
         });
         if changed {
             self.edit.options.sensitive_words = self.sensitive_words_input.to_csv();
         }
-    }
-
-    /// 识别语言：单行（标签 + 下拉，与凭据区同款网格）；选「自动」时行为与从前完全一致。
-    fn language_row(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        // 千问请求没有下发 language_hints、腾讯 Hy-ASR 也没有语言参数：这两家
-        // 只有“自动识别”。如实禁掉并显示自动，避免看起来能选、实际不生效的假控件。
-        let auto_only = matches!(self.edit.provider, Provider::Qwen | Provider::Tencent);
-        form_row(ui, "识别语言", p, |ui, w| {
-            let selected = if auto_only {
-                "自动"
-            } else {
-                LANGUAGES
-                    .iter()
-                    .find(|(code, _)| *code == self.edit.options.language)
-                    .map(|(_, label)| *label)
-                    .unwrap_or("自动")
-            };
-            ui.add_enabled_ui(!auto_only, |ui| {
-                egui::ComboBox::from_id_salt("language")
-                    .selected_text(body(selected))
-                    .width(w)
-                    .truncate()
-                    .show_ui(ui, |ui| {
-                        for (code, label) in LANGUAGES {
-                            ui.selectable_value(
-                                &mut self.edit.options.language,
-                                code.to_string(),
-                                label,
-                            );
-                        }
-                    });
-            });
-        });
+        // 千问流式接口最多只接受 32 个敏感词：超过时把被忽略的事实直接写在界面上，
+        // 不能让主人以为第 33 个以后也生效（请求层只取前 32 个并写日志）。
+        if self.edit.provider == Provider::Qwen && !qwen_message {
+            let count = self.sensitive_words_input.tags.len();
+            if count > 32 {
+                ui.label(
+                    small(format!(
+                        "千问敏感词最多生效 32 个：当前已填 {count} 个，识别时只使用前 32 个"
+                    ))
+                    .color(p.warn),
+                );
+            }
+        }
     }
 
     /// 个人词典（即时热词）：与敏感词共用标签输入框（内部 Vec<String>，
@@ -1472,41 +1482,49 @@ impl SettingsApp {
 
     /// 千问拾音模式：近场 / 远场，映射到 parameters.vad_model（默认近场）。
     fn qwen_vad_row(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let supported = qwen_model_is_31(&self.edit.qwen.model);
         form_row(ui, "拾音模式", p, |ui, w| {
-            let current = canonical_qwen_vad_model(&self.edit.options.qwen_vad_model);
-            let selected = if current == QWEN_VAD_FAR {
-                "远场（far_field_meeting_16k）"
-            } else {
-                "近场（near_meeting_16k）"
-            };
-            egui::ComboBox::from_id_salt("qwen_vad_model")
-                .selected_text(body(selected))
-                .width(w)
-                .truncate()
-                .show_ui(ui, |ui| {
-                    for (value, label) in [
-                        (QWEN_VAD_NEAR, "近场（near_meeting_16k）"),
-                        (QWEN_VAD_FAR, "远场（far_field_meeting_16k）"),
-                    ] {
-                        ui.selectable_value(
-                            &mut self.edit.options.qwen_vad_model,
-                            value.to_string(),
-                            label,
-                        );
-                    }
-                });
+            ui.add_enabled_ui(supported, |ui| {
+                let current = canonical_qwen_vad_model(&self.edit.options.qwen_vad_model);
+                let selected = if current == QWEN_VAD_FAR {
+                    "远场（far_field_meeting_16k）"
+                } else {
+                    "近场（near_meeting_16k）"
+                };
+                egui::ComboBox::from_id_salt("qwen_vad_model")
+                    .selected_text(body(selected))
+                    .width(w)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for (value, label) in [
+                            (QWEN_VAD_NEAR, "近场（near_meeting_16k）"),
+                            (QWEN_VAD_FAR, "远场（far_field_meeting_16k）"),
+                        ] {
+                            ui.selectable_value(
+                                &mut self.edit.options.qwen_vad_model,
+                                value.to_string(),
+                                label,
+                            );
+                        }
+                    });
+            });
         });
+        if !supported {
+            ui.label(
+                small("拾音模式仅千问 3.1 系列模型支持，当前模型不会发送此参数").color(p.muted),
+            );
+        }
     }
 
     /// 千问「上下文提示词」（仅千问显示）：开关 + 取最近 N 条。
-    /// 开启后 message 模型把最近 N 条已确认输入文本作为 input.context；
-    /// streaming 模型不支持该参数，开关与数字框置灰。
+    /// 官方文档确认 3.1 streaming 与 message 模型都支持把最近 N 条已确认输入文本
+    /// 作为 input.context，并在识别中用 continue-task 更新；3.0/未知旧模型置灰。
     fn qwen_context_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let is_message = qwen_model_is_message(&self.edit.qwen.model);
-        let desc = if is_message {
+        let supported = qwen_model_supports_context(&self.edit.qwen.model);
+        let desc = if supported {
             "取最近 N 条已确认输入文本辅助识别；定稿变化时自动更新上下文"
         } else {
-            "仅 message 模型生效；当前 streaming 模型不支持，此项已置灰"
+            "当前模型不支持上下文提示词（需千问 3.1 系列）；此项已置灰"
         };
         setting_row(
             ui,
@@ -1514,7 +1532,7 @@ impl SettingsApp {
             "上下文提示词",
             desc,
             &mut self.edit.options.qwen_history_context_enabled,
-            is_message,
+            supported,
         );
         ui.add_space(2.0);
         let mut count = self
@@ -1524,7 +1542,7 @@ impl SettingsApp {
             .clamp(QWEN_CONTEXT_RECENT_MIN, QWEN_CONTEXT_RECENT_MAX);
         form_row(ui, "取最近 N 条", p, |ui, _w| {
             ui.push_id("qwen_context_count", |ui| {
-                ui.add_enabled_ui(is_message, |ui| {
+                ui.add_enabled_ui(supported, |ui| {
                     ui.add(
                         egui::DragValue::new(&mut count)
                             .range(QWEN_CONTEXT_RECENT_MIN..=QWEN_CONTEXT_RECENT_MAX)
@@ -1556,14 +1574,17 @@ impl SettingsApp {
                 ui.label(small(format!("共 {} 条", entries.len())).color(p.muted));
             });
             push_to_end(ui, CLEAR_BTN_W);
-            if soft_danger_button(ui, p, "清空", CLEAR_BTN_W, 26.0, !entries.is_empty()).clicked() {
+            if soft_danger_button(ui, p, "清空", CLEAR_BTN_W, 26.0, !entries.is_empty()).clicked()
+            {
                 self.history_clear_confirm = true;
             }
         });
         ui.add_space(6.0);
 
         if entries.is_empty() {
-            ui.label(small("还没有历史记录。按住快捷键说一句话，这里会自动记下来。").color(p.muted));
+            ui.label(
+                small("还没有历史记录。按住快捷键说一句话，这里会自动记下来。").color(p.muted),
+            );
             return;
         }
 
@@ -1607,9 +1628,8 @@ impl SettingsApp {
         }
         let count = self.shared.history().entries().len();
         let mut choice = None;
-        let modal = egui::Modal::new(egui::Id::new("bbvoxi_history_clear_confirm")).show(
-            ctx,
-            |ui| {
+        let modal =
+            egui::Modal::new(egui::Id::new("bbvoxi_history_clear_confirm")).show(ctx, |ui| {
                 ui.set_width(300.0);
                 ui.label(heading("清空历史记录？").strong().color(p.text));
                 ui.add_space(6.0);
@@ -1625,8 +1645,7 @@ impl SettingsApp {
                         choice = Some(Choice::Clear);
                     }
                 });
-            },
-        );
+            });
         // 点背后空白 / 按 Esc = 取消
         if modal.should_close() && choice.is_none() {
             choice = Some(Choice::Cancel);
@@ -1637,10 +1656,7 @@ impl SettingsApp {
                 self.history_clear_confirm = false;
                 match self.shared.history().clear() {
                     Ok(()) => self.set_status(true, "历史记录已清空"),
-                    Err(e) => self.set_status(
-                        false,
-                        format!("清空历史记录失败，原记录仍在：{e}"),
-                    ),
+                    Err(e) => self.set_status(false, format!("清空历史记录失败，原记录仍在：{e}")),
                 }
             }
             Some(Choice::Cancel) => self.history_clear_confirm = false,
@@ -1648,10 +1664,13 @@ impl SettingsApp {
         }
     }
 
-    /// 通用页：上面是通用设置（快捷键 / 麦克风 / 提示音 / 开机自启 / 界面主题），
-    /// 下面是原「高级」页的模型专属开关（按服务商显示）。
+    /// 通用页：顶部先放原「悬浮条」页的全部设置（显示开关 / 大小 / 锁定 / 恢复默认位置），
+    /// 下面再接三家共用的应用设置（快捷键 / 麦克风 / 提示音 / 开机自启 / 界面主题）。
+    /// 模型专属的识别设置统一放在「识别选项」页里按当前服务商显示。
     fn general_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         card(p, ui, |ui, p| {
+            self.overlay_section(ui, p);
+            sep(ui, p);
             self.hotkey_row(ui, p);
             sep(ui, p);
             self.mic_row(ui, p);
@@ -1661,45 +1680,33 @@ impl SettingsApp {
             self.autostart_row(ui, p);
             sep(ui, p);
             self.theme_row(ui, p);
-            sep(ui, p);
-            self.advanced_section(ui, p);
         });
     }
 
-    /// 模型专属的识别开关（按服务商显示）：原「高级」页内容，现并到通用页下半部分。
-    fn advanced_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        ui.label(
-            small("模型专属开关：只影响当前服务商；官方不支持的项会灰掉并写明原因。")
-                .color(p.muted),
-        );
+    /// 当前服务商独有的识别设置，放在「识别选项」页下半部分。
+    /// 只显示该服务商真正支持/可调的项，不给别家画灰掉的假开关。
+    fn provider_specific_options(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.label(small("以下为当前服务商专属设置，只影响当前选中的服务商：").color(p.muted));
         ui.add_space(4.0);
-
-        // 数字转书面格式：千问与腾讯 Hy-ASR 接口都没有这个开关（灰掉并写明）
-        let itn_reason = self.edit.disabled_reason(CommonFeature::Itn);
-        let itn_desc = itn_reason.unwrap_or("把「一九七零年」这类口语数字写成 1970 年");
-        setting_row(
-            ui,
-            p,
-            "数字转书面格式",
-            itn_desc,
-            &mut self.edit.options.itn,
-            itn_reason.is_none(),
-        );
 
         match self.edit.provider {
             Provider::Qwen => {
-                sep_tight(ui, p);
                 self.silence_row(ui, p);
                 sep_tight(ui, p);
                 self.qwen_vad_row(ui, p);
                 sep_tight(ui, p);
+                let dialect_supported = qwen_model_is_31(&self.edit.qwen.model);
                 setting_row(
                     ui,
                     p,
                     "保留方言说法",
-                    "方言按原话输出；关闭则转成普通话（仅千问 3.1 支持）",
+                    if dialect_supported {
+                        "方言按原话输出；关闭则转成普通话（仅千问 3.1 支持）"
+                    } else {
+                        "仅千问 3.1 系列模型支持；当前旧/自定义模型不会发送此参数"
+                    },
                     &mut self.edit.options.keep_dialect,
-                    true,
+                    dialect_supported,
                 );
                 sep_tight(ui, p);
                 self.sensitive_words_section(ui, p);
@@ -1707,13 +1714,15 @@ impl SettingsApp {
                 self.qwen_context_section(ui, p);
             }
             Provider::Doubao => {
+                // 延迟档位、数字转书面格式、停顿断句、输出繁体、首字加速、敏感词都是豆包专属
+                self.doubao_delay_row(ui, p);
                 sep_tight(ui, p);
                 setting_row(
                     ui,
                     p,
-                    "高精度模式",
-                    "整句二次识别，更准一点，但会晚一两秒出结果",
-                    &mut self.edit.doubao.high_accuracy,
+                    "数字转书面格式",
+                    "把「一九七零年」这类口语数字写成 1970 年",
+                    &mut self.edit.options.itn,
                     true,
                 );
                 sep_tight(ui, p);
@@ -1733,12 +1742,13 @@ impl SettingsApp {
                 self.sensitive_words_section(ui, p);
             }
             Provider::Tencent => {
-                // 腾讯 Hy-ASR 没有标点/数字/语气词的可调开关，由模型自动处理；
-                // 上面「数字转书面格式」已如实灰显并写明原因。
-                ui.add_space(6.0);
+                // 腾讯 Hy-ASR 没有数字/语气词/专属参数可调，由模型自动处理；
+                // 不在这里摆灰掉的假开关，只留一句说明。
                 ui.label(
-                    small("腾讯 Hy-ASR 实时接口由模型自动处理数字、标点与语气词，当前没有可调开关。")
-                        .color(p.muted),
+                    small(
+                        "腾讯 Hy-ASR 实时接口由模型自动处理数字、标点与语气词，当前没有专属可调设置。",
+                    )
+                    .color(p.muted),
                 );
             }
         }
@@ -1811,66 +1821,65 @@ impl SettingsApp {
         }
     }
 
-    /// 悬浮条页：显示开关、大小三档、锁定（鼠标穿透）、恢复默认位置。
-    fn overlay_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        card(p, ui, |ui, p| {
-            setting_row(
-                ui,
-                p,
-                "录音悬浮条",
-                "录音时在屏幕底部显示圆角彩虹音量条与计时（可拖动，不抢焦点）",
-                &mut self.edit.options.show_recording_pill,
-                true,
-            );
-            sep(ui, p);
-            ui.label(body("悬浮条大小").strong().color(p.text));
-            ui.label(small("小 / 中 / 大，默认中号；圆角与波形比例同步放大").color(p.muted));
-            ui.add_space(4.0);
-            let sizes = [OverlaySize::Small, OverlaySize::Medium, OverlaySize::Large];
-            let picked = segmented(
-                ui,
-                p,
-                p.card,
-                &mut self.edit.options.overlay_size,
-                &sizes,
-                overlay::size_label,
-                true,
-            );
-            if let Some(size) = picked {
-                self.apply_overlay_size_now(size);
-            }
-            sep(ui, p);
-            setting_row(
-                ui,
-                p,
-                "固定悬浮条位置",
-                "锁定后位置不变、鼠标点击直接穿透悬浮条；解锁可在这里或托盘菜单关闭",
-                &mut self.edit.options.overlay_locked,
-                true,
-            );
-            sep(ui, p);
-            ui.horizontal(|ui| {
-                let gap = ui.spacing().item_spacing.x;
-                let avail = ui.available_width();
-                let btn_w = 108.0;
-                ui.vertical(|ui| {
-                    ui.set_min_width((avail - btn_w - gap).max(110.0));
-                    ui.label(body("悬浮条位置").strong().color(p.text));
-                    ui.label(
-                        small(overlay::saved_position_text(self.edit.options.overlay_pos))
-                            .color(p.muted),
-                    );
-                });
-                if secondary_button(ui, p, "恢复默认位置", btn_w, FORM_CTRL_H).clicked() {
-                    self.reset_overlay_pos_now();
-                }
+    /// 悬浮条设置区（已从独立页签搬到「通用」页顶部）：
+    /// 显示开关、大小三档、锁定（鼠标穿透）、恢复默认位置。
+    fn overlay_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        setting_row(
+            ui,
+            p,
+            "录音悬浮条",
+            "录音时在屏幕底部显示圆角彩虹音量条与计时（可拖动，不抢焦点）",
+            &mut self.edit.options.show_recording_pill,
+            true,
+        );
+        sep(ui, p);
+        ui.label(body("悬浮条大小").strong().color(p.text));
+        ui.label(small("小 / 中 / 大，默认中号；圆角与波形比例同步放大").color(p.muted));
+        ui.add_space(4.0);
+        let sizes = [OverlaySize::Small, OverlaySize::Medium, OverlaySize::Large];
+        let picked = segmented(
+            ui,
+            p,
+            p.card,
+            &mut self.edit.options.overlay_size,
+            &sizes,
+            overlay::size_label,
+            true,
+        );
+        if let Some(size) = picked {
+            self.apply_overlay_size_now(size);
+        }
+        sep(ui, p);
+        setting_row(
+            ui,
+            p,
+            "固定悬浮条位置",
+            "锁定后位置不变、鼠标点击直接穿透悬浮条；解锁可在这里或托盘菜单关闭",
+            &mut self.edit.options.overlay_locked,
+            true,
+        );
+        sep(ui, p);
+        ui.horizontal(|ui| {
+            let gap = ui.spacing().item_spacing.x;
+            let avail = ui.available_width();
+            let btn_w = 108.0;
+            ui.vertical(|ui| {
+                ui.set_min_width((avail - btn_w - gap).max(110.0));
+                ui.label(body("悬浮条位置").strong().color(p.text));
+                ui.label(
+                    small(overlay::saved_position_text(self.edit.options.overlay_pos))
+                        .color(p.muted),
+                );
             });
-            ui.add_space(2.0);
-            ui.label(
-                small("提示：录音中按 Esc 可取消本次输入；未锁定时拖动悬浮条，松手会自动记住位置。")
-                    .color(p.muted),
-            );
+            if secondary_button(ui, p, "恢复默认位置", btn_w, FORM_CTRL_H).clicked() {
+                self.reset_overlay_pos_now();
+            }
         });
+        ui.add_space(2.0);
+        ui.label(
+            small("提示：录音中按 Esc 可取消本次输入；未锁定时拖动悬浮条，松手会自动记住位置。")
+                .color(p.muted),
+        );
     }
 
     /// 悬浮条位置同步：拖动后只刷新设置窗的工作副本（edit），**不能把 saved 也改掉**。
@@ -1942,9 +1951,7 @@ impl SettingsApp {
     /// 要等点「保存」才同步；不保存直接录音时三档大小看起来完全没变。
     /// 落盘用「上一次保存的配置 + 新大小」，不会顺手带走主人没保存的其它改动。
     fn apply_overlay_size_now(&mut self, size: OverlaySize) {
-        if self.edit.options.overlay_size == size
-            && self.saved.options.overlay_size == size
-        {
+        if self.edit.options.overlay_size == size && self.saved.options.overlay_size == size {
             // 之前切换失败过：共享配置还停在上一个没落盘的档位，而界面已经点回已保存档位。
             // 这里补同步一次，否则运行时悬浮条大小和界面显示对不上。
             patch_shared_cfg(&self.shared_cfg, |cfg| cfg.options.overlay_size = size);
@@ -1959,10 +1966,7 @@ impl SettingsApp {
                 self.set_status(true, "悬浮条大小已切换并保存");
             }
             Err(e) => {
-                self.set_status(
-                    false,
-                    format!("悬浮条大小已切换，但写配置文件失败：{e:#}"),
-                );
+                self.set_status(false, format!("悬浮条大小已切换，但写配置文件失败：{e:#}"));
             }
         }
     }
@@ -2167,8 +2171,8 @@ impl SettingsApp {
             }
             Provider::Doubao => {
                 self.secret_row(ui, p, "API Key", "doubao_key");
-                self.text_row(ui, p, "资源 ID", "doubao_res");
-                // 高精度开关在「识别选项」页：它是识别行为，不是凭据
+                // 新版实时接口只需要 API Key；旧「资源 ID」不再参与请求，也不再展示。
+                // 延迟档位在「识别选项」页：它是识别行为，不是凭据。
             }
             Provider::Tencent => {
                 // 官方 Python SDK 构造实时识别器要的四项：APPID、SecretID、SecretKey、引擎名。
@@ -2177,9 +2181,22 @@ impl SettingsApp {
                 self.secret_row(ui, p, "SecretID", "tc_secret_id");
                 self.secret_row(ui, p, "SecretKey", "tc_secret_key");
                 form_row(ui, "引擎", p, |ui, _w| {
-                    ui.label(body("Hy-ASR").color(p.text)).on_hover_text(
-                        "腾讯混元实时语音识别引擎；旧名称 hy-asr-3.0 是 TokenHub 同步接口的模型名，实时接口不接受它",
-                    );
+                    // 必须显示实际会发给腾讯的引擎名：旧配置/导入备份里若保留了
+                    // 16k_zh_en 等其他引擎，canonical_tencent_engine 会原样发送，界面不能说成 Hy-ASR。
+                    let raw = self.edit.tencent.engine_model_type.trim();
+                    let engine = canonical_tencent_engine(raw);
+                    let (label, tip) = if engine.is_empty() || engine == TENCENT_ENGINE {
+                        (
+                            "Hy-ASR（混元 Hy ASR 3.0）".to_string(),
+                            "实时接口的引擎名必须是 Hy-ASR（对应混元 Hy ASR 3.0）；hy-asr-3.0 是 TokenHub 同步接口的模型名，实时接口不接受它".to_string(),
+                        )
+                    } else {
+                        (
+                            format!("{engine}（非默认，实际发送此引擎）"),
+                            "这是配置文件/旧备份里保留的其他实时引擎，实际请求会按这个名字发送；如需混元 Hy ASR 3.0，请在配置里把 engine_model_type 改为 Hy-ASR".to_string(),
+                        )
+                    };
+                    ui.label(body(label).color(p.text)).on_hover_text(tip);
                 });
             }
         }
@@ -2247,7 +2264,10 @@ impl SettingsApp {
                                 .color(p.text),
                         );
                         ui.add_space(6.0);
-                        ui.label(small(format!("你现在用的是 v{}", env!("CARGO_PKG_VERSION"))).color(p.muted));
+                        ui.label(
+                            small(format!("你现在用的是 v{}", env!("CARGO_PKG_VERSION")))
+                                .color(p.muted),
+                        );
                         ui.add_space(8.0);
                         let notes = update::notes_summary(&rel.notes, 400);
                         if !notes.trim().is_empty() {
@@ -2257,8 +2277,10 @@ impl SettingsApp {
                             ui.add_space(8.0);
                         }
                         ui.label(
-                            small("更新包会从 GitHub 下载，下载完自动核对指纹，装好后需要重启一次。")
-                                .color(p.muted),
+                            small(
+                                "更新包会从 GitHub 下载，下载完自动核对指纹，装好后需要重启一次。",
+                            )
+                            .color(p.muted),
                         );
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
@@ -2289,8 +2311,9 @@ impl SettingsApp {
             // 装好了：重启才生效。**绝不能自动重启** —— 主人可能正说话说到一半
             UpdateState::Installed { version } => {
                 let mut choice: Option<bool> = None;
-                let modal =
-                    egui::Modal::new(egui::Id::new("bbvoxi_update_done")).show(ctx, |ui| {
+                let mut save_and_restart = false;
+                let unsaved = self.has_unsaved_changes();
+                let modal = egui::Modal::new(egui::Id::new("bbvoxi_update_done")).show(ctx, |ui| {
                     ui.set_width(320.0);
                     ui.label(heading("更新已装好").strong().color(p.text));
                     ui.add_space(6.0);
@@ -2312,6 +2335,13 @@ impl SettingsApp {
                         if ghost_button(ui, p, "稍后").clicked() {
                             choice = Some(false);
                         }
+                        // 弹窗挡住背景的保存按钮：有未保存改动时在弹窗里直接给「保存并重启」，
+                        // 需要主人明确点它才会保存（绝不擅自自动保存半截 API Key）。
+                        if unsaved && primary_button(ui, p, "保存并重启", 116.0, 32.0).clicked()
+                        {
+                            choice = Some(true);
+                            save_and_restart = true;
+                        }
                         if primary_button(ui, p, "立刻重启", 104.0, 32.0).clicked() {
                             choice = Some(true);
                         }
@@ -2324,6 +2354,13 @@ impl SettingsApp {
                     choice = Some(false);
                 }
                 match choice {
+                    Some(true) if save_and_restart => {
+                        if self.save() {
+                            self.restart_into_new_version();
+                        } else if let Some(status) = &self.status {
+                            self.restart_block = Some(status.text.clone());
+                        }
+                    }
                     Some(true) => self.restart_into_new_version(),
                     // 稍后：把状态收掉，底部反馈条上留一句"重启后生效"
                     Some(false) => {
@@ -2420,6 +2457,7 @@ impl SettingsApp {
         self.hotwords_input
             .set_from_csv(&self.edit.options.hotwords);
         self.hotkey_error = None;
+        self.shown_key = None;
         self.status = None;
         if let Err(e) = hotkey::apply_from_config(&self.saved.hotkey) {
             // 配置文件里那个键本来就该是合法的；真出问题也要留痕，别装没看见
@@ -2609,9 +2647,7 @@ impl SettingsApp {
                 _ => "检查更新",
             };
             if ui
-                .add_enabled_ui(!busy, |ui| {
-                    secondary_button(ui, p, label, BTN_W, BTN_H)
-                })
+                .add_enabled_ui(!busy, |ui| secondary_button(ui, p, label, BTN_W, BTN_H))
                 .inner
                 .on_hover_text("去 GitHub 看看有没有新版本")
                 .clicked()
@@ -2840,7 +2876,6 @@ impl SettingsApp {
         form_row(ui, label, p, |ui, w| {
             let value = match id {
                 "qwen_url" => &mut self.edit.qwen.base_url,
-                "doubao_res" => &mut self.edit.doubao.resource_id,
                 "tc_app_id" => &mut self.edit.tencent.app_id,
                 _ => return,
             };
@@ -2857,7 +2892,7 @@ impl SettingsApp {
             "tc_secret_key" => &mut self.edit.tencent.secret_key,
             _ => return,
         };
-        let show = self.show_keys;
+        let show = self.shown_key.as_deref() == Some(id);
         let mut toggled = false;
         // 腾讯有 SecretID / SecretKey 两行：每行的「显示/隐藏」按钮 ID 必须按字段分开，
         // 否则 egui 会把两个按钮当成同一个控件，一次点击同时触发两次翻转（等于没点）。
@@ -2865,7 +2900,11 @@ impl SettingsApp {
             toggled = secret_form_row(ui, label, p, value, show);
         });
         if toggled {
-            self.show_keys = !self.show_keys;
+            if show {
+                self.shown_key = None;
+            } else {
+                self.shown_key = Some(id.to_string());
+            }
         }
     }
 }
@@ -2985,6 +3024,15 @@ fn zh_variant_label(v: ZhVariant) -> &'static str {
         ZhVariant::Traditional => "繁体（大陆）",
         ZhVariant::Taiwan => "台湾正体",
         ZhVariant::HongKong => "香港繁体",
+    }
+}
+
+/// 豆包延迟档位的下拉文字：把官方三档的含义直接写在下拉选项里。
+fn doubao_delay_label(v: DoubaoDelay) -> &'static str {
+    match v {
+        DoubaoDelay::Low => "低延迟（准确率相对较低）",
+        DoubaoDelay::Medium => "均衡（兼顾延迟与准确率）",
+        DoubaoDelay::High => "高准确（默认，延迟相对较高）",
     }
 }
 
@@ -3231,11 +3279,7 @@ fn stats_pill_width(ui: &egui::Ui, items: &[(&'static str, String); 3]) -> f32 {
 
 /// 画徽章底：同色 16% 叠在卡片上（颜色足够淡，不抢数字的视线）
 fn paint_badge_bg(painter: &egui::Painter, p: &Palette, center: egui::Pos2, color: Color32) {
-    painter.circle_filled(
-        center,
-        STATS_BADGE_D / 2.0,
-        blend_over(p.card, color, 0.16),
-    );
+    painter.circle_filled(center, STATS_BADGE_D / 2.0, blend_over(p.card, color, 0.16));
 }
 
 /// 麦克风徽章：淡珊瑚圆底 + 手绘小麦克风（对应「时长 / 条数」）
@@ -3243,10 +3287,7 @@ fn paint_mic_badge(painter: &egui::Painter, p: &Palette, center: egui::Pos2) {
     let color = p.coral;
     paint_badge_bg(painter, p, center, color);
     // 话筒机身
-    let body = egui::Rect::from_center_size(
-        center + egui::vec2(0.0, -1.8),
-        egui::vec2(4.4, 6.6),
-    );
+    let body = egui::Rect::from_center_size(center + egui::vec2(0.0, -1.8), egui::vec2(4.4, 6.6));
     painter.rect_filled(body, CornerRadius::same(2), color);
     // 下半圆支架
     let arc_c = center + egui::vec2(0.0, -0.8);
@@ -3258,10 +3299,7 @@ fn paint_mic_badge(painter: &egui::Painter, p: &Palette, center: egui::Pos2) {
     }
     // 竖杆 + 底座
     painter.line_segment(
-        [
-            center + egui::vec2(0.0, 3.1),
-            center + egui::vec2(0.0, 5.3),
-        ],
+        [center + egui::vec2(0.0, 3.1), center + egui::vec2(0.0, 5.3)],
         Stroke::new(1.5, color),
     );
     painter.line_segment(
@@ -3370,7 +3408,11 @@ fn status_pill(ui: &mut egui::Ui, p: &Palette, color: Color32, text: &str) -> eg
     let painter = ui.painter().clone();
     let w = status_pill_width(ui, text);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, PILL_H), egui::Sense::hover());
-    painter.rect_filled(rect, CornerRadius::same(PILL_RADIUS), tint_over(p.bg, color));
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(PILL_RADIUS),
+        tint_over(p.bg, color),
+    );
     painter.rect_stroke(
         rect,
         CornerRadius::same(PILL_RADIUS),
@@ -3398,8 +3440,7 @@ fn status_pill(ui: &mut egui::Ui, p: &Palette, color: Color32, text: &str) -> eg
 /// 放不下（四个修饰键 + 主键）就退回一整块截断键帽，宽度固定为 `KEYCAPS_W`，
 /// 不会把右边的「重新录制」挤出窗口；完整内容始终在悬停提示里。
 fn hotkey_caps(ui: &mut egui::Ui, p: &Palette, display: &str) -> egui::Response {
-    let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(KEYCAPS_W, 30.0), egui::Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(KEYCAPS_W, 30.0), egui::Sense::hover());
     let painter = ui.painter().clone();
     let font = egui::FontId::monospace(12.5);
     let measure = |s: &str| {
@@ -3459,10 +3500,8 @@ fn hotkey_caps(ui: &mut egui::Ui, p: &Palette, display: &str) -> egui::Response 
             x += w;
         }
     } else {
-        let cap = egui::Rect::from_min_size(
-            egui::pos2(rect.left(), y0),
-            egui::vec2(KEYCAPS_W, cap_h),
-        );
+        let cap =
+            egui::Rect::from_min_size(egui::pos2(rect.left(), y0), egui::vec2(KEYCAPS_W, cap_h));
         paint_cap(cap);
         let mut shown = display.to_string();
         while !shown.is_empty() && measure(&shown) > KEYCAPS_W - 16.0 {
@@ -3594,8 +3633,7 @@ fn toggle_glyph(ui: &mut egui::Ui, p: &Palette, on: bool, enabled: bool) {
         d / 2.0,
         Color32::from_black_alpha(if enabled { 32 } else { 18 }),
     );
-    ui.painter()
-        .circle_filled(egui::pos2(cx, cy), d / 2.0, dot);
+    ui.painter().circle_filled(egui::pos2(cx, cy), d / 2.0, dot);
 }
 
 /// 卡片内部的分组分隔线（比"再开一张卡片"省一大截高度）
@@ -3610,8 +3648,8 @@ fn sep(ui: &mut egui::Ui, p: &Palette) {
 
 /// 模型专属开关区专用的窄间隔分隔线（上下各 3px，比 `sep` 省 10px）。
 ///
-/// 为什么单独做一个：通用页下半部分行数最多（豆包 6 行），用普通 `sep`
-/// 会无谓拉长页面（`general_page_fits_for_every_provider` 卡的就是它）。
+/// 为什么单独做一个：识别选项页下半部分的模型专属区行数最多，用普通 `sep`
+/// 会无谓拉长页面；这里用紧一点的间距控制整页高度。
 /// 行与行之间的距离仍然看得见，只是不再留那么大空白。
 fn sep_tight(ui: &mut egui::Ui, p: &Palette) {
     ui.add_space(3.0);
@@ -3738,9 +3776,8 @@ fn primary_button(
         font,
         Color32::WHITE,
     );
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), text)
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), text));
     response
 }
 
@@ -4080,14 +4117,12 @@ fn segmented<T: Copy + PartialEq>(
             let response = if selected {
                 ui.add_sized(
                     [w, FORM_CTRL_H],
-                    egui::Button::new(
-                        button_text(label_of(*item)).strong().color(p.accent),
-                    )
-                    // 用 `tint_over` 而不是就地写一个透明度：那个常量是被
-                    // `palette_contrast_meets_wcag` 逐个校验过的。
-                    .fill(tint_over(base, p.accent))
-                    .stroke(Stroke::new(1.0, blend_over(p.border, p.accent, 0.65)))
-                    .corner_radius(CornerRadius::same(9)),
+                    egui::Button::new(button_text(label_of(*item)).strong().color(p.accent))
+                        // 用 `tint_over` 而不是就地写一个透明度：那个常量是被
+                        // `palette_contrast_meets_wcag` 逐个校验过的。
+                        .fill(tint_over(base, p.accent))
+                        .stroke(Stroke::new(1.0, blend_over(p.border, p.accent, 0.65)))
+                        .corner_radius(CornerRadius::same(9)),
                 )
             } else {
                 // 未选中项用状态化视觉：悬停 / 按下有淡 accent 底，文字色随状态微调
@@ -4152,7 +4187,13 @@ mod test_util {
         let shared = Arc::new(Shared::new(ctx));
         prepare(&shared);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        SettingsApp::new(cfg, shared_cfg, shared, tx, Arc::new(AtomicBool::new(false)))
+        SettingsApp::new(
+            cfg,
+            shared_cfg,
+            shared,
+            tx,
+            Arc::new(AtomicBool::new(false)),
+        )
     }
 }
 
@@ -4219,6 +4260,25 @@ mod tests {
         );
     }
 
+    /// 回归：有未保存改动时点「导入配置」必须拦住，不能把刚改的内容静默覆盖掉。
+    #[test]
+    fn import_refuses_to_overwrite_unsaved_edits() {
+        let mut app = test_util::app(Config::default(), |_| {});
+        app.edit.qwen.api_key = "sk-还没保存".into();
+        app.begin_import_config();
+        assert!(app.import_preview.is_none(), "未保存时不应进入导入确认");
+        assert_eq!(
+            app.edit.qwen.api_key, "sk-还没保存",
+            "编辑区内容必须原样保留"
+        );
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|s| !s.ok && s.text.contains("保存")),
+            "要明确告诉主人先保存或放弃再导入"
+        );
+    }
+
     /// 回归（「不保存」其实一样都没丢）：选「不保存」必须**真的**把改动丢掉。
     ///
     /// 设置窗实例整个进程只建一次（`main` 里 new 一次，之后窗口只是 hide/show），
@@ -4236,7 +4296,10 @@ mod tests {
 
         app.discard_changes();
 
-        assert_eq!(app.edit, app.saved, "丢弃之后 edit 必须回到上一次保存的样子");
+        assert_eq!(
+            app.edit, app.saved,
+            "丢弃之后 edit 必须回到上一次保存的样子"
+        );
         assert!(
             !app.has_unsaved_changes(),
             "丢弃之后不该还留着「未保存的改动」"
@@ -4262,7 +4325,10 @@ mod tests {
         for ms in [2000, 2500] {
             assert!(SILENCE_CHOICES.contains(&ms), "下拉里必须有 {ms} 毫秒档");
             let label = silence_label(ms);
-            assert!(label.contains(&ms.to_string()), "档位文字要写清毫秒数：{label}");
+            assert!(
+                label.contains(&ms.to_string()),
+                "档位文字要写清毫秒数：{label}"
+            );
         }
         let custom = silence_label(1234);
         assert!(custom.contains("1234"), "怪值要如实显示：{custom}");
@@ -4272,7 +4338,10 @@ mod tests {
     /// 繁体选项的文字必须能让人看懂是哪种繁体
     #[test]
     fn zh_variant_labels_are_distinct() {
-        let all: Vec<&str> = ZhVariant::ALL.iter().map(|v| zh_variant_label(*v)).collect();
+        let all: Vec<&str> = ZhVariant::ALL
+            .iter()
+            .map(|v| zh_variant_label(*v))
+            .collect();
         assert_eq!(all.len(), 4);
         assert!(all[0].contains("简体"));
         assert!(all[1].contains("繁体"));
@@ -4320,7 +4389,10 @@ mod tests {
             download_url: "https://example.invalid/1.5.0.exe".into(),
             digest: Some("sha256:abcdef".into()),
         })));
-        assert!(matches!(app.update, UpdateState::Found(_)), "应当停在等确认");
+        assert!(
+            matches!(app.update, UpdateState::Found(_)),
+            "应当停在等确认"
+        );
         let (line, _) = app.update_line(&p).expect("发现新版本时底部要有字");
         assert!(line.contains("1.5.0"), "要写清是哪个版本：{line}");
 
@@ -4342,12 +4414,11 @@ mod tests {
         // 4) 失败：**不占用底部那行**（否则后面所有状态消息都被它压住），
         //    原因走状态消息如实说出来
         app.apply_update_msg(UpdateMsg::Failed("下载失败：等待超时".into()));
+        assert!(app.update_line(&p).is_none(), "失败不该继续霸占底部那一行");
         assert!(
-            app.update_line(&p).is_none(),
-            "失败不该继续霸占底部那一行"
-        );
-        assert!(
-            app.status.as_ref().is_some_and(|s| !s.ok && s.text.contains("更新失败")),
+            app.status
+                .as_ref()
+                .is_some_and(|s| !s.ok && s.text.contains("更新失败")),
             "失败原因要进状态消息（主人可能只看底部那行）"
         );
     }
@@ -4364,18 +4435,14 @@ mod tests {
             done: 1024,
             total: 4096,
         };
-        let (line, _) = app
-            .status_line_content(&p)
-            .expect("下载中状态行应有内容");
+        let (line, _) = app.status_line_content(&p).expect("下载中状态行应有内容");
         assert!(
             line.contains("下载") && line.contains("25%"),
             "旧的识别错误挡住了下载进度：{line}"
         );
         // 更新失败后的新反馈同样不能被旧识别错误挡住
         app.apply_update_msg(UpdateMsg::Failed("下载失败：等待超时".into()));
-        let (line, _) = app
-            .status_line_content(&p)
-            .expect("更新失败反馈应可见");
+        let (line, _) = app.status_line_content(&p).expect("更新失败反馈应可见");
         assert!(
             line.contains("更新失败"),
             "新的失败反馈被旧识别错误挡住：{line}"
@@ -4388,7 +4455,10 @@ mod tests {
         let mut app = test_util::app(Config::default(), |_| {});
         assert!(!app.update_in_progress(), "空闲不拦退出");
         app.update = UpdateState::Checking;
-        assert!(!app.update_in_progress(), "只是查询版本不写程序文件，不拦退出");
+        assert!(
+            !app.update_in_progress(),
+            "只是查询版本不写程序文件，不拦退出"
+        );
         app.update = UpdateState::Installed {
             version: "1.5.0".into(),
         };
@@ -4398,7 +4468,10 @@ mod tests {
             done: 1,
             total: 10,
         };
-        assert!(app.update_in_progress(), "下载/替换期间退出会破坏 exe，必须拦下");
+        assert!(
+            app.update_in_progress(),
+            "下载/替换期间退出会破坏 exe，必须拦下"
+        );
         app.update = UpdateState::Restarting {
             version: "1.5.0".into(),
         };
@@ -4506,18 +4579,25 @@ mod tests {
         };
         app.restart_into_new_version();
         assert!(
-            app.restart_block.as_deref().is_some_and(|s| s.contains("录音")),
+            app.restart_block
+                .as_deref()
+                .is_some_and(|s| s.contains("录音")),
             "正在录音被拦下时，原因必须留在弹窗里：{:?}",
             app.restart_block
         );
-        assert!(matches!(app.update, UpdateState::Installed { .. }), "弹窗不能丢");
+        assert!(
+            matches!(app.update, UpdateState::Installed { .. }),
+            "弹窗不能丢"
+        );
 
         // 2) 有没保存的改动
         let mut app = test_util::app(Config::default(), |_| {});
         app.edit.qwen.api_key = "sk-改了一半".into();
         app.restart_into_new_version();
         assert!(
-            app.restart_block.as_deref().is_some_and(|s| s.contains("保存")),
+            app.restart_block
+                .as_deref()
+                .is_some_and(|s| s.contains("保存")),
             "未保存被拦下时，原因必须留在弹窗里：{:?}",
             app.restart_block
         );
@@ -4815,7 +4895,12 @@ mod tests {
             // 主按钮 / 开启态开关：深紫底 + 白字（底色换成深紫后重新校验对比度）
             check(dark, "主按钮文字", Color32::WHITE, p.primary);
             check(dark, "开启开关圆点", Color32::WHITE, p.primary);
-            check(dark, "选中的服务商文字", p.accent, tint_over(card, p.accent));
+            check(
+                dark,
+                "选中的服务商文字",
+                p.accent,
+                tint_over(card, p.accent),
+            );
             // 禁用控件：字是"正文色 × DISABLED_ALPHA"画上去的
             check(
                 dark,
@@ -4862,7 +4947,10 @@ mod tests {
                 ));
             });
             let (inactive, hovered, active, noninteractive, alpha) = got.expect("跑过一帧");
-            assert_eq!(inactive, p.text, "没悬停时控件文字要用正文色（dark={dark}）");
+            assert_eq!(
+                inactive, p.text,
+                "没悬停时控件文字要用正文色（dark={dark}）"
+            );
             assert_eq!(hovered, p.text, "鼠标划过时文字不许变色（dark={dark}）");
             assert_eq!(active, p.text, "按下时文字不许变色（dark={dark}）");
             assert_eq!(
@@ -4892,7 +4980,9 @@ mod tests {
         app.edit.qwen.api_key = "sk-未保存".into();
         app.warn_unsaved_before_quit();
         assert!(
-            app.status.as_ref().is_some_and(|s| !s.ok && s.text.contains("保存")),
+            app.status
+                .as_ref()
+                .is_some_and(|s| !s.ok && s.text.contains("保存")),
             "托盘退出被拦下要让主人看见原因"
         );
     }
@@ -4913,10 +5003,16 @@ mod tests {
             "真正需要看一眼的时候才亮提醒色"
         );
         snap.error = Some("网络不通".into());
-        assert_eq!(pill_state(&snap, false, true, false, &p), (p.danger, "出错了"));
+        assert_eq!(
+            pill_state(&snap, false, true, false, &p),
+            (p.danger, "出错了")
+        );
         snap.error = None;
         snap.recording = true;
-        assert_eq!(pill_state(&snap, false, true, false, &p), (p.danger, "录音中"));
+        assert_eq!(
+            pill_state(&snap, false, true, false, &p),
+            (p.danger, "录音中")
+        );
 
         // 有改动还没保存：黄色「未保存」顶掉绿色「就绪」，也优先于挂了很久的普通提示
         snap.recording = false;
@@ -4935,7 +5031,10 @@ mod tests {
         snap.notice = None;
         // 录音中/识别中/出错/未配置 仍保持原来的优先级
         snap.recording = true;
-        assert_eq!(pill_state(&snap, false, true, true, &p), (p.danger, "录音中"));
+        assert_eq!(
+            pill_state(&snap, false, true, true, &p),
+            (p.danger, "录音中")
+        );
         snap.recording = false;
         assert_eq!(
             pill_state(&snap, false, false, true, &p),
@@ -4988,7 +5087,10 @@ mod tests {
         editing.qwen.api_key = "sk-half-typed".into();
         let disk = overlay_size_disk_copy(&saved, OverlaySize::Large);
         assert_eq!(disk.options.overlay_size, OverlaySize::Large);
-        assert_eq!(disk.qwen.api_key, "sk-saved", "不能顺手写进未保存的 API Key");
+        assert_eq!(
+            disk.qwen.api_key, "sk-saved",
+            "不能顺手写进未保存的 API Key"
+        );
         assert_ne!(disk, editing);
     }
 
@@ -5153,8 +5255,11 @@ mod layout {
     /// 底部区域（按需出现的极窄状态行 + 按钮行）占窗口最底下这一块，
     /// 量"内容总高"时整块排除
     const BOTTOM_RESERVED: f32 = 90.0;
-    /// 通用页合并原「高级」页后的内容高度预算（页面可滚动，只防无意撑高）
+    /// 通用页高度预算（页面可滚动，只防无意撑高）
     const GENERAL_MAX_H: f32 = 1050.0;
+    /// 识别选项页如今除了通用识别开关，还承载当前服务商专属设置（豆包最多）；
+    /// 页面本身可滚动，给一个比旧预算宽裕的上限，只防布局异常撑高。
+    const OPTIONS_MAX_H: f32 = 1100.0;
 
     impl Snapshot {
         fn sizes(&self) -> impl Iterator<Item = (f32, f32)> + '_ {
@@ -5187,9 +5292,7 @@ mod layout {
         pub fn card_count(&self, card: [u8; 4]) -> usize {
             self.rects
                 .iter()
-                .filter(|r| {
-                    r.fill == card && r.w > 400.0 && r.w < PANEL_MIN_W && r.h > 40.0
-                })
+                .filter(|r| r.fill == card && r.w > 400.0 && r.w < PANEL_MIN_W && r.h > 40.0)
                 .count()
         }
     }
@@ -5368,15 +5471,20 @@ mod layout {
         }
     }
 
-    /// 验收线 2：每个页签一屏放得下（560 高的最小窗口不滚也能看到大部分内容），
-    /// 卡片每页一张（识别选项页行数最多，是最紧的一页）。
-    /// 「通用」页合并了原「高级」页内容，高度预算单独放宽（页面本身可滚动）。
+    /// 验收线 2：每个页签内容高度在合理预算内（窗口可滚动），卡片每页一张。
+    /// 识别选项页现在承载服务商专属设置，高度预算单独放宽。
     #[test]
     fn content_is_compact() {
         for tab in Tab::ALL {
             let snap = probe_tab(Config::default(), 580.0, 1500.0, |_| {}, tab);
             let h = snap.content_height();
-            let budget = if tab == Tab::General { GENERAL_MAX_H } else if tab == Tab::Options { 780.0 } else { 600.0 };
+            let budget = if tab == Tab::General {
+                GENERAL_MAX_H
+            } else if tab == Tab::Options {
+                OPTIONS_MAX_H
+            } else {
+                600.0
+            };
             assert!(
                 h <= budget,
                 "{:?} 页内容总高 {h}px，超了（预算 {budget}px）",
@@ -5391,11 +5499,8 @@ mod layout {
         }
     }
 
-    /// 通用页下半部分按服务商显示不同的模型开关：三家都不许把窗口撑宽，
-    /// 且高度不许超过合并后的预算。
-    ///
-    /// 为什么要三家都量：只跑默认配置（千问），豆包/腾讯的专属行根本不会
-    /// 被渲染到 —— 那两家的行一旦变宽变高，原来的测试一条都发现不了。
+    /// 通用页只放三家共用的应用设置：不再出现任何模型专属项，也不许撑宽/撑高。
+    /// 三家都要量，避免只测默认千问时装了专属行却漏检。
     #[test]
     fn general_page_fits_for_every_provider() {
         for provider in Provider::ALL {
@@ -5414,27 +5519,98 @@ mod layout {
                 widest <= 580.5,
                 "{provider:?} 的通用页有 {widest:.1} 宽的控件，把面板撑出窗口了"
             );
+            for exclusive in [
+                "数字转书面格式",
+                "首字加速",
+                "输出繁体",
+                "停顿断句",
+                "拾音模式",
+                "保留方言说法",
+                "上下文提示词",
+                "敏感词",
+                "延迟档位",
+            ] {
+                assert!(
+                    snap.text_y(exclusive).is_none(),
+                    "{provider:?} 的「{exclusive}」是模型专属项，不应再留在通用页"
+                );
+            }
+        }
+    }
+
+    /// 「识别选项」页放当前服务商专属设置：豆包有延迟/数字/繁体/首字加速等，
+    /// 千问有拾音/方言/上下文等，互不串台；三家都保留共用识别开关与「热词增强」。
+    /// 页面可滚动，高度在 OPTIONS_MAX_H 内且不撑宽。
+    #[test]
+    fn options_page_fits_for_every_provider() {
+        let qwen = probe_tab(Config::default(), 580.0, 1500.0, |_| {}, Tab::Options);
+        for label in [
+            "停顿断句",
+            "拾音模式",
+            "保留方言说法",
+            "敏感词",
+            "上下文提示词",
+        ] {
             assert!(
-                snap.text_y("数字转书面格式").is_some(),
-                "{provider:?} 的通用页必须有「数字转书面格式」这一行"
+                qwen.text_y(label).is_some(),
+                "千问识别选项页缺少专属项「{label}」"
+            );
+        }
+        for label in ["延迟档位", "数字转书面格式", "首字加速", "输出繁体"] {
+            assert!(
+                qwen.text_y(label).is_none(),
+                "千问识别选项页不应出现豆包专属项「{label}」"
             );
         }
 
-        // 千问没有 ITN 开关：必须灰掉并把原因写在行里，不能装作能拨
-        let snap = probe_tab(Config::default(), 580.0, 1500.0, |_| {}, Tab::General);
-        assert!(
-            snap.texts.iter().any(|t| t.s.contains("官方未提供开关")),
-            "千问的「数字转书面格式」必须写明官方不支持"
+        let doubao = probe_tab(
+            Config {
+                provider: Provider::Doubao,
+                ..Config::default()
+            },
+            580.0,
+            1500.0,
+            |_| {},
+            Tab::Options,
         );
-    }
+        for label in [
+            "延迟档位",
+            "数字转书面格式",
+            "停顿断句",
+            "输出繁体",
+            "首字加速",
+            "敏感词",
+        ] {
+            assert!(
+                doubao.text_y(label).is_some(),
+                "豆包识别选项页缺少专属项「{label}」"
+            );
+        }
+        for label in ["拾音模式", "保留方言说法", "上下文提示词"] {
+            assert!(
+                doubao.text_y(label).is_none(),
+                "豆包识别选项页不应出现千问专属项「{label}」"
+            );
+        }
 
-    /// 「识别选项」页三家都要一屏放得下，且都有可用的「热词增强」开关
-    /// （腾讯换回实时 Hy-ASR 后也支持临时热词表）。
-    ///
-    /// 三家行数不一样（豆包多一行高精度、腾讯的说明更长会换行），
-    /// 只量默认的千问会漏掉另外两家把页面顶高的情况。
-    #[test]
-    fn options_page_fits_for_every_provider() {
+        let tencent = probe_tab(
+            Config {
+                provider: Provider::Tencent,
+                ..Config::default()
+            },
+            580.0,
+            1500.0,
+            |_| {},
+            Tab::Options,
+        );
+        assert!(
+            tencent
+                .texts
+                .iter()
+                .any(|t| t.s.contains("当前没有专属可调设置")),
+            "腾讯识别选项页应说明模型自动处理、没有专属可调设置"
+        );
+
         for provider in Provider::ALL {
             let cfg = Config {
                 provider,
@@ -5443,8 +5619,8 @@ mod layout {
             let snap = probe_tab(cfg.clone(), 580.0, 1500.0, |_| {}, Tab::Options);
             let h = snap.content_height();
             assert!(
-                h <= 780.0,
-                "{provider:?} 的识别选项页内容总高 {h}px，超了预算（780px）"
+                h <= OPTIONS_MAX_H,
+                "{provider:?} 的识别选项页内容总高 {h}px，超了预算（{OPTIONS_MAX_H}px）"
             );
             assert!(
                 snap.text_y("热词增强").is_some(),
@@ -5458,27 +5634,74 @@ mod layout {
                 !snap.texts.iter().any(|t| t.s.contains("未提供热词参数")),
                 "{provider:?} 已支持热词，不能还显示旧的禁用说明"
             );
+            assert!(
+                snap.text_y("剪贴板粘贴兜底").is_none(),
+                "剪贴板粘贴兜底已删除，只保留结果总留一份"
+            );
+            assert!(
+                snap.text_y("结果总留一份到剪贴板").is_some(),
+                "识别选项页要保留「结果总留一份到剪贴板」"
+            );
         }
     }
 
-    /// 原来的「高级」页已经并进「通用」页：通用设置在上、模型专属开关在下，
-    /// 页签栏里不再单独出现「高级」。
+    /// 模型专属设置已从「通用」搬到「识别选项」各自的服务商区块：豆包专属归豆包、
+    /// 千问专属归千问；悬浮条页签已并入「通用」，总共三个页签。
     #[test]
-    fn general_page_merges_the_old_advanced_settings() {
-        assert_eq!(Tab::ALL.len(), 4, "页签应只剩四个");
+    fn provider_specific_settings_live_in_options_page_not_general() {
+        assert_eq!(Tab::ALL.len(), 3, "页签应只剩三个");
         assert!(
-            !Tab::ALL.iter().any(|t| t.label() == "高级"),
-            "「高级」页签已合并进「通用」"
+            !Tab::ALL
+                .iter()
+                .any(|t| t.label() == "高级" || t.label() == "悬浮条"),
+            "不应重新出现「高级」或独立的「悬浮条」页签"
         );
-        let snap = probe_tab(Config::default(), 580.0, 1500.0, |_| {}, Tab::General);
-        let hotkey_y = snap.text_y("快捷键").expect("通用页要有快捷键设置");
-        let dict_y = snap
-            .text_y("保留方言说法")
-            .expect("原高级页内容必须在通用页里");
+        let general_qwen = probe_tab(Config::default(), 580.0, 1500.0, |_| {}, Tab::General);
         assert!(
-            dict_y > hotkey_y,
-            "通用内容在上面、原高级内容在下面：快捷键 y={hotkey_y}，模型开关 y={dict_y}"
+            general_qwen.text_y("快捷键").is_some(),
+            "通用页仍保留共用设置"
         );
+        let options_qwen = probe_tab(Config::default(), 580.0, 1500.0, |_| {}, Tab::Options);
+        for label in ["上下文提示词", "保留方言说法", "拾音模式"] {
+            assert!(
+                general_qwen.text_y(label).is_none(),
+                "千问专属「{label}」不应留在通用页"
+            );
+            assert!(
+                options_qwen.text_y(label).is_some(),
+                "千问专属「{label}」应在识别选项页"
+            );
+        }
+        let general_doubao = probe_tab(
+            Config {
+                provider: Provider::Doubao,
+                ..Config::default()
+            },
+            580.0,
+            1500.0,
+            |_| {},
+            Tab::General,
+        );
+        let options_doubao = probe_tab(
+            Config {
+                provider: Provider::Doubao,
+                ..Config::default()
+            },
+            580.0,
+            1500.0,
+            |_| {},
+            Tab::Options,
+        );
+        for label in ["首字加速", "数字转书面格式"] {
+            assert!(
+                general_doubao.text_y(label).is_none(),
+                "豆包专属「{label}」不应留在通用页"
+            );
+            assert!(
+                options_doubao.text_y(label).is_some(),
+                "豆包专属「{label}」应在识别选项页"
+            );
+        }
     }
 
     /// 语音服务页的服务商是下拉栏：当前显示选中服务商的名字，下方跟着对应凭据。
@@ -5500,14 +5723,86 @@ mod layout {
             snap.texts.iter().any(|t| t.s == "豆包（火山引擎）"),
             "切到豆包后下拉栏要显示豆包"
         );
-        assert!(snap.text_y("资源 ID").is_some(), "豆包要显示自己的凭据字段");
-        assert!(snap.text_y("接口地址").is_none(), "豆包不该显示千问/腾讯的接口地址");
+        assert!(
+            snap.text_y("API Key").is_some(),
+            "豆包要显示 API Key 输入框"
+        );
+        assert!(
+            snap.text_y("资源 ID").is_none(),
+            "新版实时接口只需要 API Key，不再展示旧资源 ID 输入框"
+        );
+        assert!(
+            snap.text_y("接口地址").is_none(),
+            "豆包不该显示千问/腾讯的接口地址"
+        );
     }
 
-    /// 悬浮条页要有全部控制项：开关、三档大小、锁定、恢复默认位置。
+    /// 主需求：豆包在「识别选项」页显示延迟档位下拉，默认 high，三档齐全；
+    /// 其他服务商不显示；旧「高精度模式」开关已移除（它不是 delay）。
     #[test]
-    fn overlay_page_exposes_all_controls() {
-        let snap = probe_tab(Config::default(), 580.0, 1500.0, |_| {}, Tab::Overlay);
+    fn doubao_delay_dropdown_is_in_options_page_with_high_default() {
+        let doubao = Config {
+            provider: Provider::Doubao,
+            ..Config::default()
+        };
+        let snap = probe_tab(doubao, 580.0, 1500.0, |_| {}, Tab::Options);
+        assert!(
+            snap.text_y("延迟档位").is_some(),
+            "识别选项页缺少豆包「延迟档位」下拉栏"
+        );
+        assert!(
+            snap.texts
+                .iter()
+                .any(|t| t.s == "高准确（默认，延迟相对较高）"),
+            "默认档位必须显示高准确 high，实际文字：{:?}",
+            snap.texts.iter().map(|t| t.s.as_str()).collect::<Vec<_>>()
+        );
+        // 三档选项文字必须和官方含义对应
+        assert_eq!(
+            doubao_delay_label(DoubaoDelay::Low),
+            "低延迟（准确率相对较低）"
+        );
+        assert_eq!(
+            doubao_delay_label(DoubaoDelay::Medium),
+            "均衡（兼顾延迟与准确率）"
+        );
+        assert_eq!(
+            doubao_delay_label(DoubaoDelay::High),
+            "高准确（默认，延迟相对较高）"
+        );
+
+        let general = probe_tab(
+            Config {
+                provider: Provider::Doubao,
+                ..Config::default()
+            },
+            580.0,
+            1500.0,
+            |_| {},
+            Tab::General,
+        );
+        assert!(
+            general.text_y("高精度模式").is_none(),
+            "旧「高精度模式」开关已被延迟档位取代，不能继续出现"
+        );
+
+        for provider in [Provider::Qwen, Provider::Tencent] {
+            let cfg = Config {
+                provider,
+                ..Config::default()
+            };
+            let snap = probe_tab(cfg, 580.0, 1500.0, |_| {}, Tab::Options);
+            assert!(
+                snap.text_y("延迟档位").is_none(),
+                "{provider:?} 没有豆包的 delay 参数，不应显示该下拉栏"
+            );
+        }
+    }
+
+    /// 悬浮条设置已并入「通用」页顶部：要有全部控制项，并且排在原通用设置（快捷键等）上面。
+    #[test]
+    fn general_page_exposes_overlay_controls_at_top() {
+        let snap = probe_tab(Config::default(), 580.0, 1500.0, |_| {}, Tab::General);
         for text in [
             "录音悬浮条",
             "悬浮条大小",
@@ -5518,20 +5813,33 @@ mod layout {
             "悬浮条位置",
             "恢复默认位置",
         ] {
-            assert!(snap.text_y(text).is_some(), "悬浮条页缺少「{text}」");
+            assert!(
+                snap.text_y(text).is_some(),
+                "通用页缺少原悬浮条设置「{text}」"
+            );
         }
         assert!(
             snap.texts.iter().any(|t| t.s.contains("Esc")),
-            "悬浮条页要说明 Esc 可以取消本次输入"
+            "悬浮条设置要说明 Esc 可以取消本次输入"
         );
+        let hotkey_y = snap.text_y("快捷键").expect("通用页的快捷键设置");
+        for overlay_label in ["录音悬浮条", "悬浮条大小", "恢复默认位置"] {
+            let y = snap
+                .text_y(overlay_label)
+                .unwrap_or_else(|| panic!("缺少原悬浮条设置「{overlay_label}」"));
+            assert!(
+                y < hotkey_y,
+                "原悬浮条设置「{overlay_label}」应在通用页最上面（y={y}，快捷键 y={hotkey_y}）"
+            );
+        }
     }
 
-    /// 敏感词标签输入框：已有词以独立标签显示（带删除 ×），不撑破窗口。
+    /// 敏感词标签输入框（现位于识别选项页的模型专属区）：已有词以独立标签显示、不撑破窗口。
     #[test]
-    fn sensitive_words_render_as_chips_in_general_page() {
+    fn sensitive_words_render_as_chips_in_options_page() {
         let mut cfg = full_cfg();
         cfg.options.sensitive_words = "密码,身份证,银行卡".into();
-        let snap = probe_tab(cfg, 580.0, 1500.0, |_| {}, Tab::General);
+        let snap = probe_tab(cfg, 580.0, 1500.0, |_| {}, Tab::Options);
         assert!(snap.text_y("敏感词").is_some(), "敏感词设置项还在");
         for w in ["密码", "身份证", "银行卡"] {
             assert!(snap.texts.iter().any(|t| t.s == w), "标签「{w}」没显示出来");
@@ -5576,13 +5884,20 @@ mod layout {
     fn general_page_has_sound_toggle_and_volume_slider() {
         let snap = probe_tab(Config::default(), 580.0, 1500.0, |_| {}, Tab::General);
         assert!(snap.text_y("提示音").is_some(), "通用页要有提示音开关");
-        assert!(snap.text_y("提示音音量").is_some(), "通用页要有提示音音量滑块");
         assert!(
-            snap.texts.iter().any(|t| t.s.contains("咚") && t.s.contains("叮")),
+            snap.text_y("提示音音量").is_some(),
+            "通用页要有提示音音量滑块"
+        );
+        assert!(
+            snap.texts
+                .iter()
+                .any(|t| t.s.contains("咚") && t.s.contains("叮")),
             "说明要写清楚开始「咚」、结束「叮」"
         );
         assert!(
-            snap.texts.iter().any(|t| t.s.contains("0%") && t.s.contains("200%")),
+            snap.texts
+                .iter()
+                .any(|t| t.s.contains("0%") && t.s.contains("200%")),
             "音量说明要写清 0%～200% 的范围"
         );
         // 音量数值现在由固定宽度的整段文字显示（不再用 egui 自带数值框）
@@ -5630,13 +5945,20 @@ mod layout {
     #[test]
     fn a_long_microphone_name_keeps_the_row_inside_the_window() {
         let long = "耳机麦克风 (Jabra Evolve2 65 Hands-Free AG Audio)";
-        let snap = probe_with(full_cfg(), 580.0, 1500.0, |_| {}, Tab::General, |app| {
-            app.mics = vec![audio::MicDevice {
-                id: "wasapi:long".into(),
-                label: long.into(),
-            }];
-            app.edit.options.mic_device = "wasapi:long".into();
-        });
+        let snap = probe_with(
+            full_cfg(),
+            580.0,
+            1500.0,
+            |_| {},
+            Tab::General,
+            |app| {
+                app.mics = vec![audio::MicDevice {
+                    id: "wasapi:long".into(),
+                    label: long.into(),
+                }];
+                app.edit.options.mic_device = "wasapi:long".into();
+            },
+        );
         let mut bad = Vec::new();
         for t in &snap.texts {
             if t.y > snap.h - BOTTOM_RESERVED {
@@ -5708,7 +6030,11 @@ mod layout {
                 ));
             }
         }
-        assert!(bad.is_empty(), "底部区域有文字超出窗口：\n{}", bad.join("\n"));
+        assert!(
+            bad.is_empty(),
+            "底部区域有文字超出窗口：\n{}",
+            bad.join("\n")
+        );
     }
 
     /// 新胶囊要对齐：统计文字和状态文字在同一水平线上，统计胶囊高 32 且真的画出来了
@@ -5746,9 +6072,16 @@ mod layout {
         let p = Palette::of(false);
         let cfg = full_cfg();
         for w in [580.0, 520.0] {
-            let snap = probe_with(cfg.clone(), w, 1500.0, |_| {}, Tab::Options, |app| {
-                app.edit.options.smooth = !app.edit.options.smooth;
-            });
+            let snap = probe_with(
+                cfg.clone(),
+                w,
+                1500.0,
+                |_| {},
+                Tab::Options,
+                |app| {
+                    app.edit.options.smooth = !app.edit.options.smooth;
+                },
+            );
             assert!(
                 snap.texts.iter().any(|t| t.s == "未保存" && t.y < 60.0),
                 "{w} 宽：有改动时右上角应显示「未保存」"
@@ -5873,7 +6206,10 @@ mod layout {
         let snap = probe_tab(cfg, 580.0, 1500.0, |_| {}, Tab::Service);
         assert!(snap.text_y("个人词典（即时热词）").is_some());
         for w in ["宝可梦", "张三丰", "BBVoxi"] {
-            assert!(snap.texts.iter().any(|t| t.s == w), "热词标签「{w}」没显示出来");
+            assert!(
+                snap.texts.iter().any(|t| t.s == w),
+                "热词标签「{w}」没显示出来"
+            );
         }
         assert!(
             snap.texts.iter().filter(|t| t.s == "×").count() >= 3,
@@ -5917,7 +6253,10 @@ mod layout {
             !snap.texts.iter().any(|t| t.s == "转写结果"),
             "「转写结果」标签已经去掉，省出空间给更多记录"
         );
-        assert!(snap.texts.iter().any(|t| t.s == "清空"), "右上角要有「清空」按钮");
+        assert!(
+            snap.texts.iter().any(|t| t.s == "清空"),
+            "右上角要有「清空」按钮"
+        );
         assert!(
             snap.texts.iter().any(|t| t.s == "01:18:57"),
             "当天的记录显示时:分:秒"
@@ -6145,7 +6484,13 @@ mod layout {
                 continue;
             }
             if t.x + t.w > snap.w - 4.0 {
-                bad.push(format!("x={:.1} w={:.1} right={:.1}：{:?}", t.x, t.w, t.x + t.w, t.s));
+                bad.push(format!(
+                    "x={:.1} w={:.1} right={:.1}：{:?}",
+                    t.x,
+                    t.w,
+                    t.x + t.w,
+                    t.s
+                ));
             }
         }
         assert!(bad.is_empty(), "状态行有文字超出窗口：\n{}", bad.join("\n"));
@@ -6164,7 +6509,13 @@ mod layout {
             let mut bad = Vec::new();
             for t in &snap.texts {
                 if t.x + t.w > snap.w - 4.0 {
-                    bad.push(format!("x={:.1} w={:.1} right={:.1}：{:?}", t.x, t.w, t.x + t.w, t.s));
+                    bad.push(format!(
+                        "x={:.1} w={:.1} right={:.1}：{:?}",
+                        t.x,
+                        t.w,
+                        t.x + t.w,
+                        t.s
+                    ));
                 }
             }
             assert!(
@@ -6195,30 +6546,77 @@ mod layout {
         };
         let snap = probe_tab(cfg, 580.0, 1500.0, |_| {}, Tab::Service);
         assert!(snap.text_y("AppID").is_some(), "腾讯页缺少「AppID」输入框");
-        assert!(snap.text_y("SecretID").is_some(), "腾讯页缺少「SecretID」输入框");
-        assert!(snap.text_y("SecretKey").is_some(), "腾讯页缺少「SecretKey」输入框");
-        assert!(snap.text_y("引擎").is_some(), "腾讯页缺少「引擎」说明");
-        assert!(snap.text_y("接口地址").is_none(), "腾讯实时地址固定，不应再显示旧接口地址框");
         assert!(
-            snap.texts.iter().any(|t| t.s == "Hy-ASR"),
-            "无论旧配置里存了什么旧模型名，面板都要显示固定引擎 Hy-ASR"
+            snap.text_y("SecretID").is_some(),
+            "腾讯页缺少「SecretID」输入框"
         );
         assert!(
-            !snap.texts.iter().any(|t| t.s == "hy-asr-3.0"),
+            snap.text_y("SecretKey").is_some(),
+            "腾讯页缺少「SecretKey」输入框"
+        );
+        assert!(snap.text_y("引擎").is_some(), "腾讯页缺少「引擎」说明");
+        assert!(
+            snap.text_y("接口地址").is_none(),
+            "腾讯实时地址固定，不应再显示旧接口地址框"
+        );
+        assert!(
+            snap.texts
+                .iter()
+                .any(|t| t.s == "Hy-ASR（混元 Hy ASR 3.0）"),
+            "无论旧配置里存了什么旧模型名，面板都要显示固定引擎 Hy-ASR 并注明对应混元 Hy ASR 3.0"
+        );
+        assert!(
+            !snap.texts.iter().any(|t| t.s.contains("hy-asr-3.0")),
             "错误模型名 hy-asr-3.0 不能再显示在腾讯面板里"
+        );
+
+        // 旧配置/备份若保留了其他引擎名，界面要如实显示实际请求会发送的引擎，不能谎称 Hy-ASR
+        let custom = Config {
+            provider: Provider::Tencent,
+            tencent: crate::config::TencentConfig {
+                engine_model_type: "16k_zh_en".into(),
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let snap = probe_tab(custom, 580.0, 1500.0, |_| {}, Tab::Service);
+        assert!(
+            snap.texts
+                .iter()
+                .any(|t| t.s.contains("16k_zh_en（非默认，实际发送此引擎）")),
+            "自定义引擎要按实际发送值显示，实际文字：{:?}",
+            snap.texts.iter().map(|t| t.s.as_str()).collect::<Vec<_>>()
+        );
+        assert!(
+            !snap
+                .texts
+                .iter()
+                .any(|t| t.s == "Hy-ASR（混元 Hy ASR 3.0）"),
+            "实际发送 16k_zh_en 时不能显示成 Hy-ASR"
         );
     }
 
-    /// 千问的「上下文提示词」开关、取最近 N 条数字框、拾音模式下拉只在千问下显示，
-    /// 且数字框显示默认值 3 条；streaming 模型下写明置灰原因。
+    /// 千问的「上下文提示词」开关、取最近 N 条数字框、拾音模式下拉只在千问的识别选项页显示，
+    /// 且数字框显示默认值 3 条；旧 3.0 模型下写明置灰原因。
     #[test]
     fn qwen_context_control_is_visible_only_for_qwen() {
-        let qwen = probe_tab(Config::default(), 580.0, 1500.0, |_| {}, Tab::General);
-        assert!(qwen.text_y("上下文提示词").is_some(), "千问通用页缺少上下文提示词开关");
-        assert!(qwen.text_y("取最近 N 条").is_some(), "千问通用页缺少「取最近 N 条」数字框");
-        assert!(qwen.text_y("拾音模式").is_some(), "千问通用页缺少拾音模式下拉框");
+        let qwen = probe_tab(Config::default(), 580.0, 1500.0, |_| {}, Tab::Options);
         assert!(
-            qwen.texts.iter().any(|t| t.s.contains("近场（near_meeting_16k）")),
+            qwen.text_y("上下文提示词").is_some(),
+            "千问识别选项页缺少上下文提示词开关"
+        );
+        assert!(
+            qwen.text_y("取最近 N 条").is_some(),
+            "千问识别选项页缺少「取最近 N 条」数字框"
+        );
+        assert!(
+            qwen.text_y("拾音模式").is_some(),
+            "千问识别选项页缺少拾音模式下拉框"
+        );
+        assert!(
+            qwen.texts
+                .iter()
+                .any(|t| t.s.contains("近场（near_meeting_16k）")),
             "拾音模式默认应显示近场"
         );
         assert!(
@@ -6231,19 +6629,56 @@ mod layout {
             qwen.text_y("上下文热提示词").is_none(),
             "旧版背景文字输入框已由「取最近 N 条」历史上下文功能替代"
         );
-        // streaming 默认模型下：上下文参数仅 message 支持，提示里要说明置灰原因
+        // 默认 3.1 streaming 模型官方支持上下文，不能再显示「当前 streaming 模型不支持」；
+        // 换成旧 3.0 模型时才置灰并写明原因。
         assert!(
-            qwen.texts.iter().any(|t| t.s.contains("当前 streaming 模型不支持")),
-            "streaming 模型下要写明上下文提示词置灰原因"
+            !qwen
+                .texts
+                .iter()
+                .any(|t| t.s.contains("不支持上下文提示词")),
+            "默认 3.1 streaming 模型应可用，不能显示置灰原因"
+        );
+        let old_qwen = Config {
+            qwen: crate::config::QwenConfig {
+                model: "qwen-audio-3.0-asr-flash-streaming".into(),
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let old_snap = probe_tab(old_qwen, 580.0, 1500.0, |_| {}, Tab::Options);
+        assert!(
+            old_snap
+                .texts
+                .iter()
+                .any(|t| t.s.contains("不支持上下文提示词")),
+            "旧 3.0 模型下要写明上下文提示词置灰原因"
+        );
+        assert!(
+            old_snap
+                .texts
+                .iter()
+                .any(|t| t.s.contains("拾音模式仅千问 3.1 系列模型支持")),
+            "旧模型下拾音模式要置灰并写明原因，不能是假开关"
+        );
+        assert!(
+            old_snap
+                .texts
+                .iter()
+                .any(|t| t.s.contains("当前旧/自定义模型不会发送此参数")),
+            "旧模型下保留方言说法也要置灰并写明原因"
         );
         for provider in [Provider::Doubao, Provider::Tencent] {
-            let cfg = Config { provider, ..Config::default() };
-            let snap = probe_tab(cfg, 580.0, 1500.0, |_| {}, Tab::General);
+            let cfg = Config {
+                provider,
+                ..Config::default()
+            };
+            let snap = probe_tab(cfg, 580.0, 1500.0, |_| {}, Tab::Options);
             assert!(
                 snap.text_y("上下文提示词").is_none()
                     && snap.text_y("取最近 N 条").is_none()
-                    && snap.text_y("拾音模式").is_none(),
-                "{provider:?} 不应显示千问专属的上下文开关"
+                    && snap.text_y("拾音模式").is_none()
+                    && snap.text_y("保留方言说法").is_none(),
+                "{provider:?} 不应显示千问专属的上下文/拾音/方言开关"
             );
         }
     }
@@ -6253,10 +6688,17 @@ mod layout {
     fn microphone_enum_error_does_not_claim_device_is_offline() {
         let mut cfg = full_cfg();
         cfg.options.mic_device = "wasapi:old".into();
-        let snap = probe_with(cfg, 580.0, 1500.0, |_| {}, Tab::General, |app| {
-            app.mics.clear();
-            app.mics_error = Some("枚举失败".into());
-        });
+        let snap = probe_with(
+            cfg,
+            580.0,
+            1500.0,
+            |_| {},
+            Tab::General,
+            |app| {
+                app.mics.clear();
+                app.mics_error = Some("枚举失败".into());
+            },
+        );
         assert!(
             !snap.texts.iter().any(|t| t.s.contains("不在线")),
             "枚举失败时界面不能编造'设备不在线'"
@@ -6357,9 +6799,7 @@ mod layout {
             });
         });
         assert!(
-            snap.texts
-                .iter()
-                .any(|t| t.s.contains("已识别到的文字")),
+            snap.texts.iter().any(|t| t.s.contains("已识别到的文字")),
             "错误提示占着状态行时，测试识别结果不能被藏起来"
         );
     }
@@ -6480,11 +6920,7 @@ mod layout {
             snap.rects
                 .iter()
                 .filter(|r| {
-                    r.fill == fill
-                        && r.x < g.x
-                        && r.x + r.w > g.x
-                        && r.y < g.y
-                        && r.y + r.h > g.y
+                    r.fill == fill && r.x < g.x && r.x + r.w > g.x && r.y < g.y && r.y + r.h > g.y
                 })
                 .map(|r| r.w)
                 .fold(0.0f32, f32::max)
@@ -6576,7 +7012,9 @@ mod layout {
             },
         );
         assert!(
-            out.shapes.iter().any(|cs| matches!(&cs.shape, egui::Shape::Rect(r)
+            out.shapes
+                .iter()
+                .any(|cs| matches!(&cs.shape, egui::Shape::Rect(r)
                 if r.fill == p.primary && r.rect.width() >= 68.0 && r.rect.height() >= 33.0)),
             "primary_button 应为深紫实心底"
         );
@@ -6639,9 +7077,7 @@ mod layout {
         let card = snap
             .rects
             .iter()
-            .find(|r| {
-                r.fill == p.card.to_array() && r.w > 500.0 && r.w < 560.0 && r.h > 100.0
-            })
+            .find(|r| r.fill == p.card.to_array() && r.w > 500.0 && r.w < 560.0 && r.h > 100.0)
             .expect("服务页卡片");
         let content_right = card.x + card.w - 18.0;
         assert!(
@@ -6714,13 +7150,13 @@ mod layout {
             cont.x + cont.w
         );
 
-        // 3) 识别选项页：识别语言下拉、开关轨道、配置备份按钮都对齐同一条右边界
-        // 千问/腾讯的识别语言只有“自动”且禁用，这里用豆包（仍可选择语言）量可选下拉的边界。
+        // 3) 识别选项页：延迟档位下拉、开关轨道、配置备份按钮都对齐同一条右边界
+        // 用豆包量可选下拉（延迟档位）的边界。
         let mut opt_cfg = full_cfg();
         opt_cfg.provider = Provider::Doubao;
         let opt = probe_tab(opt_cfg, 580.0, 1500.0, |_| {}, Tab::Options);
-        let lang_ty = opt.text_y("识别语言").expect("识别语言行");
-        let lang = opt
+        let delay_ty = opt.text_y("延迟档位").expect("延迟档位行");
+        let delay = opt
             .rects
             .iter()
             .find(|r| {
@@ -6728,15 +7164,15 @@ mod layout {
                     && r.x > 60.0
                     && r.w > 100.0
                     && (28.0..=36.0).contains(&r.h)
-                    && lang_ty + 8.0 >= r.y - 2.0
-                    && lang_ty + 8.0 <= r.y + r.h + 2.0
+                    && delay_ty + 8.0 >= r.y - 2.0
+                    && delay_ty + 8.0 <= r.y + r.h + 2.0
             })
-            .expect("识别语言下拉框");
+            .expect("延迟档位下拉框");
         assert!(
-            (lang.x - base_left).abs() < 1.0 && ((lang.x + lang.w) - base_right).abs() < 1.0,
-            "识别语言下拉框左右边界（{:.1}..{:.1}）和凭据区输入框（{base_left:.1}..{base_right:.1}）不一致",
-            lang.x,
-            lang.x + lang.w
+            (delay.x - base_left).abs() < 1.0 && ((delay.x + delay.w) - base_right).abs() < 1.0,
+            "延迟档位下拉框左右边界（{:.1}..{:.1}）和凭据区输入框（{base_left:.1}..{base_right:.1}）不一致",
+            delay.x,
+            delay.x + delay.w
         );
         for r in opt
             .rects
@@ -6753,12 +7189,7 @@ mod layout {
         let backup_right = opt
             .rects
             .iter()
-            .filter(|r| {
-                r.fill == fill
-                    && r.w > 80.0
-                    && r.w < 100.0
-                    && (r.y - by).abs() < 24.0
-            })
+            .filter(|r| r.fill == fill && r.w > 80.0 && r.w < 100.0 && (r.y - by).abs() < 24.0)
             .map(|r| r.x + r.w)
             .fold(0.0f32, f32::max);
         assert!(
@@ -6820,8 +7251,8 @@ mod layout {
             pct.x + pct.w
         );
 
-        // 5) 悬浮条页：大小选择器、恢复默认位置按钮同样右对齐
-        let ov = probe_tab(full_cfg(), 580.0, 1500.0, |_| {}, Tab::Overlay);
+        // 5) 通用页顶部的原悬浮条设置：大小选择器、恢复默认位置按钮同样右对齐
+        let ov = probe_tab(full_cfg(), 580.0, 1500.0, |_| {}, Tab::General);
         let restore = box_right(&ov, "恢复默认位置");
         assert!(
             (restore - base_right).abs() < 1.5,
@@ -6866,7 +7297,12 @@ mod layout {
         let collect = |out: &egui::FullOutput| -> (Vec<Rect>, Option<Pos2>) {
             let mut fields: Vec<Rect> = Vec::new();
             let mut eye: Option<Pos2> = None;
-            fn walk(shape: &egui::Shape, field_color: Color32, fields: &mut Vec<Rect>, eye: &mut Option<Pos2>) {
+            fn walk(
+                shape: &egui::Shape,
+                field_color: Color32,
+                fields: &mut Vec<Rect>,
+                eye: &mut Option<Pos2>,
+            ) {
                 match shape {
                     egui::Shape::Vec(v) => {
                         for s in v {

@@ -8,6 +8,7 @@ pub mod tencent;
 use anyhow::{bail, Context, Result};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
@@ -64,7 +65,10 @@ pub(crate) fn parse_close(who: &str, frame: Option<CloseFrame>) -> Parsed {
             } else {
                 f.reason.as_str()
             };
-            Parsed::Error(format!("{who}提前关闭连接（{}）：{reason}", close_hint(f.code)))
+            Parsed::Error(format!(
+                "{who}提前关闭连接（{}）：{reason}",
+                close_hint(f.code)
+            ))
         }
         _ => Parsed::Finished,
     }
@@ -117,17 +121,10 @@ pub enum Parsed {
         finished: bool,
         id: Option<i64>,
     },
-    /// 同一个服务端数据包里同时带来「定稿更新」和「未定稿尾巴」。
-    /// 豆包开启二遍识别后，定稿快照改写的那一包常常还带着下一句的临时结果；
-    /// 两条都要交给累积层，否则尾巴会丢一帧（最终交付时则会丢字）。
-    TextAndPartial {
-        kind: Kind,
-        text: String,
-        partial: String,
-        finished: bool,
-        id: Option<i64>,
-    },
     Finished,
+    /// 可恢复的警告（例如豆包 `error` 事件：本次请求被拒绝，但会话还能继续）：
+    /// 只记录原因、不结束会话，收尾时再提醒主人。
+    Warning(String),
     Error(String),
     Ignored,
 }
@@ -143,13 +140,13 @@ impl Backend {
     fn ready(&self) -> bool {
         match self {
             Backend::Qwen(q) => q.ready,
-            Backend::Doubao(_) => true,
+            Backend::Doubao(d) => d.ready,
             Backend::Tencent(t) => t.ready,
         }
     }
 
-    /// 启动指令。返回 Result：豆包的启动帧要 gzip 压缩，压缩失败必须向上报错，
-    /// 绝不能发出"标志写着已压缩、内容却是空的"那种自相矛盾的帧。
+    /// 启动指令（千问：run-task；豆包：session.create；腾讯：握手信息在 URL 里）。
+    /// 返回 Result 是为了统一处理构建失败，绝不把错误悄悄吞掉。
     fn start_messages(&self) -> Result<Vec<Message>> {
         match self {
             Backend::Qwen(q) => Ok(q.start_messages()),
@@ -236,7 +233,7 @@ impl WsConn {
             conn.send(msg, "发送启动指令").await?;
         }
 
-        // 千问需要等 task-started 才能发音频；豆包立即可发
+        // 千问要等 task-started；豆包新版要等 session.created；腾讯要等 code=0 确认
         let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
         while !conn.backend.ready() {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -340,27 +337,21 @@ pub struct AsrClient {
 pub struct Transcript {
     /// 已定稿的文本
     pub final_text: String,
-    /// 当前这句还没定稿的中间结果
+    /// 还没定稿的中间结果（可能不止一句，按编号顺序拼接）
     pub partial_text: String,
     /// 服务端已明确结束（或出错）
     pub done: bool,
     /// 服务端返回的错误（需要在界面上提示，不能只写日志）
     pub last_error: Option<String>,
-    /// 最近一次拼进 `final_text` 的句子编号，以及那次拼进去的**字节数**。
-    ///
-    /// 为什么必须要它：服务端对同一个句子**可能重复上报定稿**，而
-    /// `final_text.push_str` 是无条件追加 —— 追加两次，主人屏幕上就是同一句
-    /// 重复一遍（正是"说话时会多打一份字"这个现象）。
-    /// 有编号就能做幂等：同号 → 把上次那段替换掉；更旧的号 → 丢。
-    ///
-    /// 千问用的是服务端的 `sentence_id`；腾讯用流式结果的 `index`（一句递增）；
-    /// 豆包没有服务端编号，但它会给"整段定稿快照"一个固定编号来触发同样的替换语义。
-    ///
-    /// **这两项必须成对**：`last_final_bytes` 永远是"最后追加的那一段"的长度，
-    /// 而 `last_final_id` 是那一段的编号（那一段没带编号就是 None）。对不上，
-    /// 替换时就会从错误的字节位置截断 —— 截错地方比重复一遍更糟。
-    last_final_id: Option<i64>,
-    last_final_bytes: usize,
+    /// 按句子编号分开存的定稿：同号再报就原地覆盖，不同号按编号顺序拼接。
+    /// 服务端可能后一句先定稿（豆包新版一段语音还没收尾、后一段已经开始），
+    /// 所以不能再用「只记最后一句」的旧办法，否则先到的高编号会把后到的低编号定稿丢掉。
+    finals: BTreeMap<i64, String>,
+    /// 按句子编号分开存的临时结果：同一编号整句覆盖，定稿时只清掉这一句的预览。
+    partials: BTreeMap<i64, String>,
+    /// 没有句子编号的服务商/旧包：保持「定稿无条件追加、临时结果整段覆盖」的原行为。
+    legacy_final: String,
+    legacy_partial: String,
 }
 
 impl Transcript {
@@ -381,24 +372,13 @@ impl Transcript {
                 // 内容没变（重复上报被挡住）就不回报，界面才不会跟着抖一下
                 changed.then(|| (kind, self.display_text()))
             }
-            Parsed::TextAndPartial {
-                kind,
-                text,
-                partial,
-                finished,
-                id,
-            } => {
-                let changed_final = self.apply_text(kind, &text, id);
-                // 尾巴没有自己的句子编号：它属于当前句，不能拿定稿编号去做
-                // 「迟到中间结果」判断，否则刚写进定稿的同号尾巴会被误丢。
-                let changed_partial = self.apply_text(Kind::Partial, &partial, None);
-                if finished {
-                    self.done = true;
-                }
-                (changed_final || changed_partial).then(|| (kind, self.display_text()))
-            }
             Parsed::Finished => {
                 self.done = true;
+                None
+            }
+            Parsed::Warning(e) => {
+                crate::log::log(format!("ASR 返回可恢复警告：{e}"));
+                self.last_error = Some(e);
                 None
             }
             Parsed::Error(e) => {
@@ -411,84 +391,87 @@ impl Transcript {
         }
     }
 
-    /// 把一条文本并进累积状态，返回内容是否真的变了（重复上报返回 false）。
-    ///
-    /// 幂等只对**带编号**的结果生效；没有编号时保持原来的"无条件追加"。
+    /// 把一条文本并进累积状态，返回显示内容是否真的变了（重复上报返回 false）。
     fn apply_text(&mut self, kind: Kind, text: &str, id: Option<i64>) -> bool {
-        match kind {
-            Kind::Partial => {
-                // 已经定稿的句子又冒出一条"中间结果"，那是迟到的旧包。
-                // 收下它，屏幕上就会在刚定稿的那句后面再重复一遍 —— 典型的
-                // "说到一半突然多出一份字"。丢掉即可：这句话已经定稿过了。
-                if let (Some(id), Some(last)) = (id, self.last_final_id) {
-                    if id <= last {
-                        crate::log::log(format!(
-                            "丢弃迟到的中间结果（句子 #{id} 已定稿，最新 #{last}）：{text}"
-                        ));
-                        return false;
-                    }
+        let before = self.display_text();
+        match (kind, id) {
+            (Kind::Final, Some(id)) => {
+                let existed = self.finals.contains_key(&id);
+                // 定稿进「该编号的最终槽位」：同号重复/修订都只替换这一句，不影响别的句子
+                self.finals.insert(id, text.to_string());
+                // 只清掉「这一句」的临时预览；其他句（尤其是后开始的下一句）的预览不能误清
+                self.partials.remove(&id);
+                if existed {
+                    crate::log::log(format!(
+                        "同号定稿再次上报（句子 #{id}），已替换为最新内容：{text}"
+                    ));
+                } else {
+                    crate::log::log(format!("定稿（句子 #{id}）：{text}"));
                 }
-                if self.partial_text == text {
+            }
+            (Kind::Final, None) => {
+                append_piece(&mut self.legacy_final, text);
+                self.legacy_partial.clear();
+            }
+            (Kind::Partial, Some(id)) => {
+                // 已经定稿的句子又冒出一条"中间结果"，那是迟到的旧包；
+                // 收下它就会在定稿后面再重复一份，丢掉即可。
+                if self.finals.contains_key(&id) {
+                    crate::log::log(format!("丢弃迟到的中间结果（句子 #{id} 已定稿）：{text}"));
                     return false;
                 }
-                self.partial_text = text.to_string();
-                true
+                if self.partials.get(&id).map(String::as_str) == Some(text) {
+                    return false;
+                }
+                self.partials.insert(id, text.to_string());
             }
-            Kind::Final => {
-                let mut replaced = false;
-                if let (Some(id), Some(last)) = (id, self.last_final_id) {
-                    if id == last {
-                        // 同一个编号再报一次定稿：可能是"补上标点的修订版"，
-                        // 也可能是豆包二遍识别改写过的整段快照。
-                        // 把上次那段换掉重写，而不是在后面再追加一段 ——
-                        // 一替换一追加的差别，就是屏幕上会不会出现两遍同一句。
-                        replaced = true;
-                        let keep = self.final_text.len().saturating_sub(self.last_final_bytes);
-                        self.final_text.truncate(keep);
-                    } else if id < last {
-                        // 比最近定稿更旧的句子又报了一次：它早就拼进去了，
-                        // 再来一条只会在屏幕上重复一遍（正是"多打一份字"）。
-                        // 宁可丢掉"对旧句的修正"，也不让同一句出现两次。
-                        crate::log::log(format!(
-                            "丢弃重复上报的旧定稿（句子 #{id}，最新 #{last}）：{text}"
-                        ));
-                        return false;
-                    }
+            (Kind::Partial, None) => {
+                if self.legacy_partial == text {
+                    return false;
                 }
-                let space = needs_latin_space(&self.final_text, text);
-                if space {
-                    self.final_text.push(' ');
-                }
-                self.final_text.push_str(text);
-                // 编号和长度必须成对更新，否则下一次"同号替换"会从错误的字节位置截断。
-                // 补上的边界空格也算进这一段：否则同号替换后会留下一个孤零零的空格。
-                self.last_final_bytes = text.len() + usize::from(space);
-                self.last_final_id = id;
-                if let Some(id) = id {
-                    // 一条定稿只记一条日志（替换/首次各一种），免得排障时被刷屏
-                    if replaced {
-                        crate::log::log(format!(
-                            "同号定稿再次上报（句子 #{id}），已替换为最新内容：{text}"
-                        ));
-                    } else {
-                        crate::log::log(format!("定稿（句子 #{id}）：{text}"));
-                    }
-                }
-                self.partial_text.clear();
-                true
+                self.legacy_partial = text.to_string();
             }
         }
+        self.rebuild();
+        self.display_text() != before
     }
 
-    /// 实时显示的完整文本（已定稿部分 + 当前中间结果）
-    pub fn display_text(&self) -> String {
-        let mut merged = self.final_text.clone();
-        if !self.partial_text.is_empty() {
-            if needs_latin_space(&merged, &self.partial_text) {
-                merged.push(' ');
-            }
-            merged.push_str(&self.partial_text);
+    /// 按编号重算对外可见的定稿/临时文本（编号顺序 = 句子顺序）。
+    fn rebuild(&mut self) {
+        let mut final_text = String::new();
+        for piece in self.finals.values() {
+            append_piece(&mut final_text, piece);
         }
+        append_piece(&mut final_text, &self.legacy_final);
+        self.final_text = final_text;
+
+        let mut partial_text = String::new();
+        for piece in self.partials.values() {
+            append_piece(&mut partial_text, piece);
+        }
+        append_piece(&mut partial_text, &self.legacy_partial);
+        self.partial_text = partial_text;
+    }
+
+    /// 实时显示的完整文本：按句子编号从前往后，每句有定稿显示定稿，否则显示该句临时结果；
+    /// 最后再接没有编号的旧式文本。这样前后句交叉到达时顺序也不会乱。
+    pub fn display_text(&self) -> String {
+        let mut merged = String::new();
+        let ids: BTreeSet<i64> = self
+            .finals
+            .keys()
+            .chain(self.partials.keys())
+            .copied()
+            .collect();
+        for id in ids {
+            if let Some(text) = self.finals.get(&id) {
+                append_piece(&mut merged, text);
+            } else if let Some(text) = self.partials.get(&id) {
+                append_piece(&mut merged, text);
+            }
+        }
+        append_piece(&mut merged, &self.legacy_final);
+        append_piece(&mut merged, &self.legacy_partial);
         merged
     }
 }
@@ -543,11 +526,24 @@ impl AsrClient {
     /// 必须把未定稿的尾部也算进去：实时输入已经把这段字打进了目标程序，
     /// 若这里只返回已定稿部分，收尾对账时反而会把用户看到的字删掉。
     pub fn take_result(&self) -> String {
-        merge_result(&self.state.final_text, &self.state.partial_text)
+        self.state.display_text().trim().to_string()
     }
 }
 
-/// 合并已定稿文本与未定稿尾部（去掉首尾空白）
+/// 往已有文本后面接一段：英文单词/句子之间补空格，中文直接接，空串跳过。
+fn append_piece(out: &mut String, piece: &str) {
+    if piece.is_empty() {
+        return;
+    }
+    if needs_latin_space(out, piece) {
+        out.push(' ');
+    }
+    out.push_str(piece);
+}
+
+/// 合并已定稿文本与未定稿尾部（去掉首尾空白）；仅测试用来核对空格/裁边规则，
+/// 正式收尾统一走 [`AsrClient::take_result`]（按句子编号排序，能处理先后句交叉到达）。
+#[cfg(test)]
 pub fn merge_result(final_text: &str, partial_text: &str) -> String {
     if partial_text.is_empty() {
         final_text.trim().to_string()
@@ -566,7 +562,7 @@ pub fn merge_result(final_text: &str, partial_text: &str) -> String {
 /// 英文单词/句子之间被服务商拆成多段后，拼接时补一个空格；中文之间不加。
 /// 服务商会把每段首尾空白 trim 掉，所以英文两句直接 push_str 会粘成
 /// `Hello.How are you?`，这里在公共累积层统一修掉（千问/腾讯每句一段、
-/// 豆包整段快照、未定稿尾巴都走这一处）。
+/// 豆包按句定稿、未定稿尾巴都走这一处）。
 fn needs_latin_space(left: &str, right: &str) -> bool {
     let Some(last) = left.chars().last() else {
         return false;
@@ -574,9 +570,20 @@ fn needs_latin_space(left: &str, right: &str) -> bool {
     let Some(first) = right.chars().next() else {
         return false;
     };
-    let left_word = last.is_ascii_alphanumeric()
-        || matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}');
-    left_word && first.is_ascii_alphanumeric()
+    // 拉丁字母（含 é、ü 等带重音的常用拉丁字符）与 ASCII 数字算词内字符；
+    // 不能直接用 is_alphanumeric()，否则中文/日文也会被当拉丁词，中文间会凭空加空格。
+    let latin_word = |c: char| {
+        c.is_ascii_alphanumeric() || (c.is_alphabetic() && ('\u{00C0}'..='\u{024F}').contains(&c))
+    };
+    // 左句末尾：词内字符，或闭合标点/引号/百分号（He said "Hi." / 100%）
+    let left_word = latin_word(last)
+        || matches!(
+            last,
+            '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '%' | '"' | '\'' | '”' | '’'
+        );
+    // 右句开头：词内字符，或开引号/括号（"Then / (World)）
+    let right_word = latin_word(first) || matches!(first, '"' | '\'' | '“' | '‘' | '(' | '[' | '{');
+    left_word && right_word
 }
 
 async fn forward_frames(mut stream: SplitStream<Ws>, tx: Sender<Message>) {
@@ -636,28 +643,11 @@ pub fn request_spec(cfg: &Config) -> Result<(String, Vec<(String, String)>)> {
             )],
         )),
         Provider::Doubao => Ok((
-            // language 参数仅整句（nostream）端点支持：选了语言就强制走整句端点，
-            // 与 `Doubao::new` 里 stream_mode 的判定保持同一条件
-            if cfg.options.language != "auto" {
-                crate::config::DOUBAO_URL_NOSTREAM
-            } else {
-                cfg.doubao.endpoint()
-            }
-            .to_string(),
-            vec![
-                (
-                    "X-Api-Key".to_string(),
-                    cfg.doubao.api_key.trim().to_string(),
-                ),
-                (
-                    "X-Api-Resource-Id".to_string(),
-                    cfg.doubao.resource_id.trim().to_string(),
-                ),
-                (
-                    "X-Api-Connect-Id".to_string(),
-                    uuid::Uuid::new_v4().to_string(),
-                ),
-            ],
+            crate::config::DOUBAO_URL_REALTIME.to_string(),
+            vec![(
+                "X-Api-Key".to_string(),
+                cfg.doubao.api_key.trim().to_string(),
+            )],
         )),
         // 腾讯实时接口的握手参数与签名全在 URL 里，不需要额外的鉴权请求头。
         Provider::Tencent => Ok((tencent::signed_url(&cfg.tencent, &cfg.options)?, vec![])),
@@ -735,6 +725,26 @@ mod tests {
         assert_eq!(zh.display_text(), "第一句。第二句。");
     }
 
+    /// 回归：英文句子以引号/百分号等结尾、下一句以引号/括号开头，或含重音拉丁字母时，
+    /// 也要像正常英文一样补一个空格，不能粘成 `"Hi."Then`。
+    #[test]
+    fn latin_spacing_handles_quotes_percent_and_accented_letters() {
+        assert_eq!(
+            merge_result("He said \"Hi.\"", "Then left."),
+            "He said \"Hi.\" Then left."
+        );
+        assert_eq!(
+            merge_result("He said “Hi.”", "Then left."),
+            "He said “Hi.” Then left."
+        );
+        assert_eq!(merge_result("100%", "Ready."), "100% Ready.");
+        assert_eq!(merge_result("Café", "au lait"), "Café au lait");
+        assert_eq!(merge_result("\"Hi.\"", "\"Bye.\""), "\"Hi.\" \"Bye.\"");
+        assert_eq!(merge_result("Hello.", "(World)"), "Hello. (World)");
+        // 中文和英文直接相邻仍按原有规则处理：中文结尾不加空格
+        assert_eq!(merge_result("你好。", "Hello."), "你好。Hello.");
+    }
+
     /// 回归（结束标记与文本同包时 `done` 不置位 → 松手后白等 8 秒超时）：
     /// 腾讯和豆包都会把「最后一包」和「最后一句的文本」放进同一个包里。
     /// 解析层已经把这件事说清楚了，累积这一层不能把它吞掉。
@@ -772,6 +782,18 @@ mod tests {
         assert!(t.absorb(Parsed::Error("鉴权失败".into())).is_none());
         assert!(t.done);
         assert_eq!(t.last_error.as_deref(), Some("鉴权失败"));
+    }
+
+    /// 可恢复警告只记原因，不结束会话；随后到达的文本仍正常累积。
+    #[test]
+    fn transcript_records_warning_without_finishing() {
+        let mut t = Transcript::default();
+        assert!(t.absorb(Parsed::Warning("单个音频包无效".into())).is_none());
+        assert!(!t.done, "可恢复警告不能结束会话");
+        assert_eq!(t.last_error.as_deref(), Some("单个音频包无效"));
+        t.absorb(text(Kind::Final, "后面的话还在。", Some(1)));
+        assert!(!t.done);
+        assert_eq!(t.display_text(), "后面的话还在。");
     }
 
     fn text(kind: Kind, s: &str, id: Option<i64>) -> Parsed {
@@ -835,8 +857,7 @@ mod tests {
         assert_eq!(t.display_text(), "第一句。第二句。第三句说了一半");
     }
 
-    /// 比最近定稿更旧的句子再来一条定稿：丢掉（内容已经见过，就是重复上报）。
-    /// 宁可丢掉"对旧句的修正"，也不能让同一句在屏幕上出现两遍。
+    /// 较早的句子再次上报同一定稿（重复包）：内容没变，不能重复追加。
     #[test]
     fn final_for_a_older_sentence_is_dropped() {
         let mut t = Transcript::default();
@@ -844,6 +865,33 @@ mod tests {
         t.absorb(text(Kind::Final, "第二句。", Some(2)));
         assert!(t.absorb(text(Kind::Final, "第一句。", Some(1))).is_none());
         assert_eq!(t.final_text, "第一句。第二句。");
+    }
+
+    /// 服务端并发分句时，后一句定稿可能先到；按编号保存后，
+    /// 前一句的定稿晚到也要插回前面，不能丢字或乱序。
+    #[test]
+    fn out_of_order_finals_and_interleaved_partials_keep_sentence_order() {
+        let mut t = Transcript::default();
+        t.absorb(text(Kind::Partial, "前句临时", Some(1)));
+        t.absorb(text(Kind::Partial, "后句临时", Some(2)));
+        assert_eq!(t.display_text(), "前句临时后句临时");
+
+        // 后句先定稿：只清后句预览，前句预览保留
+        t.absorb(text(Kind::Final, "后句定稿。", Some(2)));
+        assert_eq!(t.display_text(), "前句临时后句定稿。");
+        // 前句临时结果继续修正
+        t.absorb(text(Kind::Partial, "前句修正", Some(1)));
+        assert_eq!(t.display_text(), "前句修正后句定稿。");
+        // 前句定稿晚到：插回前面
+        t.absorb(text(Kind::Final, "前句定稿。", Some(1)));
+        assert_eq!(t.display_text(), "前句定稿。后句定稿。");
+        assert_eq!(t.final_text, "前句定稿。后句定稿。");
+        // 重复后句定稿原地覆盖不追加
+        assert!(t.absorb(text(Kind::Final, "后句定稿。", Some(2))).is_none());
+        assert_eq!(t.display_text(), "前句定稿。后句定稿。");
+        // 较早句子的修订是原地更新，而不是永久忽略
+        assert!(t.absorb(text(Kind::Final, "前句修订。", Some(1))).is_some());
+        assert_eq!(t.display_text(), "前句修订。后句定稿。");
     }
 
     /// 同一个编号又来了一条定稿（"第二句" → "第二句。"）：替换掉上一段，
@@ -902,7 +950,10 @@ mod tests {
             .await
             .err()
             .expect("空凭据必须在开始录音前报错");
-        assert!(format!("{err:#}").contains("AppID"), "错误要说清缺 AppID：{err:#}");
+        assert!(
+            format!("{err:#}").contains("AppID"),
+            "错误要说清缺 AppID：{err:#}"
+        );
 
         cfg.tencent = crate::config::TencentConfig {
             app_id: "1259223000".into(),
@@ -923,5 +974,37 @@ mod tests {
         );
         assert!(matches!(backend.parse(ack), Parsed::Ignored));
         assert!(backend.ready(), "收到 code=0 握手确认后必须就绪");
+    }
+
+    /// 豆包新版实时接口：固定新地址、请求头只带 X-Api-Key（不再带旧资源 ID），
+    /// 且必须等收到 session.created 才算就绪。
+    #[test]
+    fn doubao_request_spec_uses_new_realtime_endpoint_and_waits_for_session_created() {
+        let cfg = Config {
+            provider: Provider::Doubao,
+            doubao: crate::config::DoubaoConfig {
+                api_key: "  sk-doubao-test  ".into(),
+                resource_id: "vol.legacy-ignored".into(),
+                delay: crate::config::DoubaoDelay::Low,
+            },
+            ..Config::default()
+        };
+        let (url, headers) = request_spec(&cfg).expect("豆包请求规格应能生成");
+        assert_eq!(url, crate::config::DOUBAO_URL_REALTIME);
+        assert_eq!(
+            headers,
+            vec![("X-Api-Key".to_string(), "sk-doubao-test".to_string())],
+            "新接口只带 X-Api-Key，旧资源 ID 和连接 ID 都不再发送"
+        );
+
+        let mut backend = build_backend(&cfg, &[]);
+        assert!(!backend.ready(), "会话创建确认前不能发音频");
+        assert!(matches!(
+            backend.parse(tokio_tungstenite::tungstenite::Message::text(
+                r#"{"type":"session.created","session":{"id":"s1"}}"#
+            )),
+            Parsed::Ignored
+        ));
+        assert!(backend.ready(), "收到 session.created 后必须就绪");
     }
 }

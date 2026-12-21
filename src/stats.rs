@@ -155,10 +155,8 @@ mod tests {
 
     /// 每个单测用独立的临时目录，互不干扰，也绝不碰主人真实的统计文件
     fn test_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "bbvoxi-stats-test-{}-{name}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("bbvoxi-stats-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
@@ -194,7 +192,8 @@ mod tests {
         assert_eq!(reloaded.summary(), (165_000, 2, 11));
         assert!(path.exists(), "识别后统计文件必须真的写到磁盘");
         assert!(
-            !dir.join(format!("stats.{}.tmp", std::process::id())).exists(),
+            !dir.join(format!("stats.{}.tmp", std::process::id()))
+                .exists(),
             "临时文件改名后不能残留"
         );
         cleanup(&dir);
@@ -210,7 +209,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&path, "{ 这不是合法 JSON").unwrap();
         let corrupt = Stats::load_from(path.clone());
-        assert_eq!(corrupt.summary(), (0, 0, 0), "统计文件坏了也要从 0 开始，不能报错退出");
+        assert_eq!(
+            corrupt.summary(),
+            (0, 0, 0),
+            "统计文件坏了也要从 0 开始，不能报错退出"
+        );
         let backup = path.with_extension("json.bad");
         assert_eq!(
             std::fs::read_to_string(&backup).unwrap(),

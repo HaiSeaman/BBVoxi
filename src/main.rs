@@ -51,9 +51,7 @@ fn main() -> Result<()> {
         // 于是两个托盘图标、两个键盘钩子一起抢键，正是这条注释要防的事。
         // 退出前给老实例发个唤醒消息，让主人至少看到窗口弹出来（知道自己还有程序在跑）。
         if !single_instance_lock_waiting(Duration::from_secs(10)) {
-            log::log(
-                "更新接班失败：10 秒内没等到老进程放开单实例锁，本次不启动（老实例仍在运行）",
-            );
+            log::log("更新接班失败：10 秒内没等到老进程放开单实例锁，本次不启动（老实例仍在运行）");
             WakeEvent::signal_running_instance();
             return Ok(());
         }
@@ -286,12 +284,10 @@ fn setup_cjk_font(ctx: &egui::Context) {
         "C:\\Windows\\Fonts\\simhei.ttf",
     ];
     let mut fonts = egui::FontDefinitions::default();
-    fonts
-        .font_data
-        .insert(
-            "hud".to_owned(),
-            egui::FontData::from_static(include_bytes!("../assets/fonts/BBVoxiHudDigits.ttf")).into(),
-        );
+    fonts.font_data.insert(
+        "hud".to_owned(),
+        egui::FontData::from_static(include_bytes!("../assets/fonts/BBVoxiHudDigits.ttf")).into(),
+    );
     // 悬浮条计时专用圆体（M PLUS Rounded 1c ExtraBold，仅裁剪保留数字与冒号，SIL OFL 1.1）。
     fonts.families.insert(
         egui::FontFamily::Name("hud".into()),
@@ -458,7 +454,11 @@ impl App {
             open_item: MenuItem::new("打开设置", true, None),
             record_item: MenuItem::new("开始录音", true, None),
             lock_item: MenuItem::new(
-                if locked { "解锁悬浮条位置" } else { "锁定悬浮条位置" },
+                if locked {
+                    "解锁悬浮条位置"
+                } else {
+                    "锁定悬浮条位置"
+                },
                 true,
                 None,
             ),
@@ -567,8 +567,11 @@ impl App {
             .options
             .overlay_locked;
         if self.tray_lock_state != Some(locked) {
-            self.lock_item
-                .set_text(if locked { "解锁悬浮条位置" } else { "锁定悬浮条位置" });
+            self.lock_item.set_text(if locked {
+                "解锁悬浮条位置"
+            } else {
+                "锁定悬浮条位置"
+            });
             self.tray_lock_state = Some(locked);
         }
         // 没有悬浮条了，托盘提示文字就是唯一的状态反馈。

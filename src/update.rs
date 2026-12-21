@@ -159,12 +159,14 @@ fn parse_version(text: &str) -> Option<Version> {
 }
 
 fn compare_versions(a: &Version, b: &Version) -> std::cmp::Ordering {
-    a.nums.cmp(&b.nums).then_with(|| match (a.release, b.release) {
-        (true, true) => std::cmp::Ordering::Equal,
-        (true, false) => std::cmp::Ordering::Greater,
-        (false, true) => std::cmp::Ordering::Less,
-        (false, false) => a.pre.cmp(&b.pre),
-    })
+    a.nums
+        .cmp(&b.nums)
+        .then_with(|| match (a.release, b.release) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => a.pre.cmp(&b.pre),
+        })
 }
 
 /// 从 GitHub 的 `releases/latest` 返回体里取出我们要的东西。
@@ -180,20 +182,43 @@ pub fn parse_release(json: &str) -> Result<Release> {
     let version = tag.strip_prefix('v').unwrap_or(&tag).to_string();
     let notes = v["body"].as_str().unwrap_or("").to_string();
 
-    // 挑资产：只要 .exe（主人上传的就是单个 exe）。挑不到就如实报错 ——
-    // 不能让界面显示一个"点不动的更新"。
+    // 挑资产：优先精确匹配本版本约定的 BBVoxi-<version>.exe。
+    // 不能只取第一个 .exe —— Release 里若同时有旧版 exe / 安装器，会更新成错误程序，
+    // 而且它的 digest 与它自己匹配，指纹校验也拦不住。多个 exe 都不对应本版本时如实报错。
     let assets = v["assets"].as_array().cloned().unwrap_or_default();
-    let exe = assets
+    let exes: Vec<&serde_json::Value> = assets
         .iter()
-        .find(|a| {
+        .filter(|a| {
             a["name"]
                 .as_str()
                 .is_some_and(|n| n.to_ascii_lowercase().ends_with(".exe"))
         })
-        .context("这个版本里没有 .exe 资产（可能只传了源码包），请去发布页手动下载")?;
+        .collect();
+    let expected_name = format!("BBVoxi-{version}.exe");
+    let exe = exes
+        .iter()
+        .copied()
+        .find(|a| {
+            a["name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(&expected_name))
+        })
+        .or_else(|| (exes.len() == 1).then(|| exes[0]))
+        .with_context(|| {
+            if exes.is_empty() {
+                "这个版本里没有 .exe 资产（可能只传了源码包），请去发布页手动下载".to_string()
+            } else {
+                format!(
+                    "这个版本里没有找到与版本号对应的 {expected_name}（有多个 exe 资产），请去发布页手动下载"
+                )
+            }
+        })?;
 
     let asset_name = exe["name"].as_str().unwrap_or("").to_string();
-    let download_url = exe["browser_download_url"].as_str().unwrap_or("").to_string();
+    let download_url = exe["browser_download_url"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
     if download_url.is_empty() {
         bail!("GitHub 没给出「{asset_name}」的下载地址");
     }
@@ -232,7 +257,8 @@ pub fn notes_summary(notes: &str, max_chars: usize) -> String {
 
 /// 算一个文件的 SHA-256（小写十六进制）
 pub fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = std::fs::File::open(path).with_context(|| format!("打不开 {}", path.display()))?;
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("打不开 {}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -616,8 +642,7 @@ pub fn restart() -> Result<()> {
         }
         Ok(Some(status)) => {
             // 装上去的新文件是坏的：把旧版本放回原路径，老进程继续好好活着
-            let restored =
-                restore_backup(&exe, &format!("新版本刚启动就退出了（{status}）"));
+            let restored = restore_backup(&exe, &format!("新版本刚启动就退出了（{status}）"));
             bail!(
                 "新版本刚启动就退出了（{status}）：更新没成功。{}",
                 if restored {
@@ -667,7 +692,10 @@ mod tests {
     #[test]
     fn version_comparison_handles_prefix_and_prerelease() {
         assert!(is_newer("1.4.0", "v1.5.0"), "v1.5.0 也要认");
-        assert!(!is_newer("1.5.0", "1.5.0-rc"), "正式版比自己的 rc 新，不能提示降级");
+        assert!(
+            !is_newer("1.5.0", "1.5.0-rc"),
+            "正式版比自己的 rc 新，不能提示降级"
+        );
         assert!(is_newer("1.5.0-rc", "1.5.0"), "rc 升到正式版要能提示");
         assert!(
             !is_newer("1.4.0", "最新版"),
@@ -681,14 +709,29 @@ mod tests {
     #[test]
     fn prerelease_identifiers_compare_in_semver_order() {
         assert!(is_newer("1.5.0-rc.1", "1.5.0-rc.2"), "rc.2 应比 rc.1 新");
-        assert!(is_newer("1.5.0-rc.2", "1.5.0-rc.10"), "数字段按数值比：10 > 2");
-        assert!(!is_newer("1.5.0-rc.10", "1.5.0-rc.2"), "不能按字符串把 rc.2 判成更新");
+        assert!(
+            is_newer("1.5.0-rc.2", "1.5.0-rc.10"),
+            "数字段按数值比：10 > 2"
+        );
+        assert!(
+            !is_newer("1.5.0-rc.10", "1.5.0-rc.2"),
+            "不能按字符串把 rc.2 判成更新"
+        );
         assert!(is_newer("1.5.0-alpha", "1.5.0-beta"), "字母段按字典序");
         assert!(is_newer("1.5.0-beta.1", "1.5.0-rc.1"), "beta 早于 rc");
-        assert!(is_newer("1.5.0-rc", "1.5.0-rc.1"), "同一前缀多一段更具体，排后面");
+        assert!(
+            is_newer("1.5.0-rc", "1.5.0-rc.1"),
+            "同一前缀多一段更具体，排后面"
+        );
         assert!(is_newer("1.5.0-rc.1", "1.5.0"), "同号正式版比预发布版新");
-        assert!(!is_newer("1.5.0", "1.5.0-rc.1"), "正式版不能被降级成同号预发布版");
-        assert!(!is_newer("1.5.0-rc.1+build5", "1.5.0-rc.1+build9"), "构建元数据不参与比较");
+        assert!(
+            !is_newer("1.5.0", "1.5.0-rc.1"),
+            "正式版不能被降级成同号预发布版"
+        );
+        assert!(
+            !is_newer("1.5.0-rc.1+build5", "1.5.0-rc.1+build9"),
+            "构建元数据不参与比较"
+        );
     }
 
     /// 更新前备份必须完整：先写临时文件再改名；失败时不留半截文件、旧备份不被破坏。
@@ -758,6 +801,28 @@ mod tests {
         assert_eq!(parse_release(json).unwrap().version, "1.5.0");
     }
 
+    /// 回归：一个 Release 里若误传了多个 exe，必须挑与本版本号对应的 BBVoxi-<版本>.exe，
+    /// 不能拿排在前面的旧版/别的程序；多个都对不上时明确报错。
+    #[test]
+    fn release_picks_the_exe_for_this_version_not_just_the_first_exe() {
+        let json = r#"{"tag_name":"v1.7.0","body":"","assets":[
+            {"name":"BBVoxi-1.6.9.exe","browser_download_url":"https://x/old.exe"},
+            {"name":"BBVoxi-1.7.0.exe","browser_download_url":"https://x/new.exe"},
+            {"name":"installer.exe","browser_download_url":"https://x/installer.exe"}]}"#;
+        let r = parse_release(json).expect("存在对应版本的 exe 应成功");
+        assert_eq!(r.asset_name, "BBVoxi-1.7.0.exe");
+        assert_eq!(r.download_url, "https://x/new.exe");
+
+        let ambiguous = r#"{"tag_name":"1.7.0","body":"","assets":[
+            {"name":"BBVoxi-1.6.9.exe","browser_download_url":"https://x/old.exe"},
+            {"name":"BBVoxi-1.7.0-beta.exe","browser_download_url":"https://x/beta.exe"}]}"#;
+        let err = parse_release(ambiguous).unwrap_err().to_string();
+        assert!(
+            err.contains("BBVoxi-1.7.0.exe"),
+            "要告诉主人缺的是哪个文件名：{err}"
+        );
+    }
+
     /// 发布里没有 exe（只传了源码包）→ 必须明确报错，
     /// 不能让界面显示一个"点了没反应"的更新
     #[test]
@@ -785,7 +850,11 @@ mod tests {
             Some("abcd".into()),
             "统一转小写，方便和本机算出来的比"
         );
-        assert_eq!(parse_sha256("sha512:abcd"), None, "不认识的算法不能当作通过");
+        assert_eq!(
+            parse_sha256("sha512:abcd"),
+            None,
+            "不认识的算法不能当作通过"
+        );
         assert_eq!(parse_sha256("sha256:"), None, "空指纹不算数");
         assert_eq!(parse_sha256("sha256:xyz"), None, "不是十六进制就不算数");
         assert_eq!(parse_sha256("没冒号"), None);

@@ -460,7 +460,7 @@ fn apply_rounded_region(_raw: isize, _w: i32, _h: i32, _r: i32) -> bool {
 fn enable_overlay_transparency(raw: isize) -> bool {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::{
-        DwmEnableBlurBehindWindow, DWM_BLURBEHIND, DWM_BB_BLURREGION, DWM_BB_ENABLE,
+        DwmEnableBlurBehindWindow, DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND,
     };
     use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject};
     let hwnd = HWND(raw as *mut core::ffi::c_void);
@@ -520,6 +520,31 @@ fn left_button_down() -> bool {
     false
 }
 
+/// 原生窗口所在显示器的 DPI 缩放（1.0 = 96 DPI）。
+///
+/// 悬浮条在真正显示前是隐藏窗口：此时不能拿主窗口上下文的 DPI 去算圆角区域，
+/// 必须读窗口自己所在显示器的 DPI，否则副屏/不同缩放下首次显示会被裁错。
+#[cfg(windows)]
+fn window_pixels_per_point(raw: isize) -> Option<f32> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    let dpi = unsafe { GetDpiForWindow(HWND(raw as *mut core::ffi::c_void)) };
+    (dpi > 0).then_some(dpi as f32 / 96.0)
+}
+
+#[cfg(not(windows))]
+fn window_pixels_per_point(_raw: isize) -> Option<f32> {
+    None
+}
+
+/// 用于计算圆角窗口区域的像素比例：窗口所在显示器的原生缩放 × egui 界面缩放。
+fn overlay_ppp(native: Option<f32>, fallback: f32, zoom: f32) -> f32 {
+    native
+        .map(|n| n * zoom.max(0.1))
+        .unwrap_or(fallback)
+        .max(0.5)
+}
+
 /// 真毛玻璃下层窗口（独立于前景 OpenGL 视口）。
 ///
 /// 为什么不直接在悬浮视口上开系统模糊：Win10 的普通模糊强调效果只作用于整块矩形，
@@ -545,9 +570,9 @@ impl GlassBackdrop {
         use windows::Win32::Foundation::{HWND, LRESULT, WPARAM};
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, RegisterClassW, SetLayeredWindowAttributes, DefWindowProcW,
-            WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-            WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+            CreateWindowExW, DefWindowProcW, RegisterClassW, SetLayeredWindowAttributes, WNDCLASSW,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+            WS_EX_TRANSPARENT, WS_POPUP,
         };
 
         unsafe extern "system" fn glass_wnd_proc(
@@ -790,6 +815,11 @@ struct OverlayUi {
     backdrop: Option<GlassBackdrop>,
     /// 本次会话已尝试创建毛玻璃但失败：后续帧走前景半透明底兜底，不反复重试刷日志
     backdrop_failed: bool,
+    /// 本次会话是否已经向 winit 发过“显示窗口”命令
+    revealed: bool,
+    /// winit 的 set_visible(true) 会按自己的样式表重写 GWL_EXSTYLE，把我们加的
+    /// NOACTIVATE/TOOLWINDOW/穿透/LAYERED 位冲掉；显示后的下一帧要立刻补回来。
+    restore_style_after_reveal: bool,
 }
 
 /// 悬浮条与主程序之间的桥：主程序每帧调用 [`OverlayBridge::frame`] 注册视口，
@@ -827,6 +857,8 @@ impl OverlayBridge {
                 fading: None,
                 backdrop: None,
                 backdrop_failed: false,
+                revealed: false,
+                restore_style_after_reveal: false,
             })),
         }
     }
@@ -846,7 +878,14 @@ impl OverlayBridge {
     /// 不用 egui 的 `ViewportCommand::MousePassthrough`：winit 每次切换它都会用
     /// 自己的标志表重写 GWL_EXSTYLE，把我们加的 `WS_EX_NOACTIVATE` 一起抹掉，
     /// 窗口就又会抢焦点了。这里自己读写扩展样式，两项一起管住。
-    fn sync_window_style(&self, passthrough: bool, w: f32, m: &Metrics, ppp: f32) -> Option<isize> {
+    fn sync_window_style(
+        &self,
+        passthrough: bool,
+        w: f32,
+        m: &Metrics,
+        ppp: f32,
+        zoom: f32,
+    ) -> Option<isize> {
         let raw = {
             let mut st = self.ui.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(raw) = st.hwnd {
@@ -863,6 +902,9 @@ impl OverlayBridge {
                 raw
             }
         };
+        // 以窗口自己的显示器缩放为准（隐藏窗口还没有绘制上下文可用），
+        // 再乘上 egui 的界面缩放（Ctrl+=/Ctrl+-）；与 winit 设置窗口物理尺寸的口径一致。
+        let ppp = overlay_ppp(window_pixels_per_point(raw), ppp, zoom);
         // 每次绘制都核对真实扩展样式（一次 GetWindowLongPtr 调用，成本可忽略）：
         // 万一别处把 WS_EX_NOACTIVATE 抹掉了（例如 winit 改了窗口标志），下一帧立刻补回来，
         // 而不是相信缓存一直不检查。
@@ -891,6 +933,8 @@ impl OverlayBridge {
                 st.style_passthrough = None;
                 st.transparency_ready = None;
                 st.region = None;
+                st.revealed = false;
+                st.restore_style_after_reveal = false;
                 return None;
             }
         }
@@ -900,12 +944,8 @@ impl OverlayBridge {
         let ph = (m.h * ppp).round().max(1.0) as i32;
         let pr = (m.radius * ppp).round().max(1.0) as i32;
         let want_region = (pw, ph, pr);
-        let need_region = self
-            .ui
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .region
-            != Some(want_region);
+        let need_region =
+            self.ui.lock().unwrap_or_else(|e| e.into_inner()).region != Some(want_region);
         if need_region && apply_rounded_region(raw, pw, ph, pr) {
             let mut st = self.ui.lock().unwrap_or_else(|e| e.into_inner());
             st.region = Some(want_region);
@@ -1057,6 +1097,8 @@ impl OverlayBridge {
                 st.last = None;
                 st.fading = None;
                 st.backdrop_failed = false;
+                st.revealed = false;
+                st.restore_style_after_reveal = false;
                 let backdrop = st.backdrop.take();
                 ((was_dragging, pos), backdrop)
             };
@@ -1092,8 +1134,40 @@ impl OverlayBridge {
         };
         st.pos = Some(pos);
         st.last = Some(res);
+        // 关键：悬浮视口先以「隐藏」状态创建。eframe 只给根窗口做了
+        // “隐藏创建 → 渲染首帧后再显示”的防白闪处理，延迟创建的子视口没有；
+        // 若直接显示，原生窗口会在第一次 paint 前以未裁剪的白色/半透明矩形闪一下。
+        // 这里先尝试给已存在的原生窗口设好圆角区域与 DWM 逐像素透明；没准备好就继续隐藏，
+        // 下一轮（主程序每 100ms 会再进 frame）再检查并显示。
         let need_backdrop = st.backdrop.is_none() && !st.backdrop_failed;
+        let wait_age = st.last_tick.map(|t| t.elapsed()).unwrap_or_default();
         drop(st);
+        let zoom = ctx.zoom_factor();
+        let prepared = self.sync_window_style(res.passthrough(), window_size[0], &m, ppp, zoom);
+        let show_now = prepared.is_some();
+        let mut just_revealed = false;
+        {
+            let mut st = self.ui.lock().unwrap_or_else(|e| e.into_inner());
+            if show_now {
+                if !st.revealed {
+                    st.revealed = true;
+                    st.restore_style_after_reveal = true;
+                    just_revealed = true;
+                } else if st.restore_style_after_reveal {
+                    // 这一帧开头的 sync_window_style 已把 winit 显示窗口时冲掉的样式补回来了
+                    st.restore_style_after_reveal = false;
+                }
+            } else {
+                st.revealed = false;
+                st.restore_style_after_reveal = false;
+            }
+        }
+        if (!show_now && wait_age < Duration::from_secs(1)) || just_revealed {
+            // 等隐藏的视口窗口创建出来：尽快再进一帧完成样式接管并显示（只限启动后 1 秒，
+            // 万一平台真的没建出窗口也不会一直空转烧 CPU）；刚发出显示命令后再抢一帧，
+            // 立刻补回被 winit 重写的扩展样式（不抢焦点、锁定穿透）。
+            ctx.request_repaint();
+        }
 
         if need_backdrop {
             let created = GlassBackdrop::new(&m);
@@ -1111,6 +1185,7 @@ impl OverlayBridge {
             .with_title(OVERLAY_TITLE)
             .with_decorations(false)
             .with_transparent(true)
+            .with_visible(show_now)
             .with_always_on_top()
             .with_taskbar(false)
             .with_resizable(false)
@@ -1122,9 +1197,6 @@ impl OverlayBridge {
         ctx.show_viewport_deferred(viewport_id(), builder, move |ui, _class| {
             bridge.paint(ui);
         });
-
-        // 窗口已存在时立刻同步（例如托盘/设置切换了锁定，或进入识别中）
-        let _ = self.sync_window_style(res.passthrough(), window_size[0], &m, ppp);
     }
 
     /// 视口回调：画胶囊、处理拖动。
@@ -1152,12 +1224,8 @@ impl OverlayBridge {
         let m = metrics(res.size);
         let ppp = ui.ctx().pixels_per_point().max(0.5);
         // 首个绘制帧窗口已经存在，立刻接管扩展样式与圆角区域，并让毛玻璃窗口紧跟前景。
-        let overlay_raw = self.sync_window_style(
-            res.passthrough(),
-            m.w,
-            &m,
-            ppp,
-        );
+        let overlay_raw =
+            self.sync_window_style(res.passthrough(), m.w, &m, ppp, ui.ctx().zoom_factor());
         let glass_ready = if let Some(raw) = overlay_raw {
             let mut st = self.ui.lock().unwrap_or_else(|e| e.into_inner());
             st.backdrop.as_mut().is_some_and(|bg| bg.follow(raw))
@@ -1229,16 +1297,13 @@ impl OverlayBridge {
                         let dy = cur[1] - last[1];
                         let work = work_area(ppp);
                         let old = st.pos.unwrap_or(viewport_pos);
-                        let new = clamp_position(
-                            [old[0] + dx, old[1] + dy],
-                            [m.w, m.h],
-                            work,
-                        );
+                        let new = clamp_position([old[0] + dx, old[1] + dy], [m.w, m.h], work);
                         st.pos = Some(new);
                         if new != old {
-                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::OuterPosition(
-                                Pos2::new(new[0], new[1]),
-                            ));
+                            ui.ctx()
+                                .send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                                    Pos2::new(new[0], new[1]),
+                                ));
                             if let Some(raw) = overlay_raw {
                                 if let Some(bg) = st.backdrop.as_mut() {
                                     bg.shift_by(raw, new[0] - old[0], new[1] - old[1], ppp);
@@ -1280,8 +1345,7 @@ struct Resolved {
 impl Resolved {
     /// 识别中/淡出时鼠标穿透；录音/连接中未锁定时可拖动
     fn passthrough(&self) -> bool {
-        self.locked
-            || matches!(self.view, View::Recognizing { .. } | View::Fading { .. })
+        self.locked || matches!(self.view, View::Recognizing { .. } | View::Fading { .. })
     }
 }
 
@@ -1361,13 +1425,7 @@ fn draw_wave(painter: &egui::Painter, l: &Layout, level: f32, view: View, quiet:
 
 /// 右侧圆体时间：五段粉彩、圆点冒号、柔和底影。数字用等宽的圆体字形逐个定位，
 /// 总宽与三档容器匹配，计时最多 99:59 不抖动。
-fn draw_timer(
-    painter: &egui::Painter,
-    m: &Metrics,
-    center: Pos2,
-    elapsed: Duration,
-    quiet: f32,
-) {
+fn draw_timer(painter: &egui::Painter, m: &Metrics, center: Pos2, elapsed: Duration, quiet: f32) {
     let text = format_clock(elapsed.as_secs());
     let font = hud_font(m.font);
     let alpha_scale = (1.0 - 0.38 * quiet).clamp(0.0, 1.0);
@@ -1396,8 +1454,12 @@ fn draw_timer(
         })
         .collect();
     let shadow_alpha = (66.0 * alpha_scale).round().clamp(0.0, 255.0) as u8;
-    let shadow_color =
-        Color32::from_rgba_unmultiplied(TIMER_SHADOW_RGB.0, TIMER_SHADOW_RGB.1, TIMER_SHADOW_RGB.2, shadow_alpha);
+    let shadow_color = Color32::from_rgba_unmultiplied(
+        TIMER_SHADOW_RGB.0,
+        TIMER_SHADOW_RGB.1,
+        TIMER_SHADOW_RGB.2,
+        shadow_alpha,
+    );
     let shadow_galleys: Vec<_> = digits
         .iter()
         .map(|(_, ch)| painter.layout_no_wrap(ch.to_string(), font.clone(), shadow_color))
@@ -1420,7 +1482,11 @@ fn draw_timer(
         let pos = Pos2::new(snap(cursor), snap(top));
         // 柔和底影只偏右下不到 1px，既让浅字有层次，又不糊字
         for (dx, dy) in [(0.0, 0.85), (0.55, 0.35)] {
-            painter.galley(pos + Vec2::new(dx, dy), shadow_galleys[i].clone(), shadow_color);
+            painter.galley(
+                pos + Vec2::new(dx, dy),
+                shadow_galleys[i].clone(),
+                shadow_color,
+            );
         }
         painter.galley(pos, galley.clone(), Color32::WHITE);
         cursor += galley.size().x;
@@ -1517,8 +1583,8 @@ fn capsule_outline(rect: Rect, radius: f32, arc_segs: usize, line_segs: usize) -
         pts.push(Pos2::new(cx_r + (cx_l - cx_r) * f, cy + r));
     }
     for i in 1..arc_segs {
-        let a = std::f32::consts::FRAC_PI_2
-            + std::f32::consts::FRAC_PI_2 * i as f32 / arc_segs as f32;
+        let a =
+            std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_2 * i as f32 / arc_segs as f32;
         pts.push(Pos2::new(cx_l + r * a.cos(), cy + r * a.sin()));
     }
     let mut cum = 0.0;
@@ -1581,7 +1647,8 @@ fn draw_glass_gradient(painter: &egui::Painter, capsule: Rect, m: &Metrics) {
     }
     for i in 0..n {
         let j = (i + 1) % n;
-        mesh.indices.extend_from_slice(&[0, (i + 1) as u32, (j + 1) as u32]);
+        mesh.indices
+            .extend_from_slice(&[0, (i + 1) as u32, (j + 1) as u32]);
     }
     painter.add(egui::Shape::mesh(mesh));
 }
@@ -1640,12 +1707,7 @@ struct RimLayer {
     glint: bool,
 }
 
-fn draw_rim_layer(
-    painter: &egui::Painter,
-    capsule: Rect,
-    m: &Metrics,
-    layer: RimLayer,
-) {
+fn draw_rim_layer(painter: &egui::Painter, capsule: Rect, m: &Metrics, layer: RimLayer) {
     let rect = capsule.shrink(layer.inset);
     let radius = (m.radius - layer.inset).max(0.0);
     let outline = capsule_outline(rect, radius, 36, 16);
@@ -1669,10 +1731,34 @@ fn draw_rim_layer(
 fn draw_iridescent_rim(painter: &egui::Painter, capsule: Rect, m: &Metrics, phase: f32) {
     let pulse = 0.93 + 0.07 * (phase * 2.2).sin();
     for layer in [
-        RimLayer { inset: 2.65, width: 5.30, alpha: 0.14 * pulse, whiten: 0.18, glint: false },
-        RimLayer { inset: 2.05, width: 3.10, alpha: 0.32 * pulse, whiten: 0.22, glint: false },
-        RimLayer { inset: 1.22, width: 1.35, alpha: 0.98, whiten: 0.00, glint: true },
-        RimLayer { inset: 2.35, width: 0.72, alpha: 0.42, whiten: 0.55, glint: false },
+        RimLayer {
+            inset: 2.65,
+            width: 5.30,
+            alpha: 0.14 * pulse,
+            whiten: 0.18,
+            glint: false,
+        },
+        RimLayer {
+            inset: 2.05,
+            width: 3.10,
+            alpha: 0.32 * pulse,
+            whiten: 0.22,
+            glint: false,
+        },
+        RimLayer {
+            inset: 1.22,
+            width: 1.35,
+            alpha: 0.98,
+            whiten: 0.00,
+            glint: true,
+        },
+        RimLayer {
+            inset: 2.35,
+            width: 0.72,
+            alpha: 0.42,
+            whiten: 0.55,
+            glint: false,
+        },
     ] {
         draw_rim_layer(painter, capsule, m, layer);
     }
@@ -1736,6 +1822,18 @@ pub fn saved_position_text(pos: Option<[i32; 2]>) -> String {
 mod tests {
     use super::*;
 
+    /// 圆角区域的像素比例必须同时算上显示器原生缩放和 egui 界面缩放（Ctrl+= 放大后
+    /// 窗口物理尺寸会跟着放大），否则放大界面后录悬浮条会被裁掉右边和底边。
+    #[test]
+    fn overlay_region_ppp_includes_monitor_scale_and_ui_zoom() {
+        assert!((overlay_ppp(Some(1.25), 1.0, 1.0) - 1.25).abs() < 1e-6);
+        assert!((overlay_ppp(Some(1.0), 1.0, 1.5) - 1.5).abs() < 1e-6);
+        assert!((overlay_ppp(Some(1.5), 1.0, 1.25) - 1.875).abs() < 1e-5);
+        // 读不到窗口 DPI 时退回上下文给的比例，且不小于安全下限
+        assert_eq!(overlay_ppp(None, 0.2, 1.5), 0.5);
+        assert_eq!(overlay_ppp(None, 1.75, 1.5), 1.75);
+    }
+
     #[test]
     fn normalize_level_is_zero_at_silence_and_grows_with_volume() {
         assert_eq!(normalize_level(0.0), 0.0);
@@ -1782,11 +1880,7 @@ mod tests {
     }
 
     fn all_sizes() -> [OverlaySize; 3] {
-        [
-            OverlaySize::Small,
-            OverlaySize::Medium,
-            OverlaySize::Large,
-        ]
+        [OverlaySize::Small, OverlaySize::Medium, OverlaySize::Large]
     }
 
     /// 单测用 egui 上下文：注册与正式程序相同的 HUD 圆体（仅数字与冒号），
@@ -1799,10 +1893,9 @@ mod tests {
             egui::FontData::from_static(include_bytes!("../assets/fonts/BBVoxiHudDigits.ttf"))
                 .into(),
         );
-        fonts.families.insert(
-            egui::FontFamily::Name("hud".into()),
-            vec!["hud".to_owned()],
-        );
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("hud".into()), vec!["hud".to_owned()]);
         ctx.set_fonts(fonts);
         ctx
     }
@@ -1837,11 +1930,17 @@ mod tests {
     #[test]
     fn glass_style_matches_light_icy_reference_and_full_round_ends() {
         assert_eq!(GLASS_TINT_RGB, [0xD0, 0xDA, 0xEB]);
-        assert!((GLASS_OPACITY - 0.82).abs() < 1e-6, "浅色乳雾底应为 82% 不透明");
+        assert!(
+            (GLASS_OPACITY - 0.82).abs() < 1e-6,
+            "浅色乳雾底应为 82% 不透明"
+        );
         assert!((GLASS_BLUR_PX - 5.0).abs() < 1e-6, "磨砂强度应为 5.0");
         let fallback = glass_fallback_color();
         let [r, g, b, a] = fallback.to_array();
-        assert_eq!(a, 232, "兜底底 alpha=232（约 91% 不透明），保证没有毛玻璃时也是浅冰底");
+        assert_eq!(
+            a, 232,
+            "兜底底 alpha=232（约 91% 不透明），保证没有毛玻璃时也是浅冰底"
+        );
         let premul = |c: u8| (c as f32 * 232.0 / 255.0).round() as u8;
         assert_eq!(
             (r, g, b),
@@ -1851,7 +1950,10 @@ mod tests {
         for size in all_sizes() {
             let m = metrics(size);
             let style = glass_style(&m);
-            assert!((style.tint - 0.82).abs() < 1e-6, "{size:?} 浅色乳雾染色不是 82%");
+            assert!(
+                (style.tint - 0.82).abs() < 1e-6,
+                "{size:?} 浅色乳雾染色不是 82%"
+            );
             assert_eq!(
                 style.tint_color, GLASS_TINT_RGB,
                 "{size:?} 染色不是参考图的冰白青"
@@ -1903,7 +2005,11 @@ mod tests {
         assert_eq!(BAR_WEIGHTS.len(), BAR_COUNT);
         assert_eq!(BAR_WEIGHTS[6], 1.0, "正中间权重最大");
         for i in 0..BAR_COUNT {
-            assert_eq!(BAR_WEIGHTS[i], BAR_WEIGHTS[BAR_COUNT - 1 - i], "权重左右对称");
+            assert_eq!(
+                BAR_WEIGHTS[i],
+                BAR_WEIGHTS[BAR_COUNT - 1 - i],
+                "权重左右对称"
+            );
         }
         for i in 0..BAR_COUNT / 2 {
             assert!(
@@ -1956,7 +2062,10 @@ mod tests {
                     full[i]
                 );
             }
-            assert!((full[6] - g.max_height).abs() < 1e-4, "{size:?} 正中应长到最大高度");
+            assert!(
+                (full[6] - g.max_height).abs() < 1e-4,
+                "{size:?} 正中应长到最大高度"
+            );
             assert!(
                 (full[0] - full[12]).abs() < 1e-4,
                 "{size:?} 两端高度必须对称"
@@ -2035,10 +2144,7 @@ mod tests {
         let dt = 0.016_f32;
         let up = smooth_level(0.0, 1.0, dt);
         let down = 1.0 - smooth_level(1.0, 0.0, dt);
-        assert!(
-            up > down * 2.0,
-            "上升应明显快于回落：up={up} down={down}"
-        );
+        assert!(up > down * 2.0, "上升应明显快于回落：up={up} down={down}");
         // 声音一来约 80ms（5 帧）内就应基本长到位
         let mut level = 0.0_f32;
         for _ in 0..5 {
@@ -2091,7 +2197,10 @@ mod tests {
                 let cx = g.center_x + (i as f32 - (BAR_COUNT - 1) as f32 * 0.5) * g.pitch;
                 for level in [0.0_f32, 0.2, 0.4, 0.6, 0.8, 1.0] {
                     let p = wave_dot_pose(&g, i, level, rec);
-                    assert!(p.height >= g.dot_d - 1e-5, "{size:?} i={i} 高度不能小于圆点");
+                    assert!(
+                        p.height >= g.dot_d - 1e-5,
+                        "{size:?} i={i} 高度不能小于圆点"
+                    );
                     let half_h = p.height * 0.5 + DOT_GLOW;
                     assert!(
                         l.cy - half_h >= l.capsule.top() + 2.0
@@ -2157,10 +2266,7 @@ mod tests {
                 "应画出 13 根竖条各自的光晕与本体（level={level}）"
             );
             // 本体比柔光底窄：按宽度选出 13 个本体
-            let body_w = rects
-                .iter()
-                .map(|r| r.width())
-                .fold(f32::MAX, f32::min);
+            let body_w = rects.iter().map(|r| r.width()).fold(f32::MAX, f32::min);
             let mut bodies: Vec<Rect> = rects
                 .iter()
                 .copied()
@@ -2229,7 +2335,10 @@ mod tests {
         // 不同音量下每颗圆点的水平位置完全不变
         for pair in xs_by_level.windows(2) {
             for (a, b) in pair[0].iter().zip(pair[1].iter()) {
-                assert!((a - b).abs() < 1e-3, "音量变化不能让竖条左右移动：{a} vs {b}");
+                assert!(
+                    (a - b).abs() < 1e-3,
+                    "音量变化不能让竖条左右移动：{a} vs {b}"
+                );
             }
         }
         let center = xs_by_level[0].iter().sum::<f32>() / BAR_COUNT as f32;
@@ -2261,9 +2370,7 @@ mod tests {
         assert_eq!(DOT_COLORS.len(), 13);
         assert_eq!(DOT_COLORS, expected, "13 个圆点应保持参考图彩虹顺序并更亮");
         assert!(
-            DOT_COLORS
-                .iter()
-                .all(|c| c.0.max(c.1).max(c.2) >= 236),
+            DOT_COLORS.iter().all(|c| c.0.max(c.1).max(c.2) >= 236),
             "每个圆点至少有一个通道足够亮"
         );
     }
@@ -2285,7 +2392,10 @@ mod tests {
             glow[3]
         );
         let glint = rim_rgba(0.0, 1.0, 0.5).to_srgba_unmultiplied();
-        assert!(glint[0] > clear[0] && glint[1] > clear[1], "高光层应更接近白色");
+        assert!(
+            glint[0] > clear[0] && glint[1] > clear[1],
+            "高光层应更接近白色"
+        );
     }
 
     /// 计时五段粉彩与参考图一致，四位数 + 圆点冒号的总宽放进三档定宽容器不超界。
@@ -2300,10 +2410,7 @@ mod tests {
         assert!(
             TIMER_COLORS
                 .iter()
-                .all(|c| {
-                    *c != (255, 255, 255)
-                        && c.0 as u16 + c.1 as u16 + c.2 as u16 > 580
-                }),
+                .all(|c| { *c != (255, 255, 255) && c.0 as u16 + c.1 as u16 + c.2 as u16 > 580 }),
             "计时必须是提亮后的粉彩（总亮度高于旧版约 500 的灰调），不是纯白也不是深色"
         );
 
@@ -2457,8 +2564,13 @@ mod tests {
                         }
                     }
                     egui::Shape::Text(t) => {
-                        let colors: Vec<Color32> =
-                            t.galley.job.sections.iter().map(|s| s.format.color).collect();
+                        let colors: Vec<Color32> = t
+                            .galley
+                            .job
+                            .sections
+                            .iter()
+                            .map(|s| s.format.color)
+                            .collect();
                         if colors.contains(&timer0) {
                             has_timer_color = true;
                         }
@@ -2483,7 +2595,10 @@ mod tests {
                     _ => {}
                 }
             }
-            assert!(meshes >= 5, "{size:?} 应画出玻璃渐变 + 4 层虹彩边（实际 {meshes} 片网格）");
+            assert!(
+                meshes >= 5,
+                "{size:?} 应画出玻璃渐变 + 4 层虹彩边（实际 {meshes} 片网格）"
+            );
             assert!(
                 dot_shapes == BAR_COUNT * 2,
                 "{size:?} 应有 13 个圆点各 1 个光晕底 + 1 个本体（实际 {dot_shapes} 个）"
@@ -2536,7 +2651,10 @@ mod tests {
     #[test]
     #[ignore = "需要真实桌面会话；只创建隐藏窗口验证毛玻璃附着，不显示界面"]
     fn glass_backdrop_attaches_in_hidden_window() {
-        assert!(haze::Haze::supported(), "这台 Windows 应支持 HostBackdropBrush");
+        assert!(
+            haze::Haze::supported(),
+            "这台 Windows 应支持 HostBackdropBrush"
+        );
         let m = metrics(OverlaySize::Medium);
         let backdrop = GlassBackdrop::new(&m).expect("隐藏窗口应能创建并附着圆角毛玻璃");
         assert!((backdrop.haze.style().radius - m.radius).abs() < 1e-6);
@@ -2626,12 +2744,14 @@ mod tests {
             bridge.resolve().is_none(),
             "非取消的快速完成应直接隐藏，不能被当成 Esc 取消"
         );
-        assert!(bridge.ui.lock().unwrap().fading.is_none(), "不能误播取消淡出");
+        assert!(
+            bridge.ui.lock().unwrap().fading.is_none(),
+            "不能误播取消淡出"
+        );
 
         // 录音直接失败同样不是取消，直接隐藏
         let shared2 = Arc::new(Shared::new(ctx));
-        let bridge2 =
-            OverlayBridge::new(shared2.clone(), Arc::new(Mutex::new(Config::default())));
+        let bridge2 = OverlayBridge::new(shared2.clone(), Arc::new(Mutex::new(Config::default())));
         shared2.update(|s| {
             s.recording = true;
             s.started = Some(Instant::now());
@@ -2697,20 +2817,29 @@ mod tests {
             s.started = Some(Instant::now());
         });
         let first = ctx.run_ui(input(), |ui| bridge.paint(ui));
-        assert!(has_glass_tint(&first), "没有系统毛玻璃时兜底应铺浅冰青圆角底");
+        assert!(
+            has_glass_tint(&first),
+            "没有系统毛玻璃时兜底应铺浅冰青圆角底"
+        );
         assert!(has_foreground(&first), "识别中应画出计时前景");
 
         // 第二帧：识别已结束（resolve 返回 None），但视口还没被主窗口注销：
         // 这一帧必须继续画上一帧，绝不能空画面露出清屏白
         shared.update(|s| s.recognizing = false);
         let closing = ctx.run_ui(input(), |ui| bridge.paint(ui));
-        assert!(has_glass_tint(&closing), "收尾帧应保留浅冰青兜底，不能突然露出黑/白块");
+        assert!(
+            has_glass_tint(&closing),
+            "收尾帧应保留浅冰青兜底，不能突然露出黑/白块"
+        );
         assert!(has_foreground(&closing), "收尾帧应保留上一帧波形/时间前景");
 
         // 连上一帧都没有的极端情况：清屏全透明，什么都不画，不铺不透明底
         let bare = OverlayBridge::new(shared.clone(), Arc::new(Mutex::new(Config::default())));
         let empty = ctx.run_ui(input(), |ui| bare.paint(ui));
-        assert!(empty.shapes.is_empty(), "无上一帧时保持全透明，不能铺黑底或白底");
+        assert!(
+            empty.shapes.is_empty(),
+            "无上一帧时保持全透明，不能铺黑底或白底"
+        );
     }
 
     /// Esc 取消（录音直接变非活跃）：先快速淡出再隐藏，而不是硬切消失
@@ -2748,7 +2877,10 @@ mod tests {
         let work = [0.0, 0.0, 1920.0, 1040.0];
         let [x, y] = default_position(win, work);
         assert!((x - (1920.0 - 196.0) / 2.0).abs() < 0.01, "水平居中");
-        assert!((y - (1040.0 - 54.0 - 72.0)).abs() < 0.01, "离任务栏上沿 72px");
+        assert!(
+            (y - (1040.0 - 54.0 - 72.0)).abs() < 0.01,
+            "离任务栏上沿 72px"
+        );
     }
 
     /// 拖动时玻璃下层窗口的物理矩形必须跟前景走同一位移：150% 缩放下 1 逻辑像素 = 2 物理像素，
@@ -2756,10 +2888,22 @@ mod tests {
     #[test]
     fn glass_backdrop_follows_drag_at_non_integer_dpi() {
         let rect = [400, 300, 278, 62];
-        assert_eq!(shifted_physical_rect(rect, 10.0, -4.0, 1.5), [415, 294, 278, 62]);
-        assert_eq!(shifted_physical_rect(rect, -10.0, 4.0, 1.5), [385, 306, 278, 62]);
-        assert_eq!(shifted_physical_rect(rect, 0.1, 0.1, 1.0), [400, 300, 278, 62]);
-        assert_eq!(shifted_physical_rect(rect, 1.25, 1.25, 2.0), [403, 303, 278, 62]);
+        assert_eq!(
+            shifted_physical_rect(rect, 10.0, -4.0, 1.5),
+            [415, 294, 278, 62]
+        );
+        assert_eq!(
+            shifted_physical_rect(rect, -10.0, 4.0, 1.5),
+            [385, 306, 278, 62]
+        );
+        assert_eq!(
+            shifted_physical_rect(rect, 0.1, 0.1, 1.0),
+            [400, 300, 278, 62]
+        );
+        assert_eq!(
+            shifted_physical_rect(rect, 1.25, 1.25, 2.0),
+            [403, 303, 278, 62]
+        );
     }
 
     #[test]
@@ -2784,7 +2928,11 @@ mod tests {
         assert_eq!(format_clock(5), "00:05");
         assert_eq!(format_clock(65), "01:05");
         assert_eq!(format_clock(5999), "99:59");
-        assert_eq!(format_clock(6000), "99:59", "最多显示到 99:59，保持 5 位宽度");
+        assert_eq!(
+            format_clock(6000),
+            "99:59",
+            "最多显示到 99:59，保持 5 位宽度"
+        );
         assert_eq!(format_clock(u64::MAX), "99:59");
     }
 }

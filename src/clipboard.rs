@@ -94,13 +94,11 @@ fn write_text_locked(text: &str) -> Result<()> {
                 .as_deref()
                 .map(|old| put_data(&utf16_z(old)).is_ok())
                 .unwrap_or(false);
-            return Err(anyhow!(
-                if restored {
-                    format!("写入剪贴板失败：{e}（已把原来的内容放回剪贴板）")
-                } else {
-                    format!("写入剪贴板失败：{e}（剪贴板原有内容已无法恢复）")
-                }
-            ));
+            return Err(anyhow!(if restored {
+                format!("写入剪贴板失败：{e}（已把原来的内容放回剪贴板）")
+            } else {
+                format!("写入剪贴板失败：{e}（剪贴板原有内容已无法恢复）")
+            }));
         }
     }
     Ok(())

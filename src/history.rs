@@ -186,10 +186,7 @@ fn local_now() -> (String, String) {
     use windows::Win32::System::SystemInformation::GetLocalTime;
     let st = unsafe { GetLocalTime() };
     let date = format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay);
-    let full = format!(
-        "{date} {:02}:{:02}:{:02}",
-        st.wHour, st.wMinute, st.wSecond
-    );
+    let full = format!("{date} {:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond);
     (date, full)
 }
 
@@ -249,10 +246,8 @@ mod tests {
     use std::path::Path;
 
     fn test_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "bbvoxi-history-test-{}-{name}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("bbvoxi-history-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
@@ -264,8 +259,16 @@ mod tests {
     #[test]
     fn newest_entry_comes_first() {
         let history = History::memory();
-        history.record("2026-12-20 01:00:00".into(), Duration::from_millis(800), "第一句".into());
-        history.record("2026-12-20 01:01:00".into(), Duration::from_millis(900), "第二句".into());
+        history.record(
+            "2026-12-20 01:00:00".into(),
+            Duration::from_millis(800),
+            "第一句".into(),
+        );
+        history.record(
+            "2026-12-20 01:01:00".into(),
+            Duration::from_millis(900),
+            "第二句".into(),
+        );
         let list = history.entries();
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].text, "第二句", "最新的必须排最前面");
@@ -277,11 +280,19 @@ mod tests {
     fn caps_at_five_hundred_and_drops_oldest() {
         let history = History::memory();
         for i in 0..(MAX_ENTRIES + 3) {
-            history.record(format!("2026-12-20 01:00:{:02}", i % 60), Duration::from_millis(500), format!("第{i}条"));
+            history.record(
+                format!("2026-12-20 01:00:{:02}", i % 60),
+                Duration::from_millis(500),
+                format!("第{i}条"),
+            );
         }
         let list = history.entries();
         assert_eq!(list.len(), MAX_ENTRIES, "超过上限要自动截断");
-        assert_eq!(list[0].text, format!("第{}条", MAX_ENTRIES + 2), "最新一条还在");
+        assert_eq!(
+            list[0].text,
+            format!("第{}条", MAX_ENTRIES + 2),
+            "最新一条还在"
+        );
         assert!(
             !list.iter().any(|e| e.text == "第0条"),
             "最旧的记录应该被删掉"
@@ -294,8 +305,16 @@ mod tests {
         let path = dir.join("history.json");
         {
             let history = History::load_from(path.clone());
-            history.record("2026-12-20 01:00:00".into(), Duration::from_millis(800), "你好".into());
-            history.record("2026-12-20 01:01:00".into(), Duration::from_millis(1200), "世界".into());
+            history.record(
+                "2026-12-20 01:00:00".into(),
+                Duration::from_millis(800),
+                "你好".into(),
+            );
+            history.record(
+                "2026-12-20 01:01:00".into(),
+                Duration::from_millis(1200),
+                "世界".into(),
+            );
         }
         let reloaded = History::load_from(path.clone());
         let list = reloaded.entries();
@@ -305,7 +324,8 @@ mod tests {
         let after_clear = History::load_from(path.clone()).entries();
         assert!(after_clear.is_empty(), "清空后重启不能又冒出来");
         assert!(
-            !dir.join(format!("history.{}.tmp", std::process::id())).exists(),
+            !dir.join(format!("history.{}.tmp", std::process::id()))
+                .exists(),
             "临时文件不能残留"
         );
         cleanup(&dir);
@@ -408,14 +428,22 @@ mod tests {
             "第二条".into(),
         );
         assert!(result.is_err(), "写盘失败必须返回错误");
-        assert_eq!(history.entries()[0].text, "第二条", "内存里仍保留刚记的内容");
+        assert_eq!(
+            history.entries()[0].text,
+            "第二条",
+            "内存里仍保留刚记的内容"
+        );
         cleanup(&dir);
     }
 
     #[test]
     fn empty_text_is_not_recorded() {
         let history = History::memory();
-        history.record("2026-12-20 01:00:00".into(), Duration::from_millis(100), String::new());
+        history.record(
+            "2026-12-20 01:00:00".into(),
+            Duration::from_millis(100),
+            String::new(),
+        );
         assert!(history.entries().is_empty());
     }
 
@@ -424,7 +452,10 @@ mod tests {
         let today = "2026-12-20";
         assert_eq!(display_time("2026-12-20 01:18:57", today), "01:18:57");
         assert_eq!(display_time("2026-12-19 23:10:05", today), "12-19 23:10");
-        assert_eq!(display_time("2025-12-19 23:10:05", today), "2025-12-19 23:10");
+        assert_eq!(
+            display_time("2025-12-19 23:10:05", today),
+            "2025-12-19 23:10"
+        );
         // 手改成乱码也不能 panic
         assert_eq!(display_time("坏数据", today), "坏数据");
     }

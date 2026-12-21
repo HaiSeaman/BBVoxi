@@ -3,7 +3,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, StreamConfig};
+use cpal::{SampleFormat, StreamConfig, I24, U24};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -88,7 +88,9 @@ fn pick<'a>(wanted: &str, mut ids: impl Iterator<Item = &'a str>) -> Pick {
 /// `extended()` 里，所以优先用它，取不到再退回朴素名字。
 fn mic_label(desc: &cpal::DeviceDescription) -> String {
     match desc.extended().first() {
-        Some(friendly) if !friendly.trim().is_empty() && friendly != desc.name() => friendly.clone(),
+        Some(friendly) if !friendly.trim().is_empty() && friendly != desc.name() => {
+            friendly.clone()
+        }
         _ => desc.name().to_string(),
     }
 }
@@ -171,10 +173,13 @@ impl Drop for Capture {
 /// 之后所有热键（包括松开结束）都失效，只能重启程序。
 const DEVICE_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// 采集队列容量：每帧 100 毫秒。握手最坏要等设备就绪 5 秒 + 建连 5 秒 + 会话确认 5 秒，
+/// 160 帧 = 16 秒，足够把这段等待期间的语音全留下来慢慢补发，不会中途丢帧。
+const CAPTURE_QUEUE_FRAMES: usize = 160;
+
 /// 开始采集。`wanted` 是设置里选中的麦克风编号（空串 = 跟随系统默认设备）。
 pub fn start(wanted: &str, level: Arc<AtomicU32>) -> Result<Capture> {
-    // 100 帧 = 10 秒，够覆盖连接建立的耗时
-    let (tx, rx) = channel::<Vec<i16>>(100);
+    let (tx, rx) = channel::<Vec<i16>>(CAPTURE_QUEUE_FRAMES);
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
 
     // stopped / error / tail_flushed 在这里创建、由采集线程和 Capture 共享：
@@ -357,9 +362,17 @@ fn build_stream(handles: CaptureHandles, wanted: &str) -> Result<cpal::Stream> {
     };
     let stream = match format {
         SampleFormat::F32 => build::<f32>(&device, &config, in_rate, channels, handles, on_err)?,
+        SampleFormat::F64 => build::<f64>(&device, &config, in_rate, channels, handles, on_err)?,
+        SampleFormat::I8 => build::<i8>(&device, &config, in_rate, channels, handles, on_err)?,
         SampleFormat::I16 => build::<i16>(&device, &config, in_rate, channels, handles, on_err)?,
-        SampleFormat::U16 => build::<u16>(&device, &config, in_rate, channels, handles, on_err)?,
+        SampleFormat::I24 => build::<I24>(&device, &config, in_rate, channels, handles, on_err)?,
         SampleFormat::I32 => build::<i32>(&device, &config, in_rate, channels, handles, on_err)?,
+        SampleFormat::I64 => build::<i64>(&device, &config, in_rate, channels, handles, on_err)?,
+        SampleFormat::U8 => build::<u8>(&device, &config, in_rate, channels, handles, on_err)?,
+        SampleFormat::U16 => build::<u16>(&device, &config, in_rate, channels, handles, on_err)?,
+        SampleFormat::U24 => build::<U24>(&device, &config, in_rate, channels, handles, on_err)?,
+        SampleFormat::U32 => build::<u32>(&device, &config, in_rate, channels, handles, on_err)?,
+        SampleFormat::U64 => build::<u64>(&device, &config, in_rate, channels, handles, on_err)?,
         other => bail!("不支持的麦克风采样格式：{other:?}"),
     };
     stream.play().context("启动麦克风采集失败")?;
@@ -777,9 +790,83 @@ impl ToF32 for i32 {
     }
 }
 
+impl ToF32 for f64 {
+    fn to_f32(&self) -> f32 {
+        *self as f32
+    }
+}
+
+impl ToF32 for i8 {
+    fn to_f32(&self) -> f32 {
+        *self as f32 / 128.0
+    }
+}
+
+impl ToF32 for u8 {
+    fn to_f32(&self) -> f32 {
+        (*self as f32 - 128.0) / 128.0
+    }
+}
+
+impl ToF32 for i64 {
+    fn to_f32(&self) -> f32 {
+        *self as f32 / 9_223_372_036_854_775_808.0
+    }
+}
+
+impl ToF32 for u32 {
+    fn to_f32(&self) -> f32 {
+        (*self as f64 - 2_147_483_648.0) as f32 / 2_147_483_648.0
+    }
+}
+
+impl ToF32 for u64 {
+    fn to_f32(&self) -> f32 {
+        ((*self as f64) - 9_223_372_036_854_775_808.0) as f32 / 9_223_372_036_854_775_808.0
+    }
+}
+
+impl ToF32 for I24 {
+    fn to_f32(&self) -> f32 {
+        self.inner() as f32 / 8_388_608.0
+    }
+}
+
+impl ToF32 for U24 {
+    fn to_f32(&self) -> f32 {
+        (self.inner() as f32 - 8_388_608.0) / 8_388_608.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 各种 24 位/8 位等常见 PCM 采样格式都要能按满幅归一化成 -1..1 的浮点。
+    #[test]
+    fn to_f32_covers_common_pcm_sample_formats() {
+        assert!((0.5f64.to_f32() - 0.5).abs() < f32::EPSILON);
+        assert_eq!(i8::MIN.to_f32(), -1.0);
+        assert_eq!(0i8.to_f32(), 0.0);
+        assert_eq!(u8::MIN.to_f32(), -1.0);
+        assert_eq!(u8::MAX.to_f32(), 127.0 / 128.0);
+        assert_eq!(I24::new(-8_388_608).unwrap().to_f32(), -1.0);
+        assert_eq!(I24::new(0).unwrap().to_f32(), 0.0);
+        assert_eq!(
+            I24::new(8_388_607).unwrap().to_f32(),
+            8_388_607.0 / 8_388_608.0
+        );
+        assert_eq!(U24::new(0).unwrap().to_f32(), -1.0);
+        assert_eq!(U24::new(8_388_608).unwrap().to_f32(), 0.0);
+        assert_eq!(
+            U24::new(16_777_215).unwrap().to_f32(),
+            8_388_607.0 / 8_388_608.0
+        );
+        assert_eq!(i64::MIN.to_f32(), -1.0);
+        assert_eq!(0u32.to_f32(), -1.0);
+        assert_eq!(u32::MAX.to_f32(), 1.0);
+        assert_eq!(0u64.to_f32(), -1.0);
+    }
 
     /// 下拉栏里显示给人看的名字，必须是 Windows「声音设置」里那个好认的名字。
     ///
@@ -936,7 +1023,11 @@ mod tests {
         }
         assert_eq!(read(), 0.0, "还没攒满一批时不能发布半截结果");
         meter.push(0.25);
-        assert!((read() - 0.25).abs() < 1e-4, "满一批后发布 RMS，实际 {}", read());
+        assert!(
+            (read() - 0.25).abs() < 1e-4,
+            "满一批后发布 RMS，实际 {}",
+            read()
+        );
 
         for _ in 0..32 {
             meter.push(0.0);
@@ -946,7 +1037,11 @@ mod tests {
         for _ in 0..32 {
             meter.push(-1.0);
         }
-        assert!((read() - 1.0).abs() < 1e-4, "满幅（负极值）RMS 应为 1，实际 {}", read());
+        assert!(
+            (read() - 1.0).abs() < 1e-4,
+            "满幅（负极值）RMS 应为 1，实际 {}",
+            read()
+        );
     }
 
     #[test]
@@ -1072,7 +1167,10 @@ mod tests {
             meter: LevelMeter::new(32, level.clone()),
         };
         feed.push(&[0.5f32; 32]);
-        assert!(f32::from_bits(level.load(Ordering::Relaxed)) > 0.1, "录音时应发布真实音量");
+        assert!(
+            f32::from_bits(level.load(Ordering::Relaxed)) > 0.1,
+            "录音时应发布真实音量"
+        );
 
         stopped.store(true, Ordering::Relaxed);
         level.store(0f32.to_bits(), Ordering::Relaxed); // 模拟 Capture::stop 清零
@@ -1207,8 +1305,7 @@ mod tests {
 
     /// 开一次麦克风、录约 0.6 秒，返回收到的帧数（真机验证用）
     fn capture_for_a_moment(wanted: &str) -> usize {
-        let mut capture =
-            start(wanted, Arc::new(AtomicU32::new(0))).expect("打开麦克风");
+        let mut capture = start(wanted, Arc::new(AtomicU32::new(0))).expect("打开麦克风");
         let deadline = std::time::Instant::now() + Duration::from_millis(600);
         let mut frames = 0;
         while std::time::Instant::now() < deadline {

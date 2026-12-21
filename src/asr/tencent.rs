@@ -89,7 +89,11 @@ impl Tencent {
         if let Some(result) = v.get("result").filter(|r| !r.is_null()) {
             let voice = result["voice_text_str"].as_str().unwrap_or("").trim();
             if voice.is_empty() {
-                return if final_flag { Parsed::Finished } else { Parsed::Ignored };
+                return if final_flag {
+                    Parsed::Finished
+                } else {
+                    Parsed::Ignored
+                };
             }
             let id = result["index"].as_i64();
             return match result["slice_type"].as_i64().unwrap_or(-1) {
@@ -173,6 +177,9 @@ fn signed_url_at(
         ("timestamp", timestamp.to_string()),
         ("voice_format", "1".to_string()), // 1 = PCM
         ("voice_id", voice_id.to_string()),
+        // 官方建议超过 60 秒的音频开启 VAD 提升断句质量（Hy-ASR 单次最长 5 分钟）；
+        // 参数表没有把它限制在旧引擎，且会参与下方按字典序签名。
+        ("needvad", "1".to_string()),
     ];
     if options.hotwords_enabled {
         let list = tencent_hotword_list(&options.hotwords);
@@ -223,7 +230,9 @@ fn tencent_hotword_list(raw: &str) -> String {
             continue;
         }
         if w.len() > MAX_HOTWORD_BYTES {
-            crate::log::log(format!("腾讯实时热词超过 {MAX_HOTWORD_BYTES} 字节（最多 10 个汉字），已跳过：{w}"));
+            crate::log::log(format!(
+                "腾讯实时热词超过 {MAX_HOTWORD_BYTES} 字节（最多 10 个汉字），已跳过：{w}"
+            ));
             continue;
         }
         if words.contains(&w) {
@@ -302,16 +311,49 @@ mod tests {
     #[test]
     fn invalid_credentials_are_rejected_before_connecting() {
         for (field, broken) in [
-            ("AppID", TencentConfig { app_id: "  ".into(), ..cfg() }),
-            ("AppID", TencentConfig { app_id: "12abc".into(), ..cfg() }),
-            ("SecretID", TencentConfig { secret_id: " ".into(), ..cfg() }),
-            ("SecretKey", TencentConfig { secret_key: "".into(), ..cfg() }),
-            ("引擎", TencentConfig { engine_model_type: " ".into(), ..cfg() }),
+            (
+                "AppID",
+                TencentConfig {
+                    app_id: "  ".into(),
+                    ..cfg()
+                },
+            ),
+            (
+                "AppID",
+                TencentConfig {
+                    app_id: "12abc".into(),
+                    ..cfg()
+                },
+            ),
+            (
+                "SecretID",
+                TencentConfig {
+                    secret_id: " ".into(),
+                    ..cfg()
+                },
+            ),
+            (
+                "SecretKey",
+                TencentConfig {
+                    secret_key: "".into(),
+                    ..cfg()
+                },
+            ),
+            (
+                "引擎",
+                TencentConfig {
+                    engine_model_type: " ".into(),
+                    ..cfg()
+                },
+            ),
         ] {
-            let err = signed_url(&broken, &Options::default())
-                .expect_err("缺凭据或格式不对时必须拒绝");
+            let err =
+                signed_url(&broken, &Options::default()).expect_err("缺凭据或格式不对时必须拒绝");
             let msg = err.to_string();
-            assert!(msg.contains(field), "错误里要说清缺哪项（应含 {field}）：{msg}");
+            assert!(
+                msg.contains(field),
+                "错误里要说清缺哪项（应含 {field}）：{msg}"
+            );
         }
     }
 
@@ -320,7 +362,12 @@ mod tests {
     /// 实时接口必须发官方引擎名 `Hy-ASR`。旧预览名同样归一到 `Hy-ASR`。
     #[test]
     fn legacy_engine_names_are_sent_as_current_hy_asr() {
-        for legacy in ["hy-asr-3.0", "Hy-ASR-3.0-preview", "hy-asr-3.0-preview", "  hy-asr-3.0  "] {
+        for legacy in [
+            "hy-asr-3.0",
+            "Hy-ASR-3.0-preview",
+            "hy-asr-3.0-preview",
+            "  hy-asr-3.0  ",
+        ] {
             let cfg = TencentConfig {
                 engine_model_type: legacy.into(),
                 ..cfg()
@@ -354,7 +401,10 @@ mod tests {
             "voice-test",
         )
         .unwrap();
-        assert_eq!(query_value(&url, "engine_model_type").as_deref(), Some("16k_zh_en"));
+        assert_eq!(
+            query_value(&url, "engine_model_type").as_deref(),
+            Some("16k_zh_en")
+        );
     }
 
     #[test]
@@ -364,20 +414,31 @@ mod tests {
             url.starts_with("wss://asr.cloud.tencent.com/asr/v2/1259223000?"),
             "地址不符合官方格式：{url}"
         );
-        assert_eq!(query_value(&url, "engine_model_type").as_deref(), Some("Hy-ASR"));
+        assert_eq!(
+            query_value(&url, "engine_model_type").as_deref(),
+            Some("Hy-ASR")
+        );
         assert_eq!(query_value(&url, "secretid").as_deref(), Some("AKID+/="));
-        assert_eq!(query_value(&url, "timestamp").as_deref(), Some("1700000000"));
+        assert_eq!(
+            query_value(&url, "timestamp").as_deref(),
+            Some("1700000000")
+        );
         assert_eq!(query_value(&url, "expired").as_deref(), Some("1700086400"));
         assert_eq!(query_value(&url, "nonce").as_deref(), Some("1234567890"));
         assert_eq!(query_value(&url, "voice_format").as_deref(), Some("1"));
         assert_eq!(query_value(&url, "voice_id").as_deref(), Some("voice-test"));
+        assert_eq!(
+            query_value(&url, "needvad").as_deref(),
+            Some("1"),
+            "官方建议较长音频开启 VAD 提升断句质量，Hy-ASR 支持 5 分钟，这里固定开启"
+        );
         assert!(
             !url.contains("secret-test") && !query_value(&url, "secret_key").is_some(),
             "SecretKey 绝不能出现在 URL 里"
         );
 
         let canonical = "asr.cloud.tencent.com/asr/v2/1259223000\
-            ?engine_model_type=Hy-ASR&expired=1700086400&nonce=1234567890\
+            ?engine_model_type=Hy-ASR&expired=1700086400&needvad=1&nonce=1234567890\
             &secretid=AKID+/=&timestamp=1700000000&voice_format=1&voice_id=voice-test";
         assert_eq!(
             query_value(&url, "signature").as_deref(),
@@ -394,7 +455,10 @@ mod tests {
             !sig_raw.contains(['+', '/', '=']),
             "signature 里的 + / = 必须做 URL 编码：{sig_raw}"
         );
-        assert!(raw_query.contains("secretid=AKID%2B%2F%3D"), "参数值要 URL 编码");
+        assert!(
+            raw_query.contains("secretid=AKID%2B%2F%3D"),
+            "参数值要 URL 编码"
+        );
         let keys: Vec<&str> = raw_query
             .split('&')
             .filter_map(|p| p.split_once('=').map(|(k, _)| k))
@@ -432,7 +496,10 @@ mod tests {
     #[test]
     fn audio_is_raw_little_endian_pcm_and_finish_sends_end_text_frame() {
         let mut t = Tencent::new(&cfg(), &Options::default()).unwrap();
-        assert!(t.start_messages().is_empty(), "握手靠 URL，不需要额外启动帧");
+        assert!(
+            t.start_messages().is_empty(),
+            "握手靠 URL，不需要额外启动帧"
+        );
         let frames = t.audio_messages(&[1i16, -2]);
         match &frames[0] {
             Message::Binary(b) => assert_eq!(b.as_ref(), &[1, 0, 0xfe, 0xff]),
@@ -455,7 +522,12 @@ mod tests {
 
         let begin = r#"{"code":0,"message":"success","voice_id":"v1","message_id":"m1","result":{"slice_type":0,"index":0,"start_time":0,"end_time":1240,"voice_text_str":"实时","word_size":0,"word_list":[]}}"#;
         match t.parse(Message::text(begin)) {
-            Parsed::Text { kind: Kind::Partial, text, finished: false, id } => {
+            Parsed::Text {
+                kind: Kind::Partial,
+                text,
+                finished: false,
+                id,
+            } => {
                 assert_eq!(text, "实时");
                 assert_eq!(id, Some(0), "index 要作为句子编号带出去，供重复结果幂等");
             }
@@ -463,31 +535,55 @@ mod tests {
         }
         let change = r#"{"code":0,"message":"success","voice_id":"v1","message_id":"m2","result":{"slice_type":1,"index":0,"start_time":0,"end_time":2000,"voice_text_str":"实时语音","word_size":0,"word_list":[]}}"#;
         match t.parse(Message::text(change)) {
-            Parsed::Text { kind: Kind::Partial, text, finished: false, id: Some(0) } => {
+            Parsed::Text {
+                kind: Kind::Partial,
+                text,
+                finished: false,
+                id: Some(0),
+            } => {
                 assert_eq!(text, "实时语音")
             }
             other => panic!("slice_type=1 应作为中间结果，实际：{other:?}"),
         }
         let end = r#"{"code":0,"message":"success","voice_id":"v1","message_id":"m3","result":{"slice_type":2,"index":0,"start_time":0,"end_time":2840,"voice_text_str":"实时语音识别。","word_size":0,"word_list":[]}}"#;
         match t.parse(Message::text(end)) {
-            Parsed::Text { kind: Kind::Final, text, finished: false, id: Some(0) } => {
+            Parsed::Text {
+                kind: Kind::Final,
+                text,
+                finished: false,
+                id: Some(0),
+            } => {
                 assert_eq!(text, "实时语音识别。")
             }
             other => panic!("slice_type=2 应作为定稿，实际：{other:?}"),
         }
-        let final_msg = r#"{"code":0,"message":"success","voice_id":"v1","message_id":"m4","final":1}"#;
-        assert!(matches!(t.parse(Message::text(final_msg)), Parsed::Finished));
+        let final_msg =
+            r#"{"code":0,"message":"success","voice_id":"v1","message_id":"m4","final":1}"#;
+        assert!(matches!(
+            t.parse(Message::text(final_msg)),
+            Parsed::Finished
+        ));
         // 空/未知帧不能让会话崩掉
-        assert!(matches!(t.parse(Message::text("not json")), Parsed::Ignored));
+        assert!(matches!(
+            t.parse(Message::text("not json")),
+            Parsed::Ignored
+        ));
     }
 
     #[test]
     fn final_flag_with_text_keeps_text_and_finishes_in_same_packet() {
         let mut t = Tencent::new(&cfg(), &Options::default()).unwrap();
-        let _ = t.parse(Message::text(r#"{"code":0,"message":"success","voice_id":"v1"}"#));
+        let _ = t.parse(Message::text(
+            r#"{"code":0,"message":"success","voice_id":"v1"}"#,
+        ));
         let both = r#"{"code":0,"message":"success","voice_id":"v1","final":1,"result":{"slice_type":2,"index":0,"voice_text_str":"最后一句"}}"#;
         match t.parse(Message::text(both)) {
-            Parsed::Text { kind: Kind::Final, text, finished: true, id: Some(0) } => {
+            Parsed::Text {
+                kind: Kind::Final,
+                text,
+                finished: true,
+                id: Some(0),
+            } => {
                 assert_eq!(text, "最后一句")
             }
             other => panic!("最后一包同时带文本时不能丢字或漏结束标记，实际：{other:?}"),

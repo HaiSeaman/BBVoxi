@@ -18,12 +18,7 @@ fn has_separator(s: &str) -> bool {
 }
 
 /// 按像素宽度截断标签文字：放不下时逐步砍字并补「…」。返回 (显示文字, 是否截断)。
-fn elide_text(
-    ui: &egui::Ui,
-    text: &str,
-    font: &egui::FontId,
-    max_w: f32,
-) -> (String, bool) {
+fn elide_text(ui: &egui::Ui, text: &str, font: &egui::FontId, max_w: f32) -> (String, bool) {
     let measure = |s: &str| {
         ui.painter()
             .layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::PLACEHOLDER)
@@ -200,32 +195,38 @@ impl DictionaryTagInput {
             self.cancel_composition();
         }
 
-        // 2) 组字期间不处理分隔/回车/退格（交给 TextEdit 与输入法自己处理）
-        if focused && !self.ime_composing {
-            // 2a) 含逗号/换行的粘贴：先拆成标签，并移除 Paste 事件避免 TextEdit 再插入一遍
-            let pastes: Vec<String> = ui.input(|inp| {
+        // 2a) 粘贴内容若含逗号/换行，先规范成「逗号分隔且末尾带逗号」，
+        // 仍交给 TextEdit 按正常光标/选区插入；随后第 5 步统一拆成标签。
+        // 这一步即使输入法正在组字也要执行：否则多行词表里的换行会被单行输入框
+        // 变成空格，等组字结束后就拆不出标签了；带分隔符的粘贴先取消未上屏的组字。
+        if focused {
+            let separator_paste = ui.input(|inp| {
                 inp.events
                     .iter()
-                    .filter_map(|e| match e {
-                        egui::Event::Paste(t) => Some(t.clone()),
-                        _ => None,
-                    })
-                    .collect()
+                    .any(|e| matches!(e, egui::Event::Paste(t) if has_separator(t)))
             });
-            if pastes.iter().any(|p| has_separator(p)) {
-                ui.ctx()
-                    .input_mut(|inp| inp.events.retain(|e| !matches!(e, egui::Event::Paste(_))));
-                // 输入框已有半截文字时，粘贴内容应接在它后面一起按分隔符切分，
-                // 不能把前缀先单独收成一个被拆开的标签。
-                let mut joined = std::mem::take(&mut self.input);
-                for p in &pastes {
-                    joined.push_str(p);
-                }
-                changed |= self.push_words(&joined);
+            if separator_paste && self.ime_composing {
+                self.cancel_composition();
             }
-
+            ui.ctx().input_mut(|inp| {
+                for ev in &mut inp.events {
+                    if let egui::Event::Paste(t) = ev {
+                        if !has_separator(t) {
+                            continue;
+                        }
+                        // 单行输入框收到换行会丢字或变空格；先换成逗号再插入
+                        *t = t.replace("\r\n", ",").replace(['\r', '\n'], ",");
+                        // 粘贴词表的最后一项也要成为标签（旧行为如此）：补一个收尾逗号，
+                        // 第 5 步会把最后一个有效词收下、不留半截在输入框里。
+                        if !t.ends_with([',', '，']) {
+                            t.push(',');
+                        }
+                    }
+                }
+            });
         }
 
+        // 2) 组字期间不处理分隔/回车/退格（交给 TextEdit 与输入法自己处理）
         // 2b) 先记下按键：与 TextEdit 处理完文字后再执行（同帧的“文字+回车”也能正确入库）
         let input_empty_before = self.input.is_empty();
         let (enter, backspace, typed_text) = if focused && !self.ime_composing {
@@ -637,8 +638,20 @@ mod tests {
         }
 
         run(&ctx, &mut comp, &mut focused_once, vec![], 0.0);
-        run(&ctx, &mut comp, &mut focused_once, vec![egui::Event::Text("actions".into())], 0.1);
-        run(&ctx, &mut comp, &mut focused_once, vec![egui::Event::Text(",".into())], 0.2);
+        run(
+            &ctx,
+            &mut comp,
+            &mut focused_once,
+            vec![egui::Event::Text("actions".into())],
+            0.1,
+        );
+        run(
+            &ctx,
+            &mut comp,
+            &mut focused_once,
+            vec![egui::Event::Text(",".into())],
+            0.2,
+        );
         assert_eq!(comp.tags, vec!["actions"]);
         assert!(comp.input.is_empty(), "逗号本身不保留");
 
@@ -648,7 +661,13 @@ mod tests {
         assert_eq!(comp.tags, vec!["actions", "github"]);
 
         // 中文逗号
-        run(&ctx, &mut comp, &mut focused_once, vec![egui::Event::Text("森优，".into())], 0.4);
+        run(
+            &ctx,
+            &mut comp,
+            &mut focused_once,
+            vec![egui::Event::Text("森优，".into())],
+            0.4,
+        );
         assert_eq!(comp.tags, vec!["actions", "github", "森优"]);
 
         // 输入框为空时退格：一次删除整个标签
@@ -830,6 +849,9 @@ mod tests {
             vec!["abcdef", "ghi"],
             "已有半截文字应与粘贴第一项拼在一起，再按分隔符拆开"
         );
-        assert!(comp.input.is_empty(), "含分隔符的整段粘贴提交后输入框应为空");
+        assert!(
+            comp.input.is_empty(),
+            "含分隔符的整段粘贴提交后输入框应为空"
+        );
     }
 }

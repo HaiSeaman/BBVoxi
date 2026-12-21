@@ -9,9 +9,9 @@
 //! 把 `sent` 多出来的尾巴用退格删掉，再补打新的尾巴。
 //! 这样：文本变长时只补打增量，识别结果被修正时也只回退/重打被改动的部分。
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, Result};
 
-use crate::{clipboard, injector};
+use crate::injector;
 
 /// sent → desired 需要做的编辑动作
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,27 +75,6 @@ fn plan(blocked: bool, sent: &str, desired: &str) -> Option<Diff> {
     (!planned.is_noop()).then_some(planned)
 }
 
-/// 取 `text` 里前 `committed` 个编码单元（按 `injector::type_text` 的口径）之后
-/// 剩下的尾巴。逐字注入只进去一部分时，只有这段尾巴需要改走剪贴板补上 ——
-/// 把整段重粘会和已经打进去的字重复。
-///
-/// 提交数正好落在一个字符中间（代理对被拆开）时无法表示半个字符，
-/// 保守起见从那个字符开始整段重粘：宁可重复半个字形，也不悄悄丢字。
-fn tail_after_units(text: &str, committed: usize) -> String {
-    let mut used = 0usize;
-    for (idx, ch) in text.char_indices() {
-        if used >= committed {
-            return text[idx..].to_string();
-        }
-        let n = if ch == '\r' { 0 } else { ch.len_utf16() };
-        if used + n > committed {
-            return text[idx..].to_string();
-        }
-        used += n;
-    }
-    String::new()
-}
-
 pub struct LiveTyper {
     sent: String,
     /// 是否边说话边打字（来自设置）
@@ -109,9 +88,6 @@ pub struct LiveTyper {
     muted: bool,
     /// 开始录音时的前台窗口。之后每次输入前都要拿当前窗口跟它核对
     watch: Option<isize>,
-    /// 逐字注入被拒时是否改用剪贴板粘贴再试一次（见 `with_paste_fallback`）。
-    /// 默认**关**：单测与 `muted` 都不该在无声无息中动主人的剪贴板。
-    paste_fallback: bool,
 }
 
 impl LiveTyper {
@@ -124,17 +100,7 @@ impl LiveTyper {
             away: false,
             muted: false,
             watch,
-            paste_fallback: false,
         }
-    }
-
-    /// 挂上"注入被拒时改用剪贴板粘贴"这条兜底（来自设置）。
-    ///
-    /// 为什么做成链式方法而不是 `new` 的第三个参数：默认是**关**，既有调用点
-    /// （含大量单测）因此一个字都不用改，也就不会有人不小心让单测去动真剪贴板。
-    pub fn with_paste_fallback(mut self, on: bool) -> Self {
-        self.paste_fallback = on;
-        self
     }
 
     /// 测试模式专用：结果只回显到设置窗，**任何情况下都不注入一个字符**。
@@ -215,7 +181,7 @@ impl LiveTyper {
     /// - `Ok(true)`：文本已交付到目标程序，**或**本来就处于正确状态、无需输入；
     /// - `Ok(false)`：本次**放弃输入**（主人切到了别的窗口）—— 一个字都没写进去，
     ///   调用方必须改用剪贴板交付，否则主人这句话就凭空消失了；
-    /// - `Err(_)`：注入失败（管理员窗口、被拦、粘贴兜底也没成……），同样要用剪贴板兜底。
+    /// - `Err(_)`：注入失败（管理员窗口、被拦……），由会话把完整结果留到剪贴板供主人手动粘贴。
     ///
     /// `now` = 此刻的前台窗口。**这一步不能省**：主人松手之后、收尾之前完全
     /// 可能又切走了窗口（等最终结果时尤其容易），此刻补打和退格都会落到别人家。
@@ -292,16 +258,17 @@ impl LiveTyper {
             let result = injector::type_text(&planned.append);
             // 只有"实际提交数 == 期望数"才算整段打进目标程序，这时才记账。
             if !result.is_complete(expected) {
-                // 不管是"只进去一部分"还是"整批被拒"，规则都只有一条：
-                // **只补没进去的那段尾巴**。`Injection` 里带着"从开头连续进去了多少"，
+                // 不管是"只进去一部分"还是"整批被拒"，都记下真实失败原因并停止继续注入。
+                // `Injection` 里带着"从开头连续进去了多少"，
                 // 所以这里不会再出现"整段重粘 → 目标程序里两份同样的字"（报告第 4 条：
-                // 跨批次的部分成功以前正是在这条路上被丢掉的）。
-                let tail = tail_after_units(&planned.append, result.committed);
+                // 跨批次的部分成功以前正是在这条路上被丢掉的）。完整识别结果由会话收尾
+                // 放进剪贴板，主人按 Ctrl+V 即可补上；不再自动模拟 Ctrl+V。
                 let e = match result.error {
                     Some(e) => e,
                     None => anyhow!("逐字注入只提交了 {}/{} 个字符", result.committed, expected),
                 };
-                return self.paste_via_clipboard(&tail, desired, e);
+                self.failure = Some(e.to_string());
+                return Err(e);
             }
         }
         self.sent = desired.to_string();
@@ -317,64 +284,6 @@ impl LiveTyper {
             ));
         }
         Ok(())
-    }
-
-    /// 逐字注入被拒时的兜底：把该补的这段写到剪贴板，再用 `Ctrl+V` 粘贴。
-    ///
-    /// 为什么值得多这一步：`KEYEVENTF_UNICODE` 和 `Ctrl+V` 是两条不同的通道，
-    /// 忽略前者的程序（远程桌面、部分 Electron/Java/老 MFC）认后者。
-    ///
-    /// 但 UIPI 拦下的是**整个** `SendInput`，那时候粘贴同样会失败 ——
-    /// 所以先看错误类型，别白试一次、也别多报一次错。
-    fn paste_via_clipboard(&mut self, append: &str, desired: &str, e: anyhow::Error) -> Result<()> {
-        let denied = e.downcast_ref::<injector::AccessDenied>().is_some();
-        if !self.paste_fallback || denied {
-            self.failure = Some(e.to_string());
-            return Err(e);
-        }
-        match self.paste(append) {
-            Ok(()) => {
-                self.sent = desired.to_string();
-                crate::log::log(format!(
-                    "逐字注入被拒，已改用剪贴板粘贴兜底（{} 字）",
-                    append.chars().count()
-                ));
-                Ok(())
-            }
-            Err(pe) => {
-                // 粘贴也没成：照旧记下失败、不再重试，避免反复报错。
-                // 结果本身不会丢 —— 会话收尾会把它放进剪贴板。
-                self.failure = Some(pe.to_string());
-                Err(pe)
-            }
-        }
-    }
-
-    /// 走一次剪贴板粘贴。
-    ///
-    /// 写完**不再还原**主人原来的剪贴板内容（1.3.2 起改的）。原来会先存后还，
-    /// 结果是：这段救回来的文字在 300 毫秒后又被我们自己擦掉 —— 而主人事后到
-    /// 剪贴板里找它时，**什么也找不到**（他报的就是这个）。何况"粘贴到底成没成"
-    /// 和"逐字注入成没成"一样无法核实（`SendInput` 只报告事件入队），
-    /// 把唯一的退路（自己 Ctrl+V 一次）也抹掉毫无道理。
-    ///
-    /// **写进剪贴板的是 `append`（这次要粘的那一小段尾巴），不是整句**：目标程序
-    /// 收到 `Ctrl+V` 时读的就是剪贴板，里面必须正好是要补的那一段。
-    /// 所以主人事后 `Ctrl+V`，粘出来的也只是这一小段 —— 完整的一段由收尾交付负责
-    /// （开着「结果总留一份到剪贴板」时，会把整句重新写进去）。
-    /// 「粘贴成功之后再补写整句」这个做法**故意不做**：目标程序什么时候处理那个
-    /// `Ctrl+V` 我们无法核实，写完再改剪贴板，很可能让它粘出**带前缀的整句**，
-    /// 于是屏幕上出现重复的字 —— 那比"剪贴板里只有半句"糟得多。
-    fn paste(&mut self, append: &str) -> Result<()> {
-        // 写完要**回读核对**，与收尾交付那条路同一个口径（`session::put_on_clipboard`）。
-        // 不回读的后果不是"少打几个字"这么轻：`SetClipboardData` 报成功只说明内核
-        // 收下了，剪贴板管理器或另一个正在写的程序完全可能立刻把它换掉 —— 那次
-        // Ctrl+V 粘进去的就是**别人的文字**，而我们照样把 `sent` 记成"这段已经打出去
-        // 了"。下一次识别修正会对着屏幕上一个并不存在的尾巴退格，删掉主人自己打的字。
-        if !clipboard::write_text_verified(append)? {
-            bail!("剪贴板内容写完没能留住（可能被其他程序改写），本次不再粘贴，避免贴错文字");
-        }
-        injector::paste()
     }
 }
 
@@ -462,7 +371,11 @@ mod tests {
         assert_eq!(diff("你好", "你").backspaces, 1);
         assert_eq!(diff("abc", "ab").backspaces, 1);
         // 换行有按键事件（回车），要退；`\r` 没有，不能算
-        assert_eq!(diff("a\r\nb", "a").backspaces, 2, "\\n 和 b 各一位，\\r 不算");
+        assert_eq!(
+            diff("a\r\nb", "a").backspaces,
+            2,
+            "\\n 和 b 各一位，\\r 不算"
+        );
     }
 
     /// 回归（会把字打进别的程序那个 bug）：
@@ -475,21 +388,6 @@ mod tests {
             plan(true, "今天天气", "今天天汽不错。"),
             None,
             "不在目标窗口时收尾绝不能输入（否则退格会砸到别的窗口）"
-        );
-    }
-
-    /// 兜底必须默认**关**着。单测里到处都在 `LiveTyper::new`，
-    /// 只要有一个用例默认开着粘贴，它就会往**真实剪贴板**里写东西，
-    /// 把开发机上主人正复制的内容洗掉。
-    #[test]
-    fn paste_fallback_is_off_by_default() {
-        assert!(
-            !LiveTyper::new(true, None).paste_fallback,
-            "默认不能开粘贴兜底"
-        );
-        assert!(
-            LiveTyper::new(true, None).with_paste_fallback(true).paste_fallback,
-            "显式打开后应该生效（否则这个开关就是摆设）"
         );
     }
 
@@ -711,19 +609,5 @@ mod tests {
             "测试模式收尾必须返回 true，严禁让调用方走剪贴板"
         );
         assert!(t.sent.is_empty(), "测试模式不该注入任何字符");
-    }
-
-    /// 兜底粘贴只能粘"没成功提交的那一段尾巴"：
-    /// 已经打进去的前缀再粘一遍就会重复（这正是收尾重复出字的根因）。
-    #[test]
-    fn tail_after_units_returns_only_the_uncommitted_suffix() {
-        // 提交了 2 个单元（"你好"）→ 尾巴是剩下的
-        assert_eq!(tail_after_units("你好世界。", 2), "世界。");
-        // 全部提交 → 没有尾巴
-        assert_eq!(tail_after_units("你好", 2), "");
-        // 一个都没提交 → 整段都是尾巴
-        assert_eq!(tail_after_units("你好", 0), "你好");
-        // \r 不产生按键、不计入提交数：提交 3 个单元时应跳过 \r
-        assert_eq!(tail_after_units("a\r\nbc", 3), "c");
     }
 }

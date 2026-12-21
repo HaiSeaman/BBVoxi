@@ -173,10 +173,7 @@ impl Shared {
         // **不能**退回默认值：中毒标记一旦置上就永不清除，退回默认值等于界面从
         // 此永远显示"没在录音、没文本、没错误"—— 打字照常、界面全空，最难查。
         // （`update` 那边遇中毒是同一种处理，并会记一条日志。）
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn update(&self, f: impl FnOnce(&mut Snapshot)) {
@@ -383,6 +380,18 @@ async fn run_session(
     // 测试模式连接期间悬浮条会闪一下
     shared.update(|s| s.test_mode = test);
 
+    // 记住开始时的前台窗口：主人中途切走了，就一个字都别再往新窗口写。
+    // 必须在开麦、连服务之前就取好 —— 否则耗时几秒的连接期间主人切到别的窗口，
+    // 那个新窗口会被误当成目标，结果直接打进错误的程序里。
+    //
+    // 取值必须等焦点真的离开本程序（hide_settings 只是投递隐藏请求）；
+    // 测试模式不取：它一个字都不注入，设置窗本来就该在最前面。
+    let watch = if test {
+        None
+    } else {
+        wait_for_foreign_foreground().await
+    };
+
     // 设置里选的那台麦克风（空 = 跟随系统默认设备）；选的那台不在时，
     // `audio` 会回退系统默认并留下日志，不会让这次录音直接失败。
     let mut capture = match audio::start(&cfg.options.mic_device, shared.level_arc()) {
@@ -412,21 +421,6 @@ async fn run_session(
         }
     };
 
-    // 记住开始时的前台窗口：主人中途切走了，就一个字都别再往新窗口写。
-    // 把它交给 typer 自己持有（而不是散在各个调用点），这样 sync/finish 每次
-    // 都必须重新上报当前窗口 —— 漏掉校验这件事从"靠自觉"变成"编译不过"。
-    //
-    // 取值必须等焦点**真的离开本程序**：之前是 hide 之后立刻取，中间只隔着
-    // 开麦克风和连服务；设置窗还没收起时取到的是我们自己的句柄，接下来第一次
-    // guard 就会把主人自己的应用误判成"切换了窗口"，本次结果一个字都打不出去。
-    //
-    // 测试模式不取：它一个字都不注入，没有"目标窗口"这回事；而此刻设置窗
-    // 本来就该在最前面，去等"焦点离开本程序"只会白等 750ms 再记一条无用的警告。
-    let watch = if test {
-        None
-    } else {
-        wait_for_foreign_foreground().await
-    };
     // 实时输入：中间结果一到就写进目标程序（被修正时自动回退重打）。
     // 测试模式用 muted：不只是"关掉实时打字"，而是连收尾都绝不允许注入 ——
     // 「结果只显示在窗口里」是软件对主人的承诺。
@@ -434,7 +428,6 @@ async fn run_session(
         typer::LiveTyper::muted()
     } else {
         typer::LiveTyper::new(cfg.options.live_typing, watch)
-            .with_paste_fallback(cfg.options.clipboard_fallback)
     };
 
     // 测试识别 5 秒自动结束；普通录音跟着按键走，但腾讯 Hy-ASR 单次最多 5 分钟，
@@ -628,21 +621,17 @@ async fn run_session(
         failure.get_or_insert_with(|| format!("麦克风异常：{msg}"));
     }
 
-    // 收干残留音频：上限 20 帧，并且**整段有总时间预算**。残留再多也只是缓冲里
-    // 陈旧的音频，没必要全发；给上限是为了杜绝「理论上一直有残留」时卡死。
-    //
-    // 为什么还要总预算：每帧单独套一个 5 秒超时，20 帧最坏就是 100 秒，而这段
-    // 循环里没有 select!（主人按快捷键、点托盘都没人收），`recording` 也一直
-    // 挂着 —— 界面看上去就是"软件死了"。注释里一直写的是"约 2 秒"，那就按 2 秒
-    // 真的算，而不是只数帧数。
+    // 收干残留音频：把通道里已经录到的帧全部发出去，不再用旧版「最多 20 帧」的硬上限
+    // （连接慢时主人说完就松手，录下的后段话超过 2 秒就会被那段上限直接丢掉）。
+    // 补发按 100ms 一帧的采集节奏发送（和实时录音速率一致），既符合各家服务
+    // 「不要超实时率灌音频」的要求，也不会让积压的语音在松手后被截掉。
+    // 整段仍有 DRAIN_BUDGET 总预算兜底，并且每发一帧前后都能及时响应 Esc 取消。
     //
     // 链路已经坏掉或服务端已经明确结束时整段跳过：再往服务端灌只会白等一个超时，
     // 还可能在服务端已报错后制造一条假的“收尾发送失败”把真因盖掉。
-    let mut drain_budget_hit = false;
-    let mut drain_stopped_early = false;
     if !link_broken && !client.state.done {
         let drain_deadline = tokio::time::Instant::now() + DRAIN_BUDGET;
-        for _ in 0..20 {
+        loop {
             if drain_pending_commands(rx, shared) {
                 cancelled = true;
                 break;
@@ -652,15 +641,13 @@ async fn run_session(
                 let remaining = capture.rx.len();
                 log::log(format!(
                     "收尾发送残留音频已到 {:?} 时间预算，剩下的 {} 帧不再发送（末尾可能少几个字）",
-                    DRAIN_BUDGET,
-                    remaining
+                    DRAIN_BUDGET, remaining
                 ));
                 if remaining > 0 {
                     failure.get_or_insert_with(|| {
                         format!("收尾音频未发完（还有 {remaining} 帧），末尾可能缺几个字")
                     });
                 }
-                drain_budget_hit = true;
                 break;
             }
             let Ok(frame) = capture.rx.try_recv() else {
@@ -716,26 +703,17 @@ async fn run_session(
                 }
             }
             if cancelled || send_failed || channel_closed {
-                drain_stopped_early = true;
                 break;
             }
+            // 后面还有已经录下的音频：按采集节奏补发，避免一次性把几十秒音频灌给服务端
+            // 触发“发送过快”错误。等待期间最多 100ms 就会在下一轮检查一次取消指令。
+            if !capture.rx.is_empty() {
+                tokio::time::sleep(DRAIN_FRAME_PACE).await;
+            }
         }
-        // 20 帧上限跑满但缓冲里还有（或收尾最后一刻又排进 Esc）：如实记账/取消，
-        // 不能悄悄丢掉尾巴，也不能把主人的取消吞掉。
+        // 收尾最后一刻又排进 Esc 也不能吞掉。
         if !cancelled && drain_pending_commands(rx, shared) {
             cancelled = true;
-        }
-        if !cancelled && !drain_budget_hit && !drain_stopped_early {
-            let remaining = capture.rx.len();
-            if remaining > 0 {
-                log::log(format!(
-                    "收尾发送残留音频已达 20 帧上限，剩下的 {} 帧不再发送（末尾可能少几个字）",
-                    remaining
-                ));
-                failure.get_or_insert_with(|| {
-                    format!("收尾音频未发完（还有 {remaining} 帧），末尾可能缺几个字")
-                });
-            }
         }
     }
     drop(capture); // 释放麦克风与接收端
@@ -866,15 +844,17 @@ async fn run_session(
     } else if let Err(e) = client.close().await {
         log::log(format!("发送关闭帧失败（不影响本次识别结果）：{e:#}"));
     }
+    // 发关闭帧期间（最多 5 秒）界面还停在「识别中」，这段里按的 Esc 必须算数：
+    // 不能等关闭帧发完就照常把结果打进光标。
+    if drain_pending_commands(rx, shared) {
+        return finish_cancelled(shared, rx, &mut typer, client);
+    }
     drop(client);
 
     shared.update(|s| {
-        s.recording = false;
-        s.recognizing = false;
         // 测试识别的结果单独留在快照里给底部状态行回显（正常录音结果只打进
         // 光标/剪贴板并写入历史记录，界面不再保留“最近识别”）。
         s.test_result = (test && !text.is_empty()).then(|| text.clone());
-        s.test_mode = false;
     });
 
     if let Some(e) = &asr_error {
@@ -917,7 +897,15 @@ async fn run_session(
         // 测试模式：结果只回显在设置窗底部的状态行里。既不能注入（会打进设置窗
         // 背后的程序），也不能收起设置窗 —— 主人正盯着它看结果。
         log::log("测试模式：结果只显示在窗口里，不输入任何字符");
+        // 空闲状态放到清完旧按键之后：否则界面先显示空闲，主人这时按下的开始指令
+        // 会被当成“收尾按键”一起清掉，白按一次。
         discard_tail_commands(rx, shared);
+        shared.update(|s| {
+            s.recording = false;
+            s.recognizing = false;
+            s.test_mode = false;
+        });
+        shared.repaint();
         return;
     }
 
@@ -950,18 +938,25 @@ async fn run_session(
     // 都在前面提前返回了，走不到这里）。放在交付之后写盘：既不耽误文字立刻
     // 打进光标处，又保证哪怕注入失败（结果已在剪贴板里）也算数。
     shared.stats().record(recorded, char_count);
-    if let Err(e) = shared.history().record_checked(
-        history::now_local_timestamp(),
-        recorded,
-        text.clone(),
-    ) {
+    if let Err(e) =
+        shared
+            .history()
+            .record_checked(history::now_local_timestamp(), recorded, text.clone())
+    {
         log::log(format!("历史记录保存失败：{e}"));
         shared.notice(format!("本次识别成功，但历史记录保存失败：{e}"));
     }
-    shared.repaint();
     // 函数结束前的最后一道清队列：发关闭帧、交付文字的那几秒里主人又按下的快捷键，
     // 同样不能被 worker 当成一次新会话（见 `discard_tail_commands`）。
     discard_tail_commands(rx, shared);
+    // 交付与清队列全部完成后才把界面切回空闲：界面显示空闲之后才按下的
+    // 新开始指令会留在队列里交给 worker 正常开录，不会被收尾清掉。
+    shared.update(|s| {
+        s.recording = false;
+        s.recognizing = false;
+        s.test_mode = false;
+    });
+    shared.repaint();
 }
 
 /// 收尾期间的按键一律丢弃（麦克风已释放，录不到内容）。
@@ -1089,11 +1084,11 @@ const BROKEN_LINK_FINAL_WAIT: Duration = Duration::from_secs(2);
 
 /// 收尾"收干残留音频"那一步的**总时间预算**（见 `run_session` 里那段循环）。
 ///
-/// 为什么要总预算，而不是只给每帧套一个超时：那段注释一直写的是"上限 20 帧
-/// （约 2 秒）"，可 20 帧 × 每帧 5 秒超时 = 最坏 100 秒。这 100 秒里循环里没有
-/// `select!`（主人按快捷键、点托盘都没人收），`recording` 也一直挂着 ——
-/// 界面上就是"软件死了"。所以按它嘴上说的 2 秒，真的算一次总账。
-const DRAIN_BUDGET: Duration = Duration::from_secs(2);
+/// 采集队列最多 160 帧（16 秒），按 100ms 一帧的实时节奏补发最多约 16 秒；
+/// 留出余量给网络抖动与收尾处理，超过预算仍会把剩余帧数如实报为失败，绝不静默丢字。
+const DRAIN_BUDGET: Duration = Duration::from_secs(20);
+/// 残留音频补发节奏：与采集层 100ms 一帧保持一致。
+const DRAIN_FRAME_PACE: Duration = Duration::from_millis(100);
 
 /// 收尾等最终结果要等多久。
 ///
@@ -1162,12 +1157,13 @@ async fn deliver_result(
             // 这是唯一能覆盖"注入报了成功、字却被目标程序悄悄丢掉"那一档的手段：
             // 那种情况客户端**根本观测不到** —— `SendInput` 只报告事件已入队，
             // 目标收下再丢掉我们看不见。所以只能保证主人手里始终有一份。
-            let clipboard = cfg.options.keep_on_clipboard.then(|| {
-                match put_on_clipboard(text) {
+            let clipboard = cfg
+                .options
+                .keep_on_clipboard
+                .then(|| match put_on_clipboard(text) {
                     None => Ok(()),
                     Some(why) => Err(why),
-                }
-            });
+                });
             Delivery::Typed { clipboard }
         }
         // `sent` 里记的是打在**原窗口**里的字：此刻做收尾对账，退格会删掉主人现在
@@ -1224,7 +1220,9 @@ async fn deliver_after_failure(
                 Some(Err(why)) => format!("（没能留进剪贴板：{why}）"),
             };
             log::log(format!("会话中途失败，已把识别到的 {count} 字输入到光标处"));
-            shared.fail(format!("{reason}；识别到的 {count} 字已输入到光标处{extra}"));
+            shared.fail(format!(
+                "{reason}；识别到的 {count} 字已输入到光标处{extra}"
+            ));
         }
         Delivery::HandedOff(notice) => {
             log::log("会话中途失败，且主人不在原窗口：结果改走剪贴板");
@@ -1359,7 +1357,10 @@ mod tests {
     #[test]
     fn test_result_is_cleared_per_session() {
         let shared = Shared::new(egui::Context::default());
-        assert!(shared.snapshot().test_result.is_none(), "初始不该有测试结果");
+        assert!(
+            shared.snapshot().test_result.is_none(),
+            "初始不该有测试结果"
+        );
         shared.update(|s| s.test_result = Some("你好".into()));
         assert_eq!(shared.snapshot().test_result.as_deref(), Some("你好"));
         shared.begin_session();
@@ -1555,9 +1556,14 @@ mod tests {
         let shared = Shared::new(egui::Context::default());
         report_session_start_failure(&shared, "操作系统拒绝创建线程");
         let snap = shared.snapshot();
-        let msg = snap.error.expect("启动失败必须写进界面状态（不能只写日志）");
+        let msg = snap
+            .error
+            .expect("启动失败必须写进界面状态（不能只写日志）");
         assert!(msg.contains("操作系统拒绝创建线程"), "原因要带上：{msg}");
-        assert!(msg.contains("快捷键"), "要说清楚后果（按键会没反应）：{msg}");
+        assert!(
+            msg.contains("快捷键"),
+            "要说清楚后果（按键会没反应）：{msg}"
+        );
         assert!(msg.contains("重启"), "要给主人一条能走的路：{msg}");
         assert!(!snap.recording, "启动失败不能谎称在录音");
     }
@@ -1578,10 +1584,7 @@ mod tests {
         .unwrap();
         drop(tx); // 队列排空后 worker 自己退出
         worker(cfg, shared.clone(), rx).await;
-        let msg = shared
-            .snapshot()
-            .error
-            .expect("钩子装不上必须写进界面状态");
+        let msg = shared.snapshot().error.expect("钩子装不上必须写进界面状态");
         assert!(msg.contains("没能装上"), "原因要原样带到界面上：{msg}");
     }
 
