@@ -429,6 +429,14 @@ impl Default for Options {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ClipboardSyncConfig {
+    /// 设备互联总开关。默认关闭；旧的配置文件里没有这一项时也读成关闭，
+    /// 不会在主人升级后悄悄开始监听端口。
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -440,6 +448,8 @@ pub struct Config {
     pub tencent: TencentConfig,
     pub options: Options,
     pub theme: ThemeMode,
+    /// 与 XIME 手机的局域网 P2P 剪贴板同步（只存开关；身份 / 配对表另存 `p2p/`）。
+    pub clipboard_sync: ClipboardSyncConfig,
 }
 
 impl Default for Config {
@@ -456,6 +466,7 @@ impl Default for Config {
             tencent: TencentConfig::default(),
             options: Options::default(),
             theme: ThemeMode::default(),
+            clipboard_sync: ClipboardSyncConfig::default(),
         }
     }
 }
@@ -1830,5 +1841,56 @@ mod tests {
             format!("config.{}.tmp", std::process::id())
         );
         assert_ne!(tmp, path, "临时文件不能就是目标文件本身（否则没有原子性）");
+    }
+
+    /// 老配置里没有 `clipboard_sync` 字段：必须能原样读进来，功能默认关闭，
+    /// 原有千问 / 豆包 / 腾讯凭据一个都不能丢（回归：新增配置导致旧配置失效或重置）。
+    #[test]
+    fn old_config_without_clipboard_sync_loads_disabled_and_keeps_keys() {
+        let old_json = r#"{
+            "version": 3,
+            "provider": "qwen",
+            "hotkey": "ctrl+alt+q",
+            "qwen": { "api_key": "sk-qwen-keep", "model": "qwen-audio-3.1-asr-flash-streaming", "base_url": "wss://dashscope.aliyuncs.com/api-ws/v1/inference" },
+            "doubao": { "api_key": "doubao-keep", "resource_id": "volc.seedasr.sauc.duration", "delay": "high" },
+            "tencent": { "app_id": "1250000000", "secret_id": "AKIDkeep", "secret_key": "tencent-keep", "engine_model_type": "Hy-ASR" },
+            "options": { "keep_on_clipboard": false, "smooth": true },
+            "theme": "dark"
+        }"#;
+        let cfg: Config = serde_json::from_str(old_json).expect("老配置必须能读取");
+        assert!(
+            !cfg.clipboard_sync.enabled,
+            "老配置未开启设备互联时必须默认关闭"
+        );
+        assert_eq!(cfg.qwen.api_key, "sk-qwen-keep");
+        assert_eq!(cfg.doubao.api_key, "doubao-keep");
+        assert_eq!(cfg.tencent.app_id, "1250000000");
+        assert_eq!(cfg.tencent.secret_id, "AKIDkeep");
+        assert_eq!(cfg.tencent.secret_key, "tencent-keep");
+        assert_eq!(cfg.hotkey, "ctrl+alt+q");
+        assert_eq!(cfg.theme, ThemeMode::Dark);
+        assert!(
+            !cfg.options.keep_on_clipboard,
+            "原有的剪贴板兜底选择必须保留"
+        );
+
+        // 导出再导入（normalize_imported）也不能丢掉已有凭据或把总开关擅自从关改开
+        let imported = normalize_imported(cfg.clone());
+        assert_eq!(imported, cfg);
+    }
+
+    #[test]
+    fn clipboard_sync_enabled_roundtrips_independently_of_api_keys() {
+        let mut cfg = Config::default();
+        cfg.clipboard_sync.enabled = true;
+        assert!(cfg.clipboard_sync.enabled);
+        cfg.qwen.api_key = "sk-qwen-keep".into();
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert!(back.clipboard_sync.enabled);
+        assert_eq!(back.qwen.api_key, "sk-qwen-keep");
+        // 关闭总开关只改这一个字段，不碰凭据
+        cfg.clipboard_sync.enabled = false;
+        assert_eq!(cfg.qwen.api_key, "sk-qwen-keep");
     }
 }

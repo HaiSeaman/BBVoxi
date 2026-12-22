@@ -4,7 +4,7 @@
 
 BBVoxi 是一个 Windows 桌面语音输入工具：**按住快捷键说话，松开后识别结果自动输入到当前光标处**，像正常打字一样，不需要额外窗口。
 
-> **当前版本**：v1.7.2（2026-12-21）　|　**运行平台**：Windows 10 1809+ / Windows 11（x86_64）　|　**许可**：MIT（内置计时字体为 SIL OFL 1.1）
+> **当前版本**：v1.8.0（2026-12-23）　|　**运行平台**：Windows 10 1809+ / Windows 11（x86_64）　|　**许可**：GPL-3.0-or-later（内置计时字体为 SIL OFL 1.1）
 
 ---
 
@@ -39,8 +39,15 @@ BBVoxi 是一个 Windows 桌面语音输入工具：**按住快捷键说话，�
 - **个人词典与敏感词**使用标签输入框：英文逗号 `,`、中文逗号 `，` 或回车分隔；标签可点 `×` 删除；输入框为空时退格删除最后一个标签；粘贴整段词表会自动拆分；兼容中文输入法组字。
 - **配置备份**：「识别选项」页可导出 / 导入配置；导出文件为 exe 同目录 `bbvoxi-backup.json`（包含明文 API Key，请勿外传）；导入前会显示摘要并备份当前配置到 `%APPDATA%\BBVoxi\config.before-import.json`。
 
+### 设备互联（XIME 手机）
+- 设置窗口新增独立的 **「设备互联」** 页，总开关**默认关闭**；打开并点右下角「保存」后才启动局域网 P2P 节点和剪贴板监听，关闭后立即停止监听、断开连接并释放后台线程。
+- 通过官方 `libximep2p` 协议（固定提交 `db9dbc8f8d5b77d53d746524bf30cb0a8c05317b`，与当前 Android 原版 XIME 使用的提交一致）完成设备配对、身份认证、局域网自动发现、加密连接与纯文本剪贴板双向同步；**不需要手机额外装插件，也不需要云服务器或第二个 Windows 程序**。
+- 支持两种配对方向：电脑生成 6 位动态配对码让手机输入，或在电脑输入手机 XIME 显示的 6 位配对码（60 秒内有效，可取消 / 重新生成）。已配对设备列表显示在线 / 附近 / 离线、最近在线时间和最近地址，支持二次确认后解除配对。
+- 只同步纯文本（`CF_UNICODETEXT`）；不支持图片、文件与剪贴板历史。原有语音识别结果保留在系统剪贴板的流程不变，因此千问 / 豆包 / 腾讯云的识别结果也会被同步到手机（前提是原配置没有关闭「结果总留一份到剪贴板」）。
+- 双向同步带 Hash / 剪贴板序号 / 短时来源标记去重：手机写回本机剪贴板触发的通知不会反弹回手机，重复复制同一句话在防抖窗口后仍会正常同步，不会陷入无限循环。
+
 ### 界面
-- 三个页签：**语音服务 / 识别选项 / 通用**。原「悬浮条」页已并入「通用」页顶部（先放悬浮条设置，下面再放快捷键、麦克风、提示音、开机自启、界面主题），少一个页签更好找。
+- 四个页签：**语音服务 / 识别选项 / 通用 / 设备互联**。原「悬浮条」页已并入「通用」页顶部（先放悬浮条设置，下面再放快捷键、麦克风、提示音、开机自启、界面主题）。
 - 支持**跟随系统 / 浅色 / 深色**三种主题，切换立即生效并保存。
 - 顶部显示使用状态胶囊与统计（累计使用分钟数 / 识别条数 / 识别字数）；改动未保存时状态胶囊变黄色「未保存」，关闭窗口或托盘退出前会提醒。
 - 左键单击托盘图标直接打开设置窗，右键弹托盘菜单（打开设置 / 开始或停止录音 / 锁定或解锁悬浮条 / 退出）。
@@ -53,13 +60,13 @@ BBVoxi 是一个 Windows 桌面语音输入工具：**按住快捷键说话，�
 - 设置窗底部「检查更新」：查询 GitHub 最新发布 → 确认 → 下载 → 校验 SHA-256 → 备份旧版本 → 替换自身 → 重启。
 - 优先使用系统代理，失败可手动下载；下载/安装/重启期间不允许托盘退出，避免程序文件停在半成品状态。
 - 更新前旧版本备份采用临时文件完整写入后改名；新版本正常启动后自动清理备份。
-- 手动发布：改 `Cargo.toml` 版本号 → `cargo build --release` → 将 `target\release\bbvoxi.exe` 复制为 `dist\BBVoxi-<版本>.exe` → 在 GitHub 创建 Release（Tag 为版本号，如 `v1.7.2`）并上传该 exe。
+- 手动发布：改 `Cargo.toml` 版本号 → `cargo build --release` → 将 `target\release\bbvoxi.exe` 复制为 `dist\BBVoxi-<版本>.exe` → 在 GitHub 创建 Release（Tag 为版本号，如 `v1.8.0`）并上传该 exe。
 
 ---
 
 ## 快速开始
 
-1. 从 GitHub Releases 下载 `BBVoxi-1.7.2.exe`，放到可写目录（不要放在只读的 `Program Files` 下，否则更新/配置备份可能失败）后双击运行；托盘出现图标，首次运行会弹出设置窗。
+1. 从 GitHub Releases 下载 `BBVoxi-1.8.0.exe`，放到可写目录（不要放在只读的 `Program Files` 下，否则更新/配置备份可能失败）后双击运行；托盘出现图标，首次运行会弹出设置窗。
 2. 打开「语音服务」页，选择服务商并填写凭据：千问/豆包填对应 API Key；腾讯云实时接口填 AppID、SecretID、SecretKey（旧 TokenHub API Key 不能用于实时接口）。豆包可在「识别选项」页的「延迟档位」选择 low / medium / high（默认 high）。
 3. 点「测试识别（5 秒）」并说话，确认结果只显示在设置窗底部状态行（不会向外打字）。
 4. 在「识别选项 / 通用」按习惯调整开关、快捷键、麦克风、提示音、主题和悬浮条显示（悬浮条设置在「通用」页顶部），点右下角「保存」。
@@ -81,13 +88,16 @@ BBVoxi 将数据保存在当前用户的 `%APPDATA%\BBVoxi\` 目录，配置备�
 | 日志 | `%APPDATA%\BBVoxi\logs\bbvoxi.log` | 滚动日志，排障时查看 |
 | 配置导出 | exe 同目录 `bbvoxi-backup.json` | 手动导出，含明文 API Key，请勿外传 |
 | 导入前备份 | `%APPDATA%\BBVoxi\config.before-import.json` | 每次导入配置前自动保存 |
+| 设备互联身份 | `%APPDATA%\BBVoxi\p2p\identity.bin` | 本机长期设备身份（64 字节私钥材料，仅由官方库读写，不写入设置 / 备份 / 日志） |
+| 已配对设备表 | `%APPDATA%\BBVoxi\p2p\peers.json` | 已配对设备的公钥、did、名称与最近连接信息；文件损坏时拒绝覆盖 |
 
 容错与安全：
 - 配置 / 统计 / 历史均采用原子写盘（先写带进程号的临时文件、刷盘后再改名，失败清理临时文件），避免写一半损坏文件。
 - 配置文件损坏或读不出时先另存 `.bad`（已存在则 `.bad.2`…不覆盖旧备份）并尽量抢救 API Key；连备份都做不了时拒绝启动，避免覆盖原配置。
 - 统计 / 历史文件损坏或读不出时同样先另存 `.bad`；备份失败则本次禁用写盘，不以空数据覆盖原文件。
 - 写盘失败不会中断已经完成的语音输入；历史保存失败会在界面提示。
-- 所有 API Key 只保存在本机配置文件并仅发送给你选择的服务商；除点击「检查更新 / 手动下载」外不会主动联网。
+- 所有 API Key 只保存在本机配置文件并仅发送给你选择的服务商；除点击「检查更新 / 手动下载」以及主动开启「设备互联」（仅局域网 P2P，不经过云服务器）外不会主动联网。
+- 设备互联只在同一局域网内通过官方 P2P 协议通信；日志只记录配对 / 连接 / 同步方向与失败原因，不记录剪贴板正文、配对码、设备私钥、API Key；设备身份与配对表不放进设置 JSON，也不会随配置备份导出。
 
 ---
 
@@ -128,11 +138,11 @@ BBVoxi 将数据保存在当前用户的 `%APPDATA%\BBVoxi\` 目录，配置备�
 
 ## 从源码构建
 
-环境要求：**Rust 1.80+**（MSVC 工具链）、Windows 10/11。图标资源由 `build.rs` 调用 Windows SDK 的 `rc.exe` 编译；未安装 SDK 也能编译，只是 exe 使用系统默认图标。
+环境要求：**Rust 1.92+**（MSVC 工具链）、Windows 10/11。最低版本按完整 Windows 依赖树声明核算：egui/eframe 0.35 要求 Rust 1.92，新增的 `xime-p2p` 为 Edition 2024（≥1.85，其加密依赖最高要求 1.89）。图标资源由 `build.rs` 调用 Windows SDK 的 `rc.exe` 编译；未安装 SDK 也能编译，只是 exe 使用系统默认图标。
 
 ```powershell
 cargo build --release   # 产物：target\release\bbvoxi.exe
-cargo test              # 单元测试：405 通过 / 8 条需真机/联网的手动用例默认忽略
+cargo test              # 单元测试：435 通过 / 8 条需真机/联网的手动用例默认忽略
 cargo clippy --all-targets -- -D warnings
 ```
 
@@ -146,17 +156,17 @@ cargo test --bin bbvoxi glass_backdrop_attaches_in_hidden_window -- --ignored --
 
 ```powershell
 cargo build --release
-Copy-Item target\release\bbvoxi.exe dist\BBVoxi-1.7.2.exe -Force
+Copy-Item target\release\bbvoxi.exe dist\BBVoxi-1.8.0.exe -Force
 ```
 
-然后在 GitHub 新建 Release：Tag `v1.7.2`（或 `1.7.2`），标题 `BBVoxi 1.7.2`，上传 `dist\BBVoxi-1.7.2.exe`（只传这一个 exe；自动更新会精确匹配 `BBVoxi-<版本>.exe`）。发布说明与文案可直接使用 `docs/RELEASE_v1.7.2.md`、`docs/GITHUB发布文案-v1.7.2.md`。
+然后在 GitHub 新建 Release：Tag `v1.8.0`（或 `1.8.0`），标题 `BBVoxi 1.8.0`，上传 `dist\BBVoxi-1.8.0.exe`（只传这一个 exe；自动更新会精确匹配 `BBVoxi-<版本>.exe`）。发布说明与版本简介可直接使用 `docs/RELEASE_v1.8.0.md`、`docs/v1.8.0-版本简介.md`。
 
 ---
 
 ## 项目结构
 
 ```
-src/            程序源码（23 个模块）
+src/            程序源码（24 个模块）
   main.rs       入口、托盘、窗口生命周期、悬浮条视口调度
   overlay.rs    悬浮录音条与音符竖条绘制、毛玻璃/透明/拖动/位置
   session.rs    会话编排、推流、收尾交付、统计/历史记账
@@ -166,6 +176,7 @@ src/            程序源码（23 个模块）
   typer.rs      实时输入差分、纠错回退、注入失败记录
   injector.rs   模拟键盘输入（Unicode 逐字注入与 Win 键补发）
   clipboard.rs  Win32 剪贴板读写
+  clipboard_sync/ 设备互联：官方 libximep2p 封装、剪贴板监听、配对与后台服务
   tag_input.rs  标签输入组件（个人词典 / 敏感词）
   config.rs     配置模型、迁移、读写
   stats.rs      使用统计
@@ -181,15 +192,19 @@ assets/         图标、字体子集与许可
 scripts/        图标生成脚本
 docs/           发布说明、实现报告与历史版本文档
 build.rs        将 icon.ico 编译进 exe 资源
+THIRD_PARTY_NOTICES.md  第三方组件、版权与许可证声明
+THIRD_PARTY_LICENSES/   内嵌第三方字体的许可证原文
 ```
 
 ---
 
 ## 文档索引
 
-- [v1.7.2 发布说明](./docs/RELEASE_v1.7.2.md)｜[版本简介](./docs/v1.7.2-版本简介.md)｜[实现报告](./docs/全量审查与悬浮条等比缩放实现报告-v1.7.2.md)
+- [v1.8.0 发布说明](./docs/RELEASE_v1.8.0.md)｜[版本简介](./docs/v1.8.0-版本简介.md)｜[设备互联实现报告](./docs/设备互联与双向剪贴板实现报告-v1.8.0.md)
+- [第三方组件与许可证声明](./THIRD_PARTY_NOTICES.md)
+- [上一版 v1.7.2 发布说明](./docs/RELEASE_v1.7.2.md)｜[v1.7.2 版本简介](./docs/v1.7.2-版本简介.md)｜[v1.7.2 实现报告](./docs/全量审查与悬浮条等比缩放实现报告-v1.7.2.md)
 - [GitHub 发布文案 v1.7.2](./docs/GITHUB发布文案-v1.7.2.md)｜[English release copy](./docs/GITHUB_RELEASE_v1.7.2_EN.md)
-- [上一版 v1.7.1 发布说明](./docs/RELEASE_v1.7.1.md)｜[v1.7.1 版本简介](./docs/v1.7.1-版本简介.md)
+- [旧版 v1.7.1 发布说明](./docs/RELEASE_v1.7.1.md)｜[v1.7.1 版本简介](./docs/v1.7.1-版本简介.md)
 - [版本历史与全部旧版本说明](./docs/版本历史.md)
 - [自动更新方案](./docs/自动更新方案.md)
 - [AI 语音模型功能开关模块开发方案](./docs/AI语音模型功能开关模块开发方案.md)
@@ -198,5 +213,7 @@ build.rs        将 icon.ico 编译进 exe 资源
 
 ## 许可证
 
-- 项目代码：MIT License，见 [LICENSE](./LICENSE)。
+- 项目代码：GNU General Public License v3.0 or later（GPL-3.0-or-later），见 [LICENSE](./LICENSE)。
+- 第三方协议库：`xime-p2p` / `xime-sync-domain`（XIME 官方 [libximep2p](https://github.com/ximeiorg/libximep2p)，Copyright © ximeiorg，GPL-3.0-or-later）；本项目固定使用提交 `db9dbc8f8d5b77d53d746524bf30cb0a8c05317b`，未修改其源码。
 - 内置计时字体子集：M PLUS Rounded 1c ExtraBold（仅数字与冒号），SIL Open Font License 1.1，见 [assets/fonts/OFL.txt](./assets/fonts/OFL.txt)。
+- 其他第三方组件、egui 默认内嵌字体与完整依赖许可说明见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)；egui 默认字体随包许可原文保存在 [THIRD_PARTY_LICENSES/epaint_default_fonts](./THIRD_PARTY_LICENSES/epaint_default_fonts)。

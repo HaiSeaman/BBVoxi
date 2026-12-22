@@ -178,9 +178,7 @@ impl Doubao {
                     Parsed::Error(format_error("豆包创建会话被拒绝", &value["error"]))
                 }
             }
-            EVENT_FAILED => {
-                Parsed::Error(format_error("豆包会话失败", &value["error"]))
-            }
+            EVENT_FAILED => Parsed::Error(format_error("豆包会话失败", &value["error"])),
             _ => Parsed::Ignored,
         }
     }

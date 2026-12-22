@@ -5,6 +5,7 @@ mod audio;
 mod autostart;
 mod backup;
 mod clipboard;
+mod clipboard_sync;
 mod config;
 mod history;
 mod hotkey;
@@ -333,6 +334,8 @@ enum TrayMenuState {
 struct App {
     settings: ui::SettingsApp,
     shared: Arc<Shared>,
+    /// 设备互联后台服务控制器（退出时显式关闭，避免留下监听线程）
+    clipboard_sync: Arc<clipboard_sync::ClipboardSync>,
     /// 已保存配置的共享副本：托盘/悬浮条改锁定状态或位置时读写它
     cfg_shared: Arc<Mutex<Config>>,
     /// 录音悬浮条：每帧注册/关闭小视口，并转发胶囊上的锁定按钮
@@ -424,17 +427,21 @@ impl App {
             log::log(format!("启动全局快捷键失败：{e:#}"));
         }
 
+        // 默认关闭；配置里已打开时由后台协调线程异步启动（不阻塞 UI）
+        let clipboard_sync = clipboard_sync::ClipboardSync::new(cfg.clipboard_sync.enabled);
         let settings = ui::SettingsApp::new(
             cfg,
             cfg_shared.clone(),
             shared.clone(),
             cmd_tx.clone(),
             paused.clone(),
+            clipboard_sync.clone(),
         );
 
         Self {
             settings,
             shared,
+            clipboard_sync,
             cfg_shared,
             overlay,
             cmd_tx,
@@ -512,6 +519,8 @@ impl App {
     /// 收起窗口到托盘（进程继续在后台跑）
     fn hide_window(&mut self, ctx: &egui::Context) {
         self.shown = false;
+        // 配对码界面已经看不见了：取消还在等待的配对会话，不占着配对端口
+        self.settings.on_settings_hidden();
         self.settings.dismiss_transient_dialogs();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
@@ -622,7 +631,7 @@ impl eframe::App for App {
         // 看不到任何界面），改为每 30 秒退避重试一次，等托盘服务恢复后自动补上。
         let tray_retry_due = self
             .tray_failed_at
-            .map_or(true, |t| t.elapsed() >= TRAY_RETRY_INTERVAL);
+            .is_none_or(|t| t.elapsed() >= TRAY_RETRY_INTERVAL);
         if self.tray.is_none() && tray_retry_due {
             match self.build_tray() {
                 Ok(t) => {
@@ -704,6 +713,7 @@ impl eframe::App for App {
                 self.settings.warn_restart_unsaved();
             } else {
                 log::log("更新完成，退出本进程交给新版本");
+                self.clipboard_sync.shutdown();
                 self.tray = None;
                 std::process::exit(0);
             }
@@ -761,6 +771,7 @@ impl eframe::App for App {
                     self.settings.warn_unsaved_before_quit();
                 } else {
                     log::log("用户退出");
+                    self.clipboard_sync.shutdown();
                     self.tray = None; // 先析构托盘图标：process::exit 不跑 Drop，图标会一直残留在托盘
                     std::process::exit(0);
                 }

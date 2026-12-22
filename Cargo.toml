@@ -1,12 +1,16 @@
 [package]
 name = "bbvoxi"
-# Cargo 要求 version 为 SemVer 三段式（1.7.2）；界面上以 v1.7.2 原样显示，
+# Cargo 要求 version 为 SemVer 三段式（1.8.0）；界面上以 v1.8.0 原样显示，
 # 主人靠它分辨"我测的到底是不是新版"，**自动更新也是拿它跟 GitHub 上的最新版本比**。
 # 发新版时务必改这里（只改发布产物名不行），详见 README「发布新版本」一节。
-version = "1.7.2"
+# 1.8.0：设备互联（XIME 官方 P2P 配对 + 双向纯文本剪贴板）、许可证改 GPL-3.0-or-later。
+version = "1.8.0"
 edition = "2021"
-description = "BBVoxi - Windows 语音输入法：按住快捷键说话，松开即自动输入到光标处"
-rust-version = "1.80"
+license = "GPL-3.0-or-later"
+description = "BBVoxi - Windows 语音输入法：按住快捷键说话，松开即自动输入；支持 XIME 设备互联与双向纯文本剪贴板同步"
+# 实际最低版本取完整 Windows 依赖树中声明的最高 MSRV：egui/eframe 0.35 要求 1.92；
+# 新增的 xime-p2p 为 Edition 2024（≥1.85），其加密依赖最高要求 1.89。因此本版起需要 1.92+。
+rust-version = "1.92"
 
 [dependencies]
 eframe = { version = "0.35.0", default-features = false, features = [
@@ -57,9 +61,8 @@ windows = { version = "0.62.2", features = [
 ] }
 
 # 自动更新用：查 GitHub 最新发布 + 下载 exe。
-# 版本**故意钉在 ~3.2**：ureq 3.3 起要求 rustc ≥1.85，而本项目向主人承诺的是
-# 「Rust 1.80+ 就能编」（见 README）。放开成 3.x 会让那条承诺悄悄失效 ——
-# 编译机上工具链新、看不出来，等哪天用老工具链编就炸。
+# 版本继续钉在 ~3.2（锁定 3.2.1 已验证）：升级到 3.3+ 对功能没有收益，
+# 避免无关依赖变化影响自动更新的稳定性（当前最低 Rust 1.92，不靠旧工具链约束）。
 #
 # `win-system-proxy` **必须有**：它让 ureq 读 Windows「Internet 选项 → 代理服务器」
 # 那个设置。主人这台机器上实测差别是**10 倍速度**（直连 68KB/s vs 走代理 663KB/s），
@@ -73,6 +76,12 @@ sha2 = "0.10.9"
 # 安全替换**正在运行的自己**：Windows 不许覆盖运行中的 exe，这个库按标准姿势做
 # 「旧的改名让位 → 新的就位 → 下次启动清掉旧文件」，比自己手写可靠
 self-replace = "1.5.0"
+
+# XIME 官方跨设备 P2P 协议库（GPL-3.0-or-later）。
+# 固定提交与当前 Android 原版 XIME 使用的 libximep2p 子模块一致：协议帧、SPAKE2、
+# Noise IK 与剪贴板 Profile 结构完全沿用官方实现，不追 main 分支。
+# 该 crate 使用 Edition 2024（≥1.85）；本项目完整 Windows 依赖树声明最高为 1.92（见 rust-version）。
+xime-p2p = { git = "https://github.com/ximeiorg/libximep2p.git", rev = "db9dbc8f8d5b77d53d746524bf30cb0a8c05317b" }
 
 # 悬浮条圆角真毛玻璃：Windows 10 的 HostBackdropBrush + 几何圆角裁剪。
 # 关闭默认的 raw-window-handle 功能：这里直接传已有窗口句柄，不需要额外依赖。

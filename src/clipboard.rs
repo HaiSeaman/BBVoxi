@@ -15,7 +15,7 @@
 
 use anyhow::{anyhow, Result};
 use std::time::Duration;
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
@@ -43,9 +43,9 @@ impl Drop for Guard {
     }
 }
 
-fn open() -> Result<Guard> {
+fn open(owner: Option<HWND>) -> Result<Guard> {
     for attempt in 0..OPEN_RETRIES {
-        if unsafe { OpenClipboard(None) }.is_ok() {
+        if unsafe { OpenClipboard(owner) }.is_ok() {
             return Ok(Guard);
         }
         if attempt + 1 < OPEN_RETRIES {
@@ -64,7 +64,7 @@ fn utf16_z(text: &str) -> Vec<u16> {
 
 /// 把 `text` 放进剪贴板
 pub fn write_text(text: &str) -> Result<()> {
-    let _guard = open()?;
+    let _guard = open(None)?;
     write_text_locked(text)
 }
 
@@ -138,7 +138,17 @@ fn put_data(units: &[u16]) -> Result<()> {
 /// 取回剪贴板里的纯文本。没有文本格式、或读不出来时返回 `None`
 /// （主人复制的是图片/文件，或剪贴板正被占用）—— 调用方据此决定"没得还原"。
 pub fn read_text() -> Option<String> {
-    let _guard = open().ok()?;
+    read_text_with_owner(None)
+}
+
+/// 指定剪贴板所有者窗口读取纯文本。
+///
+/// 为什么需要它：剪贴板监听线程有一个隐藏消息窗口；消息循环线程上
+/// `OpenClipboard(None)` 的关联并不可靠，部分系统版本会让随后的
+/// `GetClipboardData` 报「线程没有打开的剪贴板」。传监听窗口句柄即可避免。
+/// 其它调用点继续走 [`read_text`]，行为与原来完全一致。
+pub fn read_text_with_owner(owner: Option<HWND>) -> Option<String> {
+    let _guard = open(owner).ok()?;
     read_text_locked()
 }
 

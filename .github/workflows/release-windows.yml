@@ -30,7 +30,8 @@ jobs:
           }
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        # 固定在依赖树声明的最低 Rust（1.92）：避免 @stable 漂移后把不兼容版本悄悄带进发布构建
+        uses: dtolnay/rust-toolchain@1.92.0
         with:
           targets: x86_64-pc-windows-msvc
 

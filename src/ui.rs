@@ -2,12 +2,13 @@
 //!
 //! 设计基调取自应用 Logo 的彩虹渐变（蓝紫麦克风 → 青绿声波 → 珊瑚粉暖色），
 //! 主题叫「极光青春」：蓝紫主色 + 青绿辅色 + 珊瑚粉点缀，背景压低饱和度保证不刺眼；
-//! 顶部品牌栏 + 三页签分区 + 卡片行布局 + 底部固定操作条；所有颜色来自
+//! 顶部品牌栏 + 四页签分区 + 卡片行布局 + 底部固定操作条；所有颜色来自
 //! `Palette`，支持「跟随系统 / 浅色 / 深色」三选一（见 `ThemeMode`）。
 
 use crate::audio;
 use crate::autostart;
 use crate::backup;
+use crate::clipboard_sync::{self, ClipboardSync, PeerConnectivity, SyncPhase, SyncSnapshot};
 use crate::config::{
     canonical_qwen_vad_model, canonical_tencent_engine, qwen_model_is_31, qwen_model_is_message,
     qwen_model_supports_context, CommonFeature, Config, DoubaoDelay, OverlaySize, Provider,
@@ -339,7 +340,7 @@ fn pill_state(
     }
 }
 
-/// 设置窗口的三个页签（悬浮条已并入「通用」页顶部）。
+/// 设置窗口的四个页签（悬浮条已并入「通用」页顶部；设备互联独立一页）。
 ///
 /// 为什么用顶部页签而不是侧边栏：设置的分组只有 3 个，
 /// 窄窗口（580px）里侧边栏要吃掉三分之一宽度；顶部页签让每个分组
@@ -352,15 +353,18 @@ enum Tab {
     Options,
     /// 三家共用的应用设置：悬浮条 / 快捷键 / 麦克风 / 提示音 / 开机自启 / 界面主题
     General,
+    /// XIME 设备互联：P2P 配对与双向纯文本剪贴板同步（默认关闭）
+    P2P,
 }
 
 impl Tab {
-    const ALL: [Tab; 3] = [Tab::Service, Tab::Options, Tab::General];
+    const ALL: [Tab; 4] = [Tab::Service, Tab::Options, Tab::General, Tab::P2P];
     fn label(self) -> &'static str {
         match self {
             Tab::Service => "语音服务",
             Tab::Options => "识别选项",
             Tab::General => "通用",
+            Tab::P2P => "设备互联",
         }
     }
 
@@ -370,6 +374,7 @@ impl Tab {
             Tab::Service => "服务商、凭据与个人词典",
             Tab::Options => "共用识别开关与当前服务商的专属设置",
             Tab::General => "录音悬浮条、快捷键、麦克风、提示音、开机自启、界面主题",
+            Tab::P2P => "与手机 XIME 配对并互通纯文本剪贴板（仅局域网，默认关闭）",
         }
     }
 }
@@ -447,6 +452,14 @@ pub struct SettingsApp {
     import_preview: Option<backup::ImportPreview>,
     /// 配置里的悬浮条位置被重置/回滚过：通知主程序让悬浮条窗口按新配置重新定位
     overlay_pos_reset: bool,
+    /// 设备互联后台服务控制器（只发命令、读快照，网络线程独立）
+    clipboard_sync: Arc<ClipboardSync>,
+    /// 输入手机配对码的文本框
+    p2p_code_input: String,
+    /// 配对码输入格式错误（前端即时校验，不经过后台）
+    p2p_error: Option<String>,
+    /// 等待二次确认解除配对的设备 did
+    p2p_remove_confirm: Option<String>,
 }
 
 impl SettingsApp {
@@ -456,6 +469,7 @@ impl SettingsApp {
         shared: Arc<Shared>,
         cmd_tx: UnboundedSender<Cmd>,
         paused: Arc<AtomicBool>,
+        clipboard_sync: Arc<ClipboardSync>,
     ) -> Self {
         let autostart = autostart::is_enabled();
         let saved = cfg.clone();
@@ -490,6 +504,10 @@ impl SettingsApp {
             hotwords_input,
             import_preview: None,
             overlay_pos_reset: false,
+            clipboard_sync,
+            p2p_code_input: String::new(),
+            p2p_error: None,
+            p2p_remove_confirm: None,
         };
         // 一开始就把麦克风列出来：主人打开「通用」页时下拉栏里就该有东西可选，
         // 而不是要他自己先想起来点一下「刷新」。
@@ -815,6 +833,17 @@ impl SettingsApp {
         }
     }
 
+    /// 设置窗收起时取消还在等待的配对会话：配对码 / 输入框已看不见，
+    /// 继续在后台等只会占着配对端口，还可能被意外设备配对。已配对的设备不受影响。
+    pub fn on_settings_hidden(&mut self) {
+        // 无条件发取消：即使「生成配对码」命令还在队列里、快照尚未更新，也能保证
+        // 同一通道按顺序先启动再取消，不会在窗口隐藏后留下等待中的会话。
+        self.clipboard_sync.cancel_display();
+        self.clipboard_sync.cancel_join();
+        self.p2p_error = None;
+        self.p2p_remove_confirm = None;
+    }
+
     /// 窗口隐藏后重新弹出时，收起上次没关掉的临时确认框（比如清空历史确认框），
     /// 免得主人一打开设置窗就被一个旧弹窗挡住。
     pub fn dismiss_transient_dialogs(&mut self) {
@@ -945,6 +974,7 @@ impl SettingsApp {
                                     Tab::Service => self.service_page(ui, &p),
                                     Tab::Options => self.options_page(ui, &p),
                                     Tab::General => self.general_page(ui, &p),
+                                    Tab::P2P => self.p2p_page(ui, &p),
                                 });
                                 ui.add_space(6.0);
                             });
@@ -1278,6 +1308,9 @@ impl SettingsApp {
         }
         apply_theme(ctx, self.saved.theme);
         self.sync_to_shared();
+        // 导入的配置可能改了设备互联开关：和点保存一致，立刻按新值启停后台服务
+        self.clipboard_sync
+            .set_enabled(self.saved.clipboard_sync.enabled);
         Ok(())
     }
 
@@ -1691,6 +1724,285 @@ impl SettingsApp {
         });
     }
 
+    /// 设备互联页：总开关、本机信息、配对、已配对设备列表。
+    ///
+    /// 所有运行状态都取自后台服务快照（`ClipboardSync::snapshot`），界面自己
+    /// 不维护「在线/成功」的判断；真实连上/断开、配对结果和错误才会上屏。
+    fn p2p_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        enum P2pAction {
+            StartDisplay,
+            CancelDisplay,
+            StartJoin(String),
+            CancelJoin,
+            RemovePeer(String),
+        }
+
+        // 打开过此页才生成 / 读取本机身份；幂等（后台只处理一次）
+        self.clipboard_sync.request_identity();
+        let snap: SyncSnapshot = self.clipboard_sync.snapshot();
+        let now = Instant::now();
+        let unix_now = unix_now();
+        let mut action: Option<P2pAction> = None;
+
+        card(p, ui, |ui, p| {
+            setting_row(
+                ui,
+                p,
+                "启用设备互联",
+                "保存后生效：开启启动局域网 P2P，关闭释放监听（默认关）",
+                &mut self.edit.clipboard_sync.enabled,
+                true,
+            );
+            if self.edit.clipboard_sync.enabled != snap.enabled {
+                let hint = if self.edit.clipboard_sync.enabled {
+                    "总开关已打开：点右下角「保存」后才会启动 P2P 后台服务"
+                } else {
+                    "总开关已关闭：点右下角「保存」后停止 P2P 后台服务"
+                };
+                wrap_label(ui, small(hint).color(p.warn));
+            }
+
+            sep(ui, p);
+            ui.label(body("本机设备").strong().color(p.text));
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(small("设备名称：").color(p.muted));
+                ui.label(body(&snap.local_name).color(p.text));
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(small("本机设备 ID：").color(p.muted));
+                match &snap.local_did {
+                    Some(did) => {
+                        ui.label(RichText::new(did).monospace().size(12.5).color(p.text));
+                    }
+                    None => {
+                        wrap_label(
+                            ui,
+                            small("尚未生成（启用、配对或打开本页时自动生成）").color(p.muted),
+                        );
+                    }
+                }
+            });
+            let headline = snap.headline(now);
+            let status_color = if headline.contains("失败")
+                || headline.contains("不可用")
+                || headline.contains("中断")
+            {
+                p.danger
+            } else if headline == "已连接" || headline == "正在同步…" {
+                p.ok
+            } else if headline == "设备未配对" || headline == "未启用" {
+                p.muted
+            } else {
+                p.accent
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(small("同步状态：").color(p.muted));
+                ui.label(body(headline).strong().color(status_color));
+            });
+            let listen_text = if snap.listening {
+                match snap.local_port {
+                    Some(port) => format!("正在监听 TCP {port}（局域网自动发现已开启）"),
+                    None => "正在监听".to_string(),
+                }
+            } else if matches!(snap.phase, SyncPhase::Unpaired) {
+                "未监听（还没有已配对设备）".to_string()
+            } else if matches!(snap.phase, SyncPhase::Disabled) {
+                "未监听（同步总开关未启用）".to_string()
+            } else {
+                "未监听".to_string()
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(small("监听状态：").color(p.muted));
+                ui.label(small(listen_text).color(p.text));
+            });
+            if let Some(err) = &snap.last_error {
+                wrap_label(ui, small(format!("最近错误：{err}")).color(p.danger));
+            }
+
+            sep(ui, p);
+            ui.label(body("设备配对").strong().color(p.text));
+            wrap_label(
+                ui,
+                small("同一 Wi-Fi 下，一台显示 6 位码、另一台输入；配对码只经人眼传递。")
+                    .color(p.muted),
+            );
+            if let Some(msg) = &snap.pairing.message {
+                ui.add_space(2.0);
+                wrap_label(
+                    ui,
+                    small(&msg.text)
+                        .strong()
+                        .color(if msg.ok { p.ok } else { p.danger }),
+                );
+            }
+            ui.add_space(4.0);
+
+            // 配对方式 A：Windows 显示配对码
+            if let Some(display) = &snap.pairing.display {
+                let remaining = display.remaining_secs(now);
+                wrap_label(
+                    ui,
+                    small("在手机 XIME「设备互联」里输入这组配对码：").color(p.muted),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(&display.code)
+                        .size(30.0)
+                        .strong()
+                        .color(p.accent),
+                );
+                if remaining > 0 {
+                    wrap_label(
+                        ui,
+                        small(format!(
+                            "剩余有效时间：{remaining} 秒（监听端口 {}）",
+                            display.port
+                        ))
+                        .color(p.warn),
+                    );
+                } else {
+                    ui.label(small("配对码已过期，请重新生成").color(p.danger));
+                }
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    if secondary_button(ui, p, "重新生成配对码", 112.0, FORM_CTRL_H).clicked()
+                    {
+                        action = Some(P2pAction::StartDisplay);
+                    }
+                    if secondary_button(ui, p, "取消等待", 84.0, FORM_CTRL_H).clicked() {
+                        action = Some(P2pAction::CancelDisplay);
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    if primary_button(ui, p, "生成配对码", 112.0, FORM_CTRL_H).clicked() {
+                        action = Some(P2pAction::StartDisplay);
+                    }
+                    ui.label(small("60 秒内有效，手机输入即可配对").color(p.muted));
+                });
+            }
+
+            sep_tight(ui, p);
+
+            // 配对方式 B：Windows 输入手机显示的配对码
+            ui.label(
+                body("在这台电脑输入手机显示的配对码")
+                    .strong()
+                    .color(p.text),
+            );
+            ui.add_space(2.0);
+            if snap.pairing.joining {
+                ui.horizontal(|ui| {
+                    ui.label(small("正在查找设备并等待认证…").color(p.accent));
+                    if secondary_button(ui, p, "取消等待", 84.0, FORM_CTRL_H).clicked() {
+                        action = Some(P2pAction::CancelJoin);
+                    }
+                });
+                ui.add_space(2.0);
+            }
+            ui.horizontal(|ui| {
+                field_edit(ui, &mut self.p2p_code_input, false, 150.0);
+                if !snap.pairing.joining
+                    && primary_button(ui, p, "配对", 72.0, FORM_CTRL_H).clicked()
+                {
+                    match clipboard_sync::normalize_code_input(&self.p2p_code_input) {
+                        Ok(code) => {
+                            self.p2p_error = None;
+                            action = Some(P2pAction::StartJoin(code));
+                        }
+                        Err(e) => self.p2p_error = Some(e.to_string()),
+                    }
+                }
+                ui.label(small("例如 482 719").color(p.muted));
+            });
+            if let Some(err) = &self.p2p_error {
+                wrap_label(ui, small(err).color(p.danger));
+            }
+
+            sep(ui, p);
+
+            // 已配对设备
+            ui.label(
+                body(format!("已配对设备（{}）", snap.peers.len()))
+                    .strong()
+                    .color(p.text),
+            );
+            if snap.peers.is_empty() {
+                wrap_label(
+                    ui,
+                    small("还没有已配对设备：任一端生成配对码、另一端输入即可。").color(p.muted),
+                );
+            } else {
+                for peer in &snap.peers {
+                    ui.push_id(("p2p_peer", &peer.did), |ui| {
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_min_width((ui.available_width() - 90.0).max(120.0));
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(body(&peer.name).strong().color(p.text));
+                                    let (state_text, state_color) = match peer.state {
+                                        PeerConnectivity::Online => ("在线", p.ok),
+                                        PeerConnectivity::Nearby => ("附近（未直连）", p.warn),
+                                        PeerConnectivity::Offline => ("离线", p.muted),
+                                    };
+                                    ui.label(small(state_text).color(state_color));
+                                });
+                                ui.label(
+                                    small(format!("设备 ID：{}", short_peer_id(&peer.did)))
+                                        .monospace()
+                                        .color(p.muted),
+                                );
+                                let mut recent = format!(
+                                    "最近连接状态：{}",
+                                    format_last_seen(peer.last_seen, unix_now)
+                                );
+                                if let Some(addr) = &peer.last_addr {
+                                    recent.push_str(&format!(" ｜ 最近地址：{addr}"));
+                                }
+                                wrap_label(ui, small(recent).color(p.muted));
+                            });
+                            if self.p2p_remove_confirm.as_deref() == Some(peer.did.as_str()) {
+                                if secondary_button(ui, p, "确认解除", 76.0, 28.0).clicked() {
+                                    self.p2p_remove_confirm = None;
+                                    action = Some(P2pAction::RemovePeer(peer.did.clone()));
+                                }
+                                if secondary_button(ui, p, "取消", 52.0, 28.0).clicked() {
+                                    self.p2p_remove_confirm = None;
+                                }
+                            } else if secondary_button(ui, p, "解除配对", 76.0, 28.0).clicked()
+                            {
+                                self.p2p_remove_confirm = Some(peer.did.clone());
+                            }
+                        });
+                        sep_tight(ui, p);
+                    });
+                }
+            }
+            wrap_label(
+                ui,
+                small("仅同步纯文本；身份和配对表存在本机用户数据目录，不进设置备份，也不写日志。")
+                    .color(p.muted),
+            );
+        });
+
+        match action {
+            Some(P2pAction::StartDisplay) => {
+                self.p2p_error = None;
+                self.clipboard_sync.start_display();
+            }
+            Some(P2pAction::CancelDisplay) => self.clipboard_sync.cancel_display(),
+            Some(P2pAction::StartJoin(code)) => {
+                self.p2p_error = None;
+                self.clipboard_sync.start_join(code);
+            }
+            Some(P2pAction::CancelJoin) => self.clipboard_sync.cancel_join(),
+            Some(P2pAction::RemovePeer(did)) => self.clipboard_sync.remove_peer(did),
+            None => {}
+        }
+    }
+
     /// 当前服务商独有的识别设置，放在「识别选项」页下半部分。
     /// 只显示该服务商真正支持/可调的项，不给别家画灰掉的假开关。
     fn provider_specific_options(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1848,7 +2160,9 @@ impl SettingsApp {
         }
         sep(ui, p);
         ui.label(body("悬浮条大小").strong().color(p.text));
-        ui.label(small("小 / 中 / 大，默认中号；圆角、波形与数字按 1 / 2 / 3 倍同步放大").color(p.muted));
+        ui.label(
+            small("小 / 中 / 大，默认中号；圆角、波形与数字按 1 / 2 / 3 倍同步放大").color(p.muted),
+        );
         ui.add_space(4.0);
         let sizes = [OverlaySize::Small, OverlaySize::Medium, OverlaySize::Large];
         let picked = segmented(
@@ -1941,10 +2255,20 @@ impl SettingsApp {
         match disk.save() {
             Ok(()) => {
                 self.saved = disk;
-                self.set_status(true, if show { "录音悬浮条已开启" } else { "录音悬浮条已关闭" });
+                self.set_status(
+                    true,
+                    if show {
+                        "录音悬浮条已开启"
+                    } else {
+                        "录音悬浮条已关闭"
+                    },
+                );
             }
             Err(e) => {
-                self.set_status(false, format!("录音悬浮条开关已切换，但写配置文件失败：{e:#}"));
+                self.set_status(
+                    false,
+                    format!("录音悬浮条开关已切换，但写配置文件失败：{e:#}"),
+                );
                 // 写盘失败：共享配置退回已保存状态。
                 let old = self.saved.options.show_recording_pill;
                 patch_shared_cfg(&self.shared_cfg, |cfg| {
@@ -2773,6 +3097,9 @@ impl SettingsApp {
                 self.sync_to_shared();
                 // 记下"这一份已经落盘了"：关窗前"有没有没保存的改动"就靠它
                 self.saved = self.edit.clone();
+                // 设备互联总开关以落盘配置为准：保存成功后立即启动或停止后台服务
+                self.clipboard_sync
+                    .set_enabled(self.edit.clipboard_sync.enabled);
                 self.set_status(true, "已保存");
                 true
             }
@@ -3009,6 +3336,53 @@ fn card<R>(p: &Palette, ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui, &Pale
             add(ui, p)
         })
         .inner
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// 按卡片可用宽度自动换行的说明文字，避免长句把面板横向撑出窗口。
+fn wrap_label(ui: &mut egui::Ui, text: RichText) -> egui::Response {
+    ui.add(egui::Label::new(text).wrap())
+}
+
+/// 设备列表里缩短显示 did（保留前 8 位与末 4 位便于两台同型号设备区分）。
+fn short_peer_id(did: &str) -> String {
+    if did.chars().count() > 14 {
+        let head: String = did.chars().take(8).collect();
+        let tail: String = did
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        format!("{head}…{tail}")
+    } else {
+        did.to_string()
+    }
+}
+
+/// 「最近连接状态」的人话时间（最近在线 / 连接记录的相对时间）。
+fn format_last_seen(last_seen: Option<i64>, now: i64) -> String {
+    let Some(ts) = last_seen else {
+        return "还没有连接记录".to_string();
+    };
+    let delta = now.saturating_sub(ts).max(0);
+    if delta < 60 {
+        "刚刚在线".to_string()
+    } else if delta < 3600 {
+        format!("{} 分钟前在线", delta / 60)
+    } else if delta < 86_400 {
+        format!("{} 小时前在线", delta / 3600)
+    } else {
+        format!("{} 天前在线", delta / 86_400)
+    }
 }
 
 // —— 排版常量与语义字号 ——
@@ -4021,9 +4395,8 @@ fn capture_step(
     }
     let count = |m: hotkey::Mods| m.ctrl as u8 + m.alt as u8 + m.shift as u8 + m.win as u8;
     if mods != hotkey::Mods::default() {
-        // 用 `map_or` 不用 `is_none_or`：后者是 Rust 1.82 才有的 API，
-        // 本工程声明的最低版本是 1.80（写在 Cargo.toml 里），不能指标。
-        if pending.map_or(true, |p| count(mods) >= count(p)) {
+        // 当前最低 Rust 1.92（见 Cargo.toml），可以使用 1.82 起稳定的 is_none_or。
+        if pending.is_none_or(|p| count(mods) >= count(p)) {
             *pending = Some(mods);
         }
         return None;
@@ -4247,6 +4620,7 @@ mod test_util {
             shared,
             tx,
             Arc::new(AtomicBool::new(false)),
+            ClipboardSync::for_tests(),
         )
     }
 }
@@ -5325,6 +5699,9 @@ mod layout {
     /// 识别选项页如今除了通用识别开关，还承载当前服务商专属设置（豆包最多）；
     /// 页面本身可滚动，给一个比旧预算宽裕的上限，只防布局异常撑高。
     const OPTIONS_MAX_H: f32 = 1100.0;
+    /// 设备互联页：总开关 + 本机设备信息 + 两个配对方向 + 已配对设备列表 + 说明，
+    /// 内容天然比旧的三页多；页面可滚动，预算按实测留出余量，只防布局异常撑高。
+    const P2P_MAX_H: f32 = 760.0;
 
     impl Snapshot {
         fn sizes(&self) -> impl Iterator<Item = (f32, f32)> + '_ {
@@ -5547,6 +5924,8 @@ mod layout {
                 GENERAL_MAX_H
             } else if tab == Tab::Options {
                 OPTIONS_MAX_H
+            } else if tab == Tab::P2P {
+                P2P_MAX_H
             } else {
                 600.0
             };
@@ -5711,10 +6090,15 @@ mod layout {
     }
 
     /// 模型专属设置已从「通用」搬到「识别选项」各自的服务商区块：豆包专属归豆包、
-    /// 千问专属归千问；悬浮条页签已并入「通用」，总共三个页签。
+    /// 千问专属归千问；悬浮条页签已并入「通用」；新增独立的「设备互联」页。
     #[test]
     fn provider_specific_settings_live_in_options_page_not_general() {
-        assert_eq!(Tab::ALL.len(), 3, "页签应只剩三个");
+        assert_eq!(
+            Tab::ALL.len(),
+            4,
+            "页签应为语音服务/识别选项/通用/设备互联四个"
+        );
+        assert!(Tab::ALL.contains(&Tab::P2P), "设备互联必须是独立页签");
         assert!(
             !Tab::ALL
                 .iter()

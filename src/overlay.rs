@@ -1948,8 +1948,14 @@ mod tests {
         assert!(close(s.w, 182.0) && close(s.h, 40.0), "小号基准尺寸");
         assert!(close(m.w, 364.0) && close(m.h, 80.0), "中号基准尺寸");
         assert!(close(l.w, 546.0) && close(l.h, 120.0), "大号基准尺寸");
-        assert!(close(m.w, s.w * 2.0) && close(m.h, s.h * 2.0), "中号必须是小号的 2 倍");
-        assert!(close(l.w, s.w * 3.0) && close(l.h, s.h * 3.0), "大号必须是小号的 3 倍");
+        assert!(
+            close(m.w, s.w * 2.0) && close(m.h, s.h * 2.0),
+            "中号必须是小号的 2 倍"
+        );
+        assert!(
+            close(l.w, s.w * 3.0) && close(l.h, s.h * 3.0),
+            "大号必须是小号的 3 倍"
+        );
         for x in [s, m, l] {
             // 所有尺寸都由同一个 scale 等比导出：任何一项不跟比例走都算错。
             let k = x.scale;
@@ -1969,14 +1975,20 @@ mod tests {
             let g = wave_geom(&layout(&x));
             assert!((g.dot_d - 4.1 * k).abs() < 1e-4, "圆点直径必须等比");
             assert!((g.pitch - 6.0 * k).abs() < 1e-4, "圆点间距必须等比");
-            assert!((g.max_height - 24.0 * k).abs() < 1e-4, "波形最大高度必须等比");
+            assert!(
+                (g.max_height - 24.0 * k).abs() < 1e-4,
+                "波形最大高度必须等比"
+            );
         }
         assert!(s.w < m.w && m.w < l.w);
         assert!(s.h < m.h && m.h < l.h);
         assert!(s.font < m.font && m.font < l.font);
         assert!(s.wave_w < m.wave_w && m.wave_w < l.wave_w);
         assert!(s.timer_w < m.timer_w && m.timer_w < l.timer_w);
-        assert!(s.radius < m.radius && m.radius < l.radius, "圆角必须随档位放大");
+        assert!(
+            s.radius < m.radius && m.radius < l.radius,
+            "圆角必须随档位放大"
+        );
         assert_eq!(size_label(OverlaySize::Small), "小");
         assert_eq!(size_label(OverlaySize::Medium), "中");
         assert_eq!(size_label(OverlaySize::Large), "大");
@@ -2944,8 +2956,7 @@ mod tests {
         assert!(has_foreground(&closing), "收尾帧应保留上一帧波形/时间前景");
 
         // 收尾时刻已经过去很久（视口早该注销）时，不能再把上一次录音的旧画面画出来
-        bridge.ui.lock().unwrap().closing_at =
-            Some(Instant::now() - Duration::from_millis(300));
+        bridge.ui.lock().unwrap().closing_at = Some(Instant::now() - Duration::from_millis(300));
         let stale = ctx.run_ui(input(), |ui| bridge.paint(ui));
         assert!(
             stale.shapes.is_empty(),
@@ -3107,10 +3118,7 @@ mod tests {
             );
             // 13 颗圆点各有一个柔光底（更宽）和一个本体；本体宽度最小。
             assert!(bodies.len() >= BAR_COUNT * 2);
-            let body_w = bodies
-                .iter()
-                .map(|r| r.width())
-                .fold(f32::MAX, f32::min);
+            let body_w = bodies.iter().map(|r| r.width()).fold(f32::MAX, f32::min);
             let ppp = ctx.pixels_per_point();
             let snapped = (4.1 * m.scale * ppp).round() / ppp;
             assert!(

@@ -36,6 +36,10 @@ desktop.ini
 /config.json
 # 兜底：任何目录下的 BBVoxi 配置文件（我们的配置目录就叫 BBVoxi）
 **/BBVoxi/config.json
+# 设备互联身份与配对表：运行时只在用户数据目录，万一被拷进仓库也绝不入库
+**/p2p/identity.bin
+**/p2p/peers.json
+/p2p/
 
 # 密钥与证书类
 *.pem

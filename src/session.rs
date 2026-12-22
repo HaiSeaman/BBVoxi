@@ -912,12 +912,12 @@ async fn run_session(
         // 空闲状态放到清完旧按键之后：否则界面先显示空闲，主人这时按下的开始指令
         // 会被当成“收尾按键”一起清掉，白按一次。
         discard_tail_commands(rx, shared);
-    shared.update(|s| {
-        s.recording = false;
-        s.recognizing = false;
-        s.test_mode = false;
-    });
-    return;
+        shared.update(|s| {
+            s.recording = false;
+            s.recognizing = false;
+            s.test_mode = false;
+        });
+        return;
     }
 
     // 收尾：把最终文本交付出去（能打进光标处就打，打不了就进剪贴板）。
@@ -1215,11 +1215,11 @@ async fn deliver_after_failure(
         } else {
             // 失败会话的文字也要能在「历史记录」里找回：交付提示会说“可在设置窗手动复制”，
             // 剪贴板也可能随后被别的程序覆盖。只记历史，不计入成功统计。
-            if let Err(e) =
-                shared
-                    .history()
-                    .record_checked(history::now_local_timestamp(), recorded, text.to_string())
-            {
+            if let Err(e) = shared.history().record_checked(
+                history::now_local_timestamp(),
+                recorded,
+                text.to_string(),
+            ) {
                 log::log(format!("失败会话的历史记录保存失败：{e}"));
             }
             match deliver_result(shared, cfg, typer, text).await {

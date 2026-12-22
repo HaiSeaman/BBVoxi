@@ -654,7 +654,11 @@ mod tests {
         assert_eq!(cancel_units(false, false, "a𠮷"), 3, "代理对按两个单元算");
         assert_eq!(cancel_units(true, false, "你好"), 0, "测试模式绝不退格");
         assert_eq!(cancel_units(false, true, "你好"), 0, "切走窗口绝不退格");
-        assert_eq!(cancel_units(false, true, "你好"), 0, "退格中途失败也不盲目退格");
+        assert_eq!(
+            cancel_units(false, true, "你好"),
+            0,
+            "退格中途失败也不盲目退格"
+        );
     }
 
     /// 回归：`\r\n` 与 `\n` 注入出来的按键完全一样，不应因此多退一位删掉前一个字。
