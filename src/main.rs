@@ -16,7 +16,6 @@ mod overlay;
 mod perf;
 mod session;
 mod sound;
-mod stats;
 mod storage;
 mod tag_input;
 mod typer;
@@ -499,12 +498,11 @@ impl App {
         } else {
             "BBVoxi 启动（静默后台，不弹窗）"
         });
-        // 正式运行用持久化统计与历史：启动时从 {配置目录}/BBVoxi/ 下的
-        // stats.json / history.json 读出来，每次正式识别成功立刻写回
+        // 正式运行用持久化历史与性能统计：启动时从 {配置目录}/BBVoxi/ 下的
+        // history.json / perf.json 读出来，每次识别立刻写回
         // （单测里的 Shared::new 只用内存，不碰真实文件）
         let shared = Arc::new(Shared::with_storage(
             cc.egui_ctx.clone(),
-            stats::Stats::load_default(),
             history::History::load_default(),
             perf::Perf::load_default(),
         ));

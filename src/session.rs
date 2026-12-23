@@ -11,7 +11,6 @@ use crate::asr::AsrClient;
 use crate::config::{Config, Provider};
 use crate::history::{self, History};
 use crate::perf::{self, Outcome};
-use crate::stats::Stats;
 use crate::{audio, clipboard, log, typer};
 
 /// 腾讯 Hy-ASR 官方单次实时识别上限 5 分钟（16k 单声道 PCM）。
@@ -86,8 +85,6 @@ pub struct Shared {
     /// 最近一次会话是不是被用户取消（Esc）结束的：悬浮条据此决定播不播快速淡出，
     /// 不能只凭“上一帧看到在录音、这一帧没了”误把正常快速完成当取消。
     cancelled: AtomicBool,
-    /// 使用统计（累计时长/条数/字数），正式识别成功时由会话线程累加
-    stats: Stats,
     /// 识别历史记录（时间/耗时/文字），正式识别成功时由会话线程追加
     history: History,
     /// 性能统计（按服务商+模型的使用时长/单价费用、识别成功率、响应时间、最近失败）
@@ -95,39 +92,23 @@ pub struct Shared {
 }
 
 impl Shared {
-    /// 只带内存统计/历史的实例（单测用：不读也不写主人真实的 stats.json、history.json、perf.json）
+    /// 只带内存历史/性能统计的实例（单测用：不读也不写主人真实的 history.json、perf.json）
     #[cfg(test)]
     pub fn new(ctx: egui::Context) -> Self {
-        Self::with_storage(
-            ctx,
-            Stats::memory(),
-            History::memory(),
-            crate::perf::Perf::memory(),
-        )
+        Self::with_storage(ctx, History::memory(), crate::perf::Perf::memory())
     }
 
-    /// 正式运行用的实例：统计、历史与性能统计各自从配置目录加载并持久化
-    pub fn with_storage(
-        ctx: egui::Context,
-        stats: Stats,
-        history: History,
-        perf: crate::perf::Perf,
-    ) -> Self {
+    /// 正式运行用的实例：历史与性能统计各自从配置目录加载并持久化
+    pub fn with_storage(ctx: egui::Context, history: History, perf: crate::perf::Perf) -> Self {
         Self {
             inner: Mutex::new(Snapshot::default()),
             ctx,
             level: Arc::new(AtomicU32::new(0f32.to_bits())),
             recording_flag: Arc::new(AtomicBool::new(false)),
             cancelled: AtomicBool::new(false),
-            stats,
             history,
             perf,
         }
-    }
-
-    /// 使用统计（界面读右上角数字、会话线程记账都走它）
-    pub fn stats(&self) -> &Stats {
-        &self.stats
     }
 
     /// 识别历史（设置页「历史记录」列表读它，识别成功时会话线程往里写）
@@ -151,11 +132,6 @@ impl Shared {
     #[cfg(test)]
     pub fn set_level_for_test(&self, rms: f32) {
         self.level.store(rms.to_bits(), Ordering::Relaxed);
-    }
-
-    /// 右上角要显示的三项数字：(累计毫秒, 条数, 字数)
-    pub fn stats_summary(&self) -> (u64, u64, u64) {
-        self.stats.summary()
     }
 
     /// 只请求重绘：统计/历史由会话线程更新，界面靠这一下立刻刷新
@@ -407,6 +383,7 @@ async fn run_session(
             failure_outcome(&cfg, "请先在设置中填写完整的服务商凭据"),
             None,
             None,
+            0,
         );
         shared.fail("请先在设置中填写完整的服务商凭据");
         // 启动失败前主人可能已经又按了开始/停止：不收掉的话 worker 会拿旧指令
@@ -454,7 +431,15 @@ async fn run_session(
                     message: detail.clone(),
                 })
             });
-            record_perf_session(shared, &cfg, 0, failure_outcome(&cfg, &detail), None, None);
+            record_perf_session(
+                shared,
+                &cfg,
+                0,
+                failure_outcome(&cfg, &detail),
+                None,
+                None,
+                0,
+            );
             // `{e:#}` 打出整条因果链：麦克风起不来时真正的原因（被独占、被拔掉、
             // 格式不支持）都在链里，只打最外层那句"打开麦克风输入流失败"等于没说
             shared.fail(detail);
@@ -482,7 +467,15 @@ async fn run_session(
         Err(e) => {
             let detail = format!("{e:#}");
             // 连接失败发生在提交任何音频之前：只计失败次数与最近失败原因，不增加使用时长
-            record_perf_session(shared, &cfg, 0, failure_outcome(&cfg, &detail), None, None);
+            record_perf_session(
+                shared,
+                &cfg,
+                0,
+                failure_outcome(&cfg, &detail),
+                None,
+                None,
+                0,
+            );
             shared.fail(detail);
             discard_tail_commands(rx, shared);
             return;
@@ -993,6 +986,7 @@ async fn run_session(
             failure_outcome(&cfg, &reason),
             first_response,
             final_response,
+            0,
         );
         // 先清收尾期间排队的旧按键，再交付结果；deliver_after_failure 最后才把状态
         // 切到空闲/失败，这样主人看到空闲后立刻按的新开始指令不会被当成旧指令丢掉。
@@ -1016,6 +1010,7 @@ async fn run_session(
             failure_outcome(&cfg, &reason),
             first_response,
             final_response,
+            0,
         );
         shared.fail(reason);
         return;
@@ -1023,7 +1018,7 @@ async fn run_session(
     let char_count = text.chars().count();
     log::log(format!("识别完成（{char_count} 字）"));
 
-    // 性能统计：成功识别（测试识别也计入；正式识别另记右上角统计与历史）
+    // 性能统计：成功识别（测试识别也计入；正式识别另记使用统计与历史）
     record_perf_session(
         shared,
         &cfg,
@@ -1031,6 +1026,7 @@ async fn run_session(
         Outcome::Success,
         first_response,
         final_response,
+        char_count,
     );
 
     if test {
@@ -1074,10 +1070,9 @@ async fn run_session(
         // 注入失败：错误照报，但结果已经放进剪贴板了（理由同上）
         Delivery::Failed(message) => shared.fail(message),
     }
-    // 记账：只统计正式使用的成功识别（测试识别、Esc 取消、中途失败的会话
+    // 记账：只有正式使用的成功识别才写历史（测试识别、Esc 取消、中途失败的会话
     // 都在前面提前返回了，走不到这里）。放在交付之后写盘：既不耽误文字立刻
     // 打进光标处，又保证哪怕注入失败（结果已在剪贴板里）也算数。
-    shared.stats().record(recorded, char_count);
     if let Err(e) =
         shared
             .history()
@@ -1159,6 +1154,7 @@ fn finish_cancelled(
         Outcome::Cancelled,
         None,
         None,
+        0,
     );
     // 先清掉收尾期间排队的旧指令，最后才把界面切回空闲：顺序反了的话，
     // 界面刚显示空闲、主人立刻按下的新开始指令会被当成旧指令丢掉。
@@ -1185,16 +1181,18 @@ fn record_perf_session(
     outcome: Outcome,
     first_response: Option<Duration>,
     final_response: Option<Duration>,
+    chars: usize,
 ) {
     let provider: Provider = cfg.provider;
     let model = provider.active_model(cfg);
-    shared.perf().record_session(
+    shared.perf().record_session_with_chars(
         provider,
         &model,
         audio_ms,
         outcome,
         first_response.map(duration_ms),
         final_response.map(duration_ms),
+        u64::try_from(chars).unwrap_or(u64::MAX),
     );
 }
 
@@ -1703,8 +1701,7 @@ mod tests {
         assert!(shared.snapshot().error.is_none(), "交付成功不该报错");
     }
 
-    /// 回归：失败收尾但已识别到文字时，文字要记进历史（提示让主人去历史里找回时要找得到），
-    /// 但失败会话不能计入成功统计。
+    /// 回归：失败收尾但已识别到文字时，文字要记进历史（提示让主人去历史里找回时要找得到）。
     #[tokio::test]
     async fn failed_session_still_records_recognized_text_in_history() {
         let shared = Shared::new(egui::Context::default());
@@ -1724,7 +1721,6 @@ mod tests {
         let history = shared.history().entries();
         assert_eq!(history.len(), 1, "失败会话识别到的文字必须写入历史留底");
         assert_eq!(history[0].text, "失败也识别到了这几个字");
-        assert_eq!(shared.stats().summary(), (0, 0, 0), "失败会话不计成功统计");
     }
 
     /// 读线程结束时怎么定性（回归，评审发现）：连接被中断以前被当成正常收场 ——
@@ -1840,10 +1836,13 @@ mod tests {
             Outcome::Success,
             Some(Duration::from_millis(350)),
             Some(Duration::from_millis(520)),
+            4,
         );
         let snap = shared.perf().snapshot();
         assert_eq!(snap.models.len(), 1);
         assert_eq!(snap.models[0].audio_ms, 700, "7 帧 100ms = 700ms");
+        assert_eq!(snap.models[0].messages, 1);
+        assert_eq!(snap.models[0].chars, 4, "成功识别要累计识别字数");
         assert_eq!(snap.successes, 1, "只记一次成功");
         assert_eq!(snap.failures, 0);
     }
@@ -1859,9 +1858,9 @@ mod tests {
         let mut cfg_b = cfg_a.clone();
         cfg_b.qwen.model = "model-b".into();
         // 会话 A 用的是会话开头克隆的那份 cfg_a 记账
-        record_perf_session(&shared, &cfg_a, 2_000, Outcome::Success, None, None);
+        record_perf_session(&shared, &cfg_a, 2_000, Outcome::Success, None, None, 0);
         // 新会话用 cfg_b
-        record_perf_session(&shared, &cfg_b, 5_000, Outcome::Success, None, None);
+        record_perf_session(&shared, &cfg_b, 5_000, Outcome::Success, None, None, 0);
         let snap = shared.perf().snapshot();
         let a = snap.models.iter().find(|m| m.model == "model-a").unwrap();
         let b = snap.models.iter().find(|m| m.model == "model-b").unwrap();
@@ -1894,9 +1893,9 @@ mod tests {
             crate::config::TENCENT_ENGINE
         );
 
-        record_perf_session(&shared, &qwen, 1_000, Outcome::Success, None, None);
-        record_perf_session(&shared, &doubao, 2_000, Outcome::Success, None, None);
-        record_perf_session(&shared, &tencent, 3_000, Outcome::Success, None, None);
+        record_perf_session(&shared, &qwen, 1_000, Outcome::Success, None, None, 0);
+        record_perf_session(&shared, &doubao, 2_000, Outcome::Success, None, None, 0);
+        record_perf_session(&shared, &tencent, 3_000, Outcome::Success, None, None, 0);
         let snap = shared.perf().snapshot();
         assert_eq!(snap.models.len(), 3);
         let get = |p: Provider| {
@@ -1925,6 +1924,7 @@ mod tests {
             failure_outcome(&cfg, "发送音频失败 sk-leak-me-not-12345"),
             Some(Duration::from_millis(200)),
             None,
+            0,
         );
         let snap = shared.perf().snapshot();
         assert_eq!(snap.models.len(), 1);
@@ -1962,6 +1962,7 @@ mod tests {
             Outcome::Cancelled,
             None,
             None,
+            0,
         );
         let snap = shared.perf().snapshot();
         assert_eq!(snap.models.len(), 1);
@@ -1991,9 +1992,16 @@ mod tests {
             failure_outcome(&cfg, "连接 ASR 服务超时（5 秒）"),
             None,
             None,
+            0,
         );
         let snap = shared.perf().snapshot();
-        assert!(snap.models.is_empty(), "未提交音频不能凭空增加使用时长");
+        assert!(
+            snap.models.iter().all(|m| m.audio_ms == 0),
+            "未提交音频不能凭空增加使用时长"
+        );
+        assert_eq!(snap.models.len(), 1);
+        assert_eq!(snap.models[0].messages, 1, "失败也要算进累计识别条数");
+        assert_eq!(snap.models[0].chars, 0, "失败没有识别字数");
         assert_eq!(snap.failures, 1);
         assert_eq!(snap.last_failure.unwrap().reason, "连接超时");
     }

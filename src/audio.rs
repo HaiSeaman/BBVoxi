@@ -280,7 +280,7 @@ pub fn diagnose_mic(
         };
         let detail = match f.kind {
             MicFaultKind::StartFailed => format!(
-                "没能打开麦克风（{}）：请检查设备是否插好、是否被其他程序独占，必要时在「通用设置」里换一台。",
+                "没能打开麦克风（{}）：请检查设备是否插好、是否被其他程序独占，必要时在「系统设置」里换一台。",
                 f.message
             ),
             MicFaultKind::CaptureError => format!(
@@ -330,7 +330,7 @@ pub fn diagnose_mic(
             device_name,
             sample_rate,
             channels,
-            detail: "没有选择麦克风，系统也没有默认录音设备：请插好麦克风后点「刷新」，或到「通用设置」里选一台。".to_string(),
+            detail: "没有选择麦克风，系统也没有默认录音设备：请插好麦克风后点「刷新」，或到「系统设置」里选一台。".to_string(),
         },
         Err(ProbeError::Missing) => MicDiagnosis {
             state: MicState::Unavailable,

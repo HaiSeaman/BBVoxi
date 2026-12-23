@@ -123,6 +123,12 @@ impl ClipboardSync {
         })
     }
 
+    /// 界面单测用：直接替换快照，验证不同状态下的排版（不启动后台线程）。
+    #[cfg(test)]
+    pub fn set_snapshot_for_tests(&self, next: SyncSnapshot) {
+        *lock_snapshot(&self.snapshot) = next;
+    }
+
     pub fn snapshot(&self) -> SyncSnapshot {
         lock_snapshot(&self.snapshot).clone()
     }

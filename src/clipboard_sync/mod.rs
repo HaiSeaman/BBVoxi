@@ -23,4 +23,6 @@ mod watcher;
 
 pub use pairing::normalize_code_input;
 pub use service::ClipboardSync;
+#[cfg(test)]
+pub use state::{DisplayView, PairMessage, PeerRow};
 pub use state::{PeerConnectivity, SyncPhase, SyncSnapshot};

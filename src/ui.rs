@@ -395,7 +395,7 @@ fn pill_state(
     }
 }
 
-/// 设置窗口的五个页签（悬浮条已并入「通用」页顶部；设备互联、性能统计各自独立一页）。
+/// 设置窗口的五个页签（悬浮条已并入「系统设置」页顶部；设备互联、性能统计各自独立一页）。
 ///
 /// 为什么用顶部页签而不是侧边栏：设置的分组只有 3 个，
 /// 窄窗口（580px）里侧边栏要吃掉三分之一宽度；顶部页签让每个分组
@@ -415,18 +415,19 @@ enum Tab {
 }
 
 impl Tab {
+    /// 页签顺序：系统设置固定排在最右侧（主人要求的排序）
     const ALL: [Tab; 5] = [
         Tab::Service,
         Tab::Options,
-        Tab::General,
         Tab::P2P,
         Tab::Perf,
+        Tab::General,
     ];
     fn label(self) -> &'static str {
         match self {
             Tab::Service => "语音服务",
             Tab::Options => "识别选项",
-            Tab::General => "通用设置",
+            Tab::General => "系统设置",
             Tab::P2P => "设备互联",
             Tab::Perf => "性能统计",
         }
@@ -442,6 +443,16 @@ impl Tab {
             Tab::Perf => "服务商模型使用时长与费用估算、识别性能、麦克风状态与最近一次识别失败",
         }
     }
+}
+
+/// 性能统计页两张统计卡片各自的「全部清除」目标：
+/// 点哪张卡片的按钮就只清哪张卡片的数据，另一个不受影响。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PerfClearKind {
+    /// 「服务商使用时长与费用估算」：模型使用时长、单价、累计识别条数/字数
+    Usage,
+    /// 「语音识别性能」：成功/失败次数、响应时间、分服务商性能、最近一次失败记录
+    Performance,
 }
 
 /// 把配置里的主题选择灌进 egui（跟随系统 / 浅色 / 深色）。
@@ -538,6 +549,8 @@ pub struct SettingsApp {
     perf_recog_range: TimeRange,
     /// 性能统计页每行单价输入框的当前文字（key = (服务商, 模型)）
     perf_price_inputs: std::collections::HashMap<(Provider, String), String>,
+    /// 性能统计页「全部清除」确认弹窗的目标（`None` = 没打开）
+    perf_clear_confirm: Option<PerfClearKind>,
     /// 性能统计页麦克风的空闲探测结果（只读设备信息，不打开采集流）
     perf_mic_probe: Option<audio::MicProbe>,
     /// 上一次探测时用的麦克风选择：选择变了要重新探测（如换了一台设备）
@@ -597,6 +610,7 @@ impl SettingsApp {
             perf_recog_provider: None,
             perf_recog_range: TimeRange::All,
             perf_price_inputs: std::collections::HashMap::new(),
+            perf_clear_confirm: None,
             perf_mic_probe: None,
             perf_mic_probed_for: None,
         };
@@ -947,6 +961,7 @@ impl SettingsApp {
         // 又会冒出上次没来得及回答的旧弹窗/旧提示。
         self.confirm_close = false;
         self.restart_block = None;
+        self.perf_clear_confirm = None;
     }
 
     /// 界面已经不在（`ui()` 迟迟没被绘制）就结束改键捕捉，返回是否结束了。
@@ -1006,6 +1021,8 @@ impl SettingsApp {
         self.update_dialogs(ui.ctx(), &p);
         // 清空历史记录的确认框（防误删）
         self.history_clear_dialog(ui.ctx(), &p);
+        // 性能统计页「全部清除」的确认框（防误触）
+        self.perf_clear_dialog(ui.ctx(), &p);
         // 导入配置备份的确认框（确认后才覆盖生效）
         self.import_dialog(ui.ctx(), &p);
 
@@ -1090,20 +1107,18 @@ impl SettingsApp {
             .map(|h| h.display())
             .unwrap_or_else(|_| self.edit.hotkey.clone());
 
-        // 右上角两个胶囊的内容与宽度先算好：左侧品牌区据此限制副标题的截断宽度，
+        // 右上角状态胶囊的内容与宽度先算好：左侧品牌区据此限制副标题的截断宽度，
         // 窄窗口（最小 520）时副标题自己让位，不会把胶囊挤出窗口
         let snap = self.shared.snapshot();
         let credentials_ready = self.edit.credentials_ready();
         let unsaved = self.has_unsaved_changes();
         let (status_color, status_text) =
             pill_state(&snap, self.capturing, credentials_ready, unsaved, p);
-        let items = stats_items(self.shared.stats_summary());
-        let stats_w = stats_pill_width(ui, &items);
         let status_w = status_pill_width(ui, status_text);
         let gap = HEADER_GAP;
 
         ui.horizontal(|ui| {
-            // 头部控件间距统一放大到 10px：Logo、品牌区和两个胶囊之间更舒展
+            // 头部控件间距统一放大到 10px：Logo、品牌区和状态胶囊之间更舒展
             ui.spacing_mut().item_spacing.x = gap;
             let texture = icon_texture(ui.ctx());
             ui.add(egui::Image::new(egui::load::SizedTexture::new(
@@ -1112,18 +1127,17 @@ impl SettingsApp {
             )));
             // Logo 和品牌文字之间再留一点呼吸感（比原来更舒展）
             ui.add_space(4.0);
-            // 给右侧统计胶囊 + 状态胶囊（含间距）留足位置，剩下的宽度才给品牌区。
+            // 给右侧状态胶囊（含间距）留足位置，剩下的宽度才给品牌区。
             // 多扣几格 item_spacing 是给 `push_to_end` 和控件间距留余量，宁可副标题
             // 早一点截断，也绝不让胶囊超出窗口。
-            let reserved = stats_w + status_w + gap * 3.0;
+            let reserved = status_w + gap * 2.0;
             let brand_max = (ui.available_width() - reserved).max(60.0);
             ui.vertical(|ui| {
                 ui.set_max_width(brand_max);
                 // 两行贴紧一点，品牌更像一个整体，也给页签栏腾出高度
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(RichText::new("BBVoxi").font(bold_font(22.0)).color(p.text));
-                // 只保留「按住 xxx 说话」：去掉「松开自动输入」后，右侧胶囊有了更从容的
-                // 空间；依然截断不换行，快捷键很长时也不会把品牌栏撑高（见 layout 用例）
+                // 只保留「按住 xxx 说话」：依然截断不换行，快捷键很长时也不会把品牌栏撑高
                 ui.add(
                     egui::Label::new(
                         RichText::new(format!("按住 {hotkey_text} 说话"))
@@ -1134,9 +1148,8 @@ impl SettingsApp {
                 );
             });
             // 自己算宽度推到行尾（见 `push_to_end`：egui 的右对齐布局会画到容器外）。
-            // 顺序固定为「统计胶囊 → 状态胶囊（就绪）」：主人要的就是统计在就绪左边。
-            push_to_end(ui, stats_w + gap + status_w);
-            stats_pill(ui, p, &items);
+            // 顶部栏统计模块已按主人要求删除（统计信息并入性能统计页的信息卡片）。
+            push_to_end(ui, status_w);
             let status = status_pill(ui, p, status_color, status_text);
             if status_text == "未保存" {
                 let _ = status.on_hover_text("有改动还没保存：点右下角「保存」后才会生效");
@@ -1257,7 +1270,7 @@ impl SettingsApp {
     ///
     /// 标点 / 顺滑这两行能不能拨，由 [`Config::disabled_reason`]
     /// 按官方能力说实话：不能拨就灰掉并写清原因，绝不出现「拨了没反应」的假开关。
-    /// 「通用设置」页只放全服务商共用的应用设置。
+    /// 「系统设置」页只放全服务商共用的应用设置。
     fn options_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         card(p, ui, |ui, p| {
             card_header(ui, p, "通用识别", "三家服务商共用的识别行为");
@@ -1327,7 +1340,7 @@ impl SettingsApp {
             let title = match self.edit.provider {
                 Provider::Qwen => "千问专属设置",
                 Provider::Doubao => "豆包专属设置",
-                Provider::Tencent => "腾讯云专属设置",
+                Provider::Tencent => "混元专属设置",
             };
             card_header(ui, p, title, "只影响当前选中的服务商");
             self.provider_specific_options(ui, p);
@@ -1823,7 +1836,76 @@ impl SettingsApp {
         }
     }
 
-    /// 通用设置页：三张独立卡片——「录音悬浮条」「快捷键与设备」「启动与外观」。
+    /// 性能统计页「全部清除」确认框：防误触，确认后只清对应卡片的数据。
+    fn perf_clear_dialog(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(kind) = self.perf_clear_confirm else {
+            return;
+        };
+        enum Choice {
+            Clear,
+            Cancel,
+        }
+        let (title, desc) = match kind {
+            PerfClearKind::Usage => (
+                "清空使用时长与费用数据？",
+                "会清空全部服务商的使用时长、已填单价、累计识别条数与字数；不会动「语音识别性能」、历史记录和设置。清空后找不回来。",
+            ),
+            PerfClearKind::Performance => (
+                "清空语音识别性能数据？",
+                "会清空全部服务商的成功/失败次数、响应时间、成功率以及最近一次识别失败记录；不会动使用时长、单价和累计识别条数/字数。清空后找不回来。",
+            ),
+        };
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::new("bbvoxi_perf_clear_confirm")).show(ctx, |ui| {
+            ui.set_width(330.0);
+            ui.label(heading(title).color(p.text));
+            ui.add_space(6.0);
+            ui.label(body(desc).color(p.muted));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ghost_button(ui, p, "取消").clicked() {
+                    choice = Some(Choice::Cancel);
+                }
+                if soft_danger_button(ui, p, "全部清除", 84.0, 32.0, true).clicked() {
+                    choice = Some(Choice::Clear);
+                }
+            });
+        });
+        // 点背后空白 / 按 Esc = 取消
+        if modal.should_close() && choice.is_none() {
+            choice = Some(Choice::Cancel);
+        }
+        match choice {
+            Some(Choice::Clear) => {
+                self.perf_clear_confirm = None;
+                match kind {
+                    PerfClearKind::Usage => match self.shared.perf().clear_usage() {
+                        Ok(()) => {
+                            self.perf_price_inputs.clear();
+                            self.shared.repaint();
+                            self.set_status(true, "已清空服务商使用时长与费用估算数据");
+                        }
+                        Err(e) => {
+                            self.set_status(false, format!("清空使用统计失败，原数据仍在：{e}"))
+                        }
+                    },
+                    PerfClearKind::Performance => match self.shared.perf().clear_performance() {
+                        Ok(()) => {
+                            self.shared.repaint();
+                            self.set_status(true, "已清空语音识别性能数据");
+                        }
+                        Err(e) => {
+                            self.set_status(false, format!("清空识别性能失败，原数据仍在：{e}"))
+                        }
+                    },
+                }
+            }
+            Some(Choice::Cancel) => self.perf_clear_confirm = None,
+            None => {}
+        }
+    }
+
+    /// 系统设置页：三张独立卡片——「录音悬浮条」「快捷键与设备」「启动与外观」。
     /// 模型专属的识别设置统一放在「识别选项」页里按当前服务商显示。
     fn general_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         card(p, ui, |ui, p| {
@@ -1963,14 +2045,18 @@ impl SettingsApp {
         let filtered = perf::filter_models(&stats.models, self.perf_provider);
         let summary = perf::summarize(&filtered);
         let range = self.perf_range;
+        let mut clear_clicked = false;
 
         card(p, ui, |ui, p| {
-            card_header(
+            if perf_card_header_action(
                 ui,
                 p,
                 "服务商使用时长与费用估算",
-                "按「服务商 + 模型」统计提交给语音服务的音频时长",
-            );
+                "按「服务商 + 模型」统计提交给语音服务的音频时长、识别条数与字数",
+                "全部清除",
+            ) {
+                clear_clicked = true;
+            }
 
             // 「服务商」下拉 + 时间范围四选一（日/周/月/全部），同一行排布
             let mut current = self.perf_provider;
@@ -2016,6 +2102,9 @@ impl SettingsApp {
         });
 
         // 卡片外统一处理本帧操作
+        if clear_clicked {
+            self.perf_clear_confirm = Some(PerfClearKind::Usage);
+        }
         if let Some(next) = provider_changed {
             self.perf_provider = next;
         }
@@ -2057,9 +2146,12 @@ impl SettingsApp {
                 pr.short_label()
             ),
         };
+        let mut clear_clicked = false;
 
         card(p, ui, |ui, p| {
-            card_header(ui, p, "语音识别性能", &scope_hint);
+            if perf_card_header_action(ui, p, "语音识别性能", &scope_hint, "全部清除") {
+                clear_clicked = true;
+            }
             let mut current = selected;
             let mut range_now = range;
             perf_scope_row(ui, p, "perf_recog_provider", &mut current, &mut range_now);
@@ -2092,6 +2184,9 @@ impl SettingsApp {
             );
         });
 
+        if clear_clicked {
+            self.perf_clear_confirm = Some(PerfClearKind::Performance);
+        }
         if let Some(next) = provider_changed {
             self.perf_recog_provider = Some(next);
         }
@@ -2319,24 +2414,6 @@ impl SettingsApp {
             sep(ui, p);
             ui.label(bold_body("本机设备").color(p.text));
             ui.add_space(2.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(small("设备名称：").color(p.muted));
-                ui.label(body(&snap.local_name).color(p.text));
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label(small("本机设备 ID：").color(p.muted));
-                match &snap.local_did {
-                    Some(did) => {
-                        ui.label(RichText::new(did).monospace().size(12.5).color(p.text));
-                    }
-                    None => {
-                        wrap_label(
-                            ui,
-                            small("尚未生成（启用、配对或打开本页时自动生成）").color(p.muted),
-                        );
-                    }
-                }
-            });
             let headline = snap.headline(now);
             let status_color = if headline.contains("失败")
                 || headline.contains("不可用")
@@ -2350,25 +2427,50 @@ impl SettingsApp {
             } else {
                 p.accent
             };
-            ui.horizontal_wrapped(|ui| {
-                ui.label(small("同步状态：").color(p.muted));
-                ui.label(bold_body(headline).color(status_color));
-            });
-            let listen_text = if snap.listening {
+            let local_id_short = snap.local_did.as_deref().map(short_peer_id);
+            let (local_id_text, local_id_color, local_id_tip) = match &snap.local_did {
+                Some(did) => (
+                    local_id_short.as_deref().unwrap_or(did.as_str()),
+                    p.text,
+                    did.as_str(),
+                ),
+                None => ("尚未生成", p.muted, "启用、配对或打开本页时自动生成"),
+            };
+            let (listen_text, listen_tip) = if snap.listening {
                 match snap.local_port {
-                    Some(port) => format!("正在监听 TCP {port}（局域网自动发现已开启）"),
-                    None => "正在监听".to_string(),
+                    Some(port) => (
+                        format!("监听 TCP {port}"),
+                        "正在监听 TCP（局域网自动发现已开启）".to_string(),
+                    ),
+                    None => ("正在监听".to_string(), "正在监听局域网自动发现".to_string()),
                 }
             } else if matches!(snap.phase, SyncPhase::Unpaired) {
-                "未监听（还没有已配对设备）".to_string()
+                (
+                    "未监听".to_string(),
+                    "还没有已配对设备，不启动监听".to_string(),
+                )
             } else if matches!(snap.phase, SyncPhase::Disabled) {
-                "未监听（同步总开关未启用）".to_string()
+                ("未监听".to_string(), "同步总开关未启用".to_string())
             } else {
-                "未监听".to_string()
+                ("未监听".to_string(), String::new())
             };
-            ui.horizontal_wrapped(|ui| {
-                ui.label(small("监听状态：").color(p.muted));
-                ui.label(small(listen_text).color(p.text));
+            // 设备名称 + 本机设备 ID、同步状态 + 监听状态：各自合并成等宽两列的一行
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                kv_pair_row(
+                    ui,
+                    p,
+                    "p2p_local",
+                    ("设备名称：", &snap.local_name, p.text, ""),
+                    ("本机设备 ID：", local_id_text, local_id_color, local_id_tip),
+                );
+                kv_pair_row(
+                    ui,
+                    p,
+                    "p2p_sync",
+                    ("同步状态：", &headline, status_color, ""),
+                    ("监听状态：", &listen_text, p.text, &listen_tip),
+                );
             });
             if let Some(err) = &snap.last_error {
                 wrap_label(ui, small(format!("最近错误：{err}")).color(p.danger));
@@ -2390,80 +2492,104 @@ impl SettingsApp {
             }
             ui.add_space(4.0);
 
-            // 配对方式 A：Windows 显示配对码
-            if let Some(display) = &snap.pairing.display {
-                let remaining = display.remaining_secs(now);
-                wrap_label(
-                    ui,
-                    small("在手机 XIME「设备互联」里输入这组配对码：").color(p.muted),
-                );
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(&display.code)
-                        .font(bold_font(30.0))
-                        .color(p.accent),
-                );
-                if remaining > 0 {
-                    wrap_label(
-                        ui,
-                        small(format!(
-                            "剩余有效时间：{remaining} 秒（监听端口 {}）",
-                            display.port
-                        ))
-                        .color(p.warn),
-                    );
-                } else {
-                    ui.label(small("配对码已过期，请重新生成").color(p.danger));
-                }
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    if secondary_button(ui, p, "重新生成配对码", 112.0, FORM_CTRL_H).clicked()
-                    {
-                        action = Some(P2pAction::StartDisplay);
-                    }
-                    if secondary_button(ui, p, "取消等待", 84.0, FORM_CTRL_H).clicked() {
-                        action = Some(P2pAction::CancelDisplay);
-                    }
-                });
-            } else {
-                ui.horizontal(|ui| {
-                    if primary_button(ui, p, "生成配对码", 112.0, FORM_CTRL_H).clicked() {
-                        action = Some(P2pAction::StartDisplay);
-                    }
-                    ui.label(small("60 秒内有效，手机输入即可配对").color(p.muted));
-                });
-            }
-
-            sep_tight(ui, p);
-
-            // 配对方式 B：Windows 输入手机显示的配对码
-            ui.label(bold_body("在这台电脑输入手机显示的配对码").color(p.text));
-            ui.add_space(2.0);
-            if snap.pairing.joining {
-                ui.horizontal(|ui| {
-                    ui.label(small("正在查找设备并等待认证…").color(p.accent));
-                    if secondary_button(ui, p, "取消等待", 84.0, FORM_CTRL_H).clicked() {
-                        action = Some(P2pAction::CancelJoin);
-                    }
-                });
-                ui.add_space(2.0);
-            }
-            ui.horizontal(|ui| {
-                field_edit(ui, &mut self.p2p_code_input, false, 150.0);
-                if !snap.pairing.joining
-                    && primary_button(ui, p, "配对", 72.0, FORM_CTRL_H).clicked()
-                {
-                    match clipboard_sync::normalize_code_input(&self.p2p_code_input) {
-                        Ok(code) => {
-                            self.p2p_error = None;
-                            action = Some(P2pAction::StartJoin(code));
+            // 配对区排成等宽两列：左「电脑生成配对码」、右「输入手机显示的配对码」，
+            // 顶部对齐、各自压缩在一小块里，比原来上下两块更紧凑直观。
+            let col_gap = 16.0_f32;
+            let col_w = ((ui.available_width() - col_gap) * 0.5).max(120.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                // 左列：Windows 显示配对码（手机端输入）
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.set_width(col_w);
+                    ui.label(bold_small("电脑生成配对码").color(p.text));
+                    if let Some(display) = &snap.pairing.display {
+                        let remaining = display.remaining_secs(now);
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(&display.code)
+                                .font(bold_font(26.0))
+                                .color(p.accent),
+                        );
+                        if remaining > 0 {
+                            ui.label(
+                                small(format!("剩余 {remaining} 秒 · 端口 {}", display.port))
+                                    .color(p.warn),
+                            );
+                        } else {
+                            ui.label(small("配对码已过期，请重新生成").color(p.danger));
                         }
-                        Err(e) => self.p2p_error = Some(e.to_string()),
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if secondary_button(ui, p, "重新生成配对码", 112.0, FORM_CTRL_H)
+                                .clicked()
+                            {
+                                action = Some(P2pAction::StartDisplay);
+                            }
+                            if secondary_button(ui, p, "取消等待", 84.0, FORM_CTRL_H).clicked()
+                            {
+                                action = Some(P2pAction::CancelDisplay);
+                            }
+                        });
+                    } else {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if primary_button(ui, p, "生成配对码", 112.0, FORM_CTRL_H).clicked()
+                            {
+                                action = Some(P2pAction::StartDisplay);
+                            }
+                            ui.label(small("60 秒内有效").color(p.muted));
+                        });
+                        ui.add_space(2.0);
+                        wrap_label(
+                            ui,
+                            small("在手机 XIME「设备互联」里输入这组码即可配对").color(p.muted),
+                        );
                     }
-                }
-                ui.label(small("例如 482 719").color(p.muted));
+                });
+                ui.add_space(col_gap);
+                // 右列：Windows 输入手机显示的配对码
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.set_width(col_w);
+                    ui.label(bold_small("输入手机显示的配对码").color(p.text));
+                    ui.add_space(4.0);
+                    if snap.pairing.joining {
+                        wrap_label(ui, small("正在查找设备并等待认证…").color(p.accent));
+                        ui.add_space(4.0);
+                        if secondary_button(ui, p, "取消等待", 84.0, FORM_CTRL_H).clicked() {
+                            action = Some(P2pAction::CancelJoin);
+                        }
+                    } else {
+                        ui.horizontal(|ui| {
+                            let field_w = (col_w - 72.0 - 8.0).max(80.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.p2p_code_input)
+                                    .hint_text("例如 482 719")
+                                    .desired_width(field_w)
+                                    .min_size(egui::vec2(field_w, FORM_CTRL_H))
+                                    .margin(Margin::symmetric(10, 7)),
+                            );
+                            if primary_button(ui, p, "配对", 72.0, FORM_CTRL_H).clicked() {
+                                match clipboard_sync::normalize_code_input(&self.p2p_code_input) {
+                                    Ok(code) => {
+                                        self.p2p_error = None;
+                                        action = Some(P2pAction::StartJoin(code));
+                                    }
+                                    Err(e) => self.p2p_error = Some(e.to_string()),
+                                }
+                            }
+                        });
+                        ui.add_space(2.0);
+                        wrap_label(
+                            ui,
+                            small("手机端生成配对码后，在这里输入即可").color(p.muted),
+                        );
+                    }
+                });
             });
             if let Some(err) = &self.p2p_error {
+                ui.add_space(2.0);
                 wrap_label(ui, small(err).color(p.danger));
             }
 
@@ -2471,57 +2597,171 @@ impl SettingsApp {
 
             // 已配对设备
             ui.label(bold_body(format!("已配对设备（{}）", snap.peers.len())).color(p.text));
+            ui.add_space(2.0);
             if snap.peers.is_empty() {
                 wrap_label(
                     ui,
                     small("还没有已配对设备：任一端生成配对码、另一端输入即可。").color(p.muted),
                 );
             } else {
-                for peer in &snap.peers {
-                    ui.push_id(("p2p_peer", &peer.did), |ui| {
-                        ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.set_min_width((ui.available_width() - 90.0).max(120.0));
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(bold_body(&peer.name).color(p.text));
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    for peer in &snap.peers {
+                        ui.push_id(("p2p_peer", &peer.did), |ui| {
+                            egui::Frame::new()
+                                .fill(p.field)
+                                .stroke(Stroke::new(1.0, p.border))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 2.0;
                                     let (state_text, state_color) = match peer.state {
                                         PeerConnectivity::Online => ("在线", p.ok),
                                         PeerConnectivity::Nearby => ("附近（未直连）", p.warn),
                                         PeerConnectivity::Offline => ("离线", p.muted),
                                     };
-                                    ui.label(small(state_text).color(state_color));
+                                    let confirm = self.p2p_remove_confirm.as_deref()
+                                        == Some(peer.did.as_str());
+                                    let total = ui.available_width().max(120.0);
+                                    let action_w = if confirm { 136.0 } else { 76.0 };
+                                    let left_w = (total - action_w - 10.0).max(80.0);
+                                    let row_h = 30.0;
+                                    let (row_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(total, row_h),
+                                        egui::Sense::hover(),
+                                    );
+                                    let painter = ui.painter().clone();
+                                    let cy = row_rect.center().y;
+                                    painter.circle_filled(
+                                        egui::pos2(row_rect.left() + 4.0, cy),
+                                        3.5,
+                                        state_color,
+                                    );
+                                    let name_x = row_rect.left() + 13.0;
+                                    let g_name = perf_elide(
+                                        &painter,
+                                        &peer.name,
+                                        bold_font(13.0),
+                                        p.text,
+                                        (left_w - 56.0).max(40.0),
+                                    );
+                                    painter.galley(
+                                        egui::pos2(name_x, cy - g_name.size().y / 2.0),
+                                        g_name.clone(),
+                                        p.text,
+                                    );
+                                    if g_name.elided {
+                                        let r = egui::Rect::from_min_size(
+                                            egui::pos2(name_x, row_rect.top()),
+                                            egui::vec2(g_name.size().x.max(20.0), row_h),
+                                        );
+                                        ui.interact(
+                                            r,
+                                            ui.id().with("peer_name"),
+                                            egui::Sense::hover(),
+                                        )
+                                        .on_hover_text(&peer.name);
+                                    }
+                                    let state_x = name_x + g_name.size().x + 8.0;
+                                    let g_state = perf_elide(
+                                        &painter,
+                                        state_text,
+                                        egui::FontId::proportional(11.5),
+                                        state_color,
+                                        (row_rect.left() + 13.0 + left_w - state_x).max(20.0),
+                                    );
+                                    painter.galley(
+                                        egui::pos2(state_x, cy - g_state.size().y / 2.0),
+                                        g_state.clone(),
+                                        state_color,
+                                    );
+                                    if g_state.elided {
+                                        let r = egui::Rect::from_min_size(
+                                            egui::pos2(state_x, row_rect.top()),
+                                            egui::vec2(g_state.size().x.max(16.0), row_h),
+                                        );
+                                        ui.interact(
+                                            r,
+                                            ui.id().with("peer_state"),
+                                            egui::Sense::hover(),
+                                        )
+                                        .on_hover_text(state_text);
+                                    }
+                                    // 右侧按钮区贴齐卡片右边：确认时原地展开「确认解除 / 取消」
+                                    let btn_h = 28.0;
+                                    let btn_rect = egui::Rect::from_min_size(
+                                        egui::pos2(row_rect.right() - action_w, cy - btn_h / 2.0),
+                                        egui::vec2(action_w, btn_h),
+                                    );
+                                    let mut child = ui.new_child(
+                                        egui::UiBuilder::new().max_rect(btn_rect).layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                        ),
+                                    );
+                                    child.spacing_mut().item_spacing.x = 8.0;
+                                    child.spacing_mut().interact_size.y = btn_h;
+                                    if confirm {
+                                        if secondary_button(&mut child, p, "确认解除", 76.0, btn_h)
+                                            .clicked()
+                                        {
+                                            self.p2p_remove_confirm = None;
+                                            action = Some(P2pAction::RemovePeer(peer.did.clone()));
+                                        }
+                                        if secondary_button(&mut child, p, "取消", 52.0, btn_h)
+                                            .clicked()
+                                        {
+                                            self.p2p_remove_confirm = None;
+                                        }
+                                    } else if secondary_button(
+                                        &mut child,
+                                        p,
+                                        "解除配对",
+                                        76.0,
+                                        btn_h,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.p2p_remove_confirm = Some(peer.did.clone());
+                                    }
+
+                                    // 第二行：设备 ID / 最近连接 / 最近地址（单行截断，悬停看全文）
+                                    let mut detail = format!(
+                                        "设备 ID：{} ｜ 最近连接：{}",
+                                        short_peer_id(&peer.did),
+                                        format_last_seen(peer.last_seen, unix_now)
+                                    );
+                                    if let Some(addr) = &peer.last_addr {
+                                        detail.push_str(&format!(" ｜ 最近地址：{addr}"));
+                                    }
+                                    let g_detail = perf_elide(
+                                        &painter,
+                                        &detail,
+                                        egui::FontId::proportional(11.5),
+                                        p.muted,
+                                        total,
+                                    );
+                                    let (drect, _) = ui.allocate_exact_size(
+                                        egui::vec2(total, g_detail.size().y),
+                                        egui::Sense::hover(),
+                                    );
+                                    painter.galley(
+                                        egui::pos2(drect.left(), drect.top()),
+                                        g_detail.clone(),
+                                        p.muted,
+                                    );
+                                    if g_detail.elided {
+                                        ui.interact(
+                                            drect,
+                                            ui.id().with("peer_detail"),
+                                            egui::Sense::hover(),
+                                        )
+                                        .on_hover_text(&detail);
+                                    }
                                 });
-                                ui.label(
-                                    small(format!("设备 ID：{}", short_peer_id(&peer.did)))
-                                        .monospace()
-                                        .color(p.muted),
-                                );
-                                let mut recent = format!(
-                                    "最近连接状态：{}",
-                                    format_last_seen(peer.last_seen, unix_now)
-                                );
-                                if let Some(addr) = &peer.last_addr {
-                                    recent.push_str(&format!(" ｜ 最近地址：{addr}"));
-                                }
-                                wrap_label(ui, small(recent).color(p.muted));
-                            });
-                            if self.p2p_remove_confirm.as_deref() == Some(peer.did.as_str()) {
-                                if secondary_button(ui, p, "确认解除", 76.0, 28.0).clicked() {
-                                    self.p2p_remove_confirm = None;
-                                    action = Some(P2pAction::RemovePeer(peer.did.clone()));
-                                }
-                                if secondary_button(ui, p, "取消", 52.0, 28.0).clicked() {
-                                    self.p2p_remove_confirm = None;
-                                }
-                            } else if secondary_button(ui, p, "解除配对", 76.0, 28.0).clicked()
-                            {
-                                self.p2p_remove_confirm = Some(peer.did.clone());
-                            }
                         });
-                        sep_tight(ui, p);
-                    });
-                }
+                    }
+                });
             }
             wrap_label(
                 ui,
@@ -2746,27 +2986,31 @@ impl SettingsApp {
                     _ => p.accent,
                 }
             };
-            ui.horizontal_wrapped(|ui| {
-                ui.label(small("连接状态：").color(p.muted));
-                ui.label(bold_body(headline).color(status_color));
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label(small("最近同步时间：").color(p.muted));
-                ui.label(body(snap.last_sync_time.as_deref().unwrap_or("尚未同步")).color(p.text));
-            });
             let (result_text, result_color) = match (&snap.last_sync_result, snap.last_sync_ok) {
                 (Some(t), Some(true)) => (t.as_str(), p.ok),
                 (Some(t), Some(false)) => (t.as_str(), p.danger),
                 (Some(t), None) => (t.as_str(), p.text),
                 (None, _) => ("—", p.muted),
             };
-            ui.horizontal_wrapped(|ui| {
-                ui.label(small("最近同步结果：").color(p.muted));
-                ui.label(body(result_text).color(result_color));
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label(small("最近同步内容：").color(p.muted));
-                ui.label(body(snap.last_content.map(|k| k.label()).unwrap_or("—")).color(p.text));
+            let last_time = snap.last_sync_time.as_deref().unwrap_or("尚未同步");
+            let last_content = snap.last_content.map(|k| k.label()).unwrap_or("—");
+            // 连接状态 + 最近同步时间、最近同步结果 + 最近同步内容：各自合并成等宽两列的一行
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                kv_pair_row(
+                    ui,
+                    p,
+                    "dav_sync_1",
+                    ("连接状态：", &headline, status_color, ""),
+                    ("最近同步时间：", last_time, p.text, ""),
+                );
+                kv_pair_row(
+                    ui,
+                    p,
+                    "dav_sync_2",
+                    ("最近同步结果：", result_text, result_color, ""),
+                    ("最近同步内容：", last_content, p.text, ""),
+                );
             });
             if let Some(err) = &snap.upload_error {
                 wrap_label(ui, small(format!("上传失败：{err}")).color(p.danger));
@@ -2973,7 +3217,7 @@ impl SettingsApp {
         }
     }
 
-    /// 悬浮条设置区（在「通用设置」页第一张卡片里）：
+    /// 悬浮条设置区（在「系统设置」页第一张卡片里）：
     /// 显示开关、大小三档、锁定（鼠标穿透）、恢复默认位置。
     fn overlay_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let shown_before = self.edit.options.show_recording_pill;
@@ -3945,7 +4189,11 @@ impl SettingsApp {
     fn sync_to_shared(&self) {
         // 锁中毒也把数据取回来继续写，不能静默跳过导致会话线程一直用旧配置
         let mut guard = self.shared_cfg.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = self.edit.clone();
+        // 会话线程读的这份配置必须已经去掉首尾空白（与点「保存」同一套口径）：
+        // 否则点「测试识别」时会拿着带空格/换行的密钥或地址去建连，保存后却正常。
+        let mut next = self.edit.clone();
+        next.trim_text_fields();
+        *guard = next;
     }
 
     fn begin_capture(&mut self, ctx: &egui::Context) {
@@ -4573,26 +4821,11 @@ fn push_to_end(ui: &mut egui::Ui, width: f32) {
     ui.add_space(pad);
 }
 
-// —— 顶部右上角的使用统计 ——
+// —— 顶部状态胶囊 ——
 
-/// 累计毫秒 → 显示的分钟数：按整分钟向下取整（不足 1 分钟显示 0min，和参考图一致）
-fn stats_minutes(total_ms: u64) -> u64 {
-    total_ms / 60_000
-}
-
-/// 统计胶囊的三组展示内容：(标签, 数值)
-fn stats_items(summary: (u64, u64, u64)) -> [(&'static str, String); 3] {
-    let (total_ms, count, chars) = summary;
-    [
-        ("时长", format!("{}min", stats_minutes(total_ms))),
-        ("条数", count.to_string()),
-        ("识别", chars.to_string()),
-    ]
-}
-
-/// 顶部统计胶囊与状态胶囊的统一高度（比旧版高 10px，字号同步放大）
+/// 状态胶囊的统一高度（与原先统计胶囊同高）
 const PILL_H: f32 = 32.0;
-/// 两个胶囊共用的圆角（正好是高度的一半，呈标准药丸形）
+/// 状态胶囊的圆角（正好是高度的一半，呈标准药丸形）
 const PILL_RADIUS: u8 = 16;
 /// 头部各控件之间的横向间距（比原来更舒展）
 const HEADER_GAP: f32 = 10.0;
@@ -4605,115 +4838,14 @@ fn measure_font(painter: &egui::Painter, text: &str, font: &egui::FontId) -> f32
         .x
 }
 
-// —— 统计胶囊的排版常量 ——
-// 结构：时长 0min ｜ 条数 9 ｜ 识别 144（纯文字 + 细竖线分隔，不再用彩色圆徽章）
-const STATS_PAD_X: f32 = 13.0;
-const STATS_GROUP_GAP: f32 = 5.0;
-const STATS_SEP_GAP: f32 = 7.0;
-const STATS_SEP_W: f32 = 1.0;
-const STATS_LABEL_SIZE: f32 = 12.0;
-const STATS_VALUE_SIZE: f32 = 13.5;
 /// 状态胶囊的排版常量
 const STATUS_PAD_X: f32 = 12.0;
 const STATUS_DOT_D: f32 = 8.0;
 const STATUS_DOT_GAP: f32 = 7.0;
 const STATUS_FONT_SIZE: f32 = 13.0;
 
-fn stats_label_font() -> egui::FontId {
-    egui::FontId::proportional(STATS_LABEL_SIZE)
-}
-fn stats_value_font() -> egui::FontId {
-    bold_font(STATS_VALUE_SIZE)
-}
 fn status_label_font() -> egui::FontId {
     bold_font(STATUS_FONT_SIZE)
-}
-
-/// 统计胶囊的宽度（和下面的绘制共用同一套数字，保证分毫不差）
-fn stats_pill_width(ui: &egui::Ui, items: &[(&'static str, String); 3]) -> f32 {
-    let painter = ui.painter();
-    let label_font = stats_label_font();
-    let value_font = stats_value_font();
-    let group_w = |label: &str, value: &str| {
-        measure_font(painter, label, &label_font)
-            + STATS_GROUP_GAP
-            + measure_font(painter, value, &value_font)
-    };
-    let mut w = STATS_PAD_X * 2.0;
-    w += group_w(items[0].0, &items[0].1);
-    w += STATS_SEP_GAP * 2.0 + STATS_SEP_W;
-    w += group_w(items[1].0, &items[1].1);
-    w += STATS_SEP_GAP * 2.0 + STATS_SEP_W;
-    w += group_w(items[2].0, &items[2].1);
-    w
-}
-
-/// 画一段「灰色小标签 + 加粗深色数值」，推进右边界
-fn paint_metric(
-    painter: &egui::Painter,
-    p: &Palette,
-    x: &mut f32,
-    cy: f32,
-    label: &str,
-    value: &str,
-) {
-    let label_g = painter.layout_no_wrap(label.to_owned(), stats_label_font(), p.muted);
-    let lw = label_g.size().x;
-    painter.galley(
-        egui::pos2(*x, cy - label_g.size().y / 2.0),
-        label_g,
-        p.muted,
-    );
-    *x += lw + STATS_GROUP_GAP;
-    let value_g = painter.layout_no_wrap(value.to_owned(), stats_value_font(), p.text);
-    let vw = value_g.size().x;
-    painter.galley(egui::pos2(*x, cy - value_g.size().y / 2.0), value_g, p.text);
-    *x += vw;
-}
-
-/// 画统计数值之间的 1px 细竖线（中性边框色，不再混主色）
-fn paint_metric_sep(painter: &egui::Painter, p: &Palette, x: f32, cy: f32) {
-    let sx = x + STATS_SEP_GAP + STATS_SEP_W / 2.0;
-    painter.line_segment(
-        [egui::pos2(sx, cy - 7.0), egui::pos2(sx, cy + 7.0)],
-        Stroke::new(STATS_SEP_W, p.border),
-    );
-}
-
-/// 右上角的统计胶囊：「时长 0min ｜ 条数 9 ｜ 识别 144」。
-///
-/// 为什么自己用 painter 画而不是套 Frame + 横向布局：它要和状态胶囊一起
-/// 靠 `push_to_end` 推到行尾，宽度必须提前算准；自己量、自己画，宽度公式
-/// 和 `stats_pill_width` 完全一致，不会把面板撑宽。
-fn stats_pill(
-    ui: &mut egui::Ui,
-    p: &Palette,
-    items: &[(&'static str, String); 3],
-) -> egui::Response {
-    let painter = ui.painter().clone();
-    let w = stats_pill_width(ui, items);
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, PILL_H), egui::Sense::hover());
-    painter.rect_filled(rect, CornerRadius::same(PILL_RADIUS), p.card);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(PILL_RADIUS),
-        Stroke::new(1.0, p.border),
-        egui::StrokeKind::Inside,
-    );
-    let cy = rect.center().y;
-    let mut x = rect.left() + STATS_PAD_X;
-
-    paint_metric(&painter, p, &mut x, cy, items[0].0, &items[0].1);
-    paint_metric_sep(&painter, p, x, cy);
-    x += STATS_SEP_GAP * 2.0 + STATS_SEP_W;
-    paint_metric(&painter, p, &mut x, cy, items[1].0, &items[1].1);
-    paint_metric_sep(&painter, p, x, cy);
-    x += STATS_SEP_GAP * 2.0 + STATS_SEP_W;
-    paint_metric(&painter, p, &mut x, cy, items[2].0, &items[2].1);
-
-    resp.on_hover_text(
-        "累计使用语音时长（按整分钟向下取整）｜识别条数｜识别字数（保存在本机，重启不清零）",
-    )
 }
 
 /// 状态胶囊的宽度（和绘制共用同一套数字）
@@ -5521,6 +5653,59 @@ fn perf_elide(
     painter.layout_job(job)
 }
 
+/// 性能统计卡片专用标题：左侧标题 + 描述（自动换行），右上角放「全部清除」按钮，
+/// 按钮正好位于下方时间范围控件「全部」的上方。返回是否点了「全部清除」。
+fn perf_card_header_action(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    title: &str,
+    desc: &str,
+    btn_text: &str,
+) -> bool {
+    let total = ui.available_width().max(120.0);
+    let btn_w = 80.0_f32;
+    let btn_h = 26.0_f32;
+    let gap = 10.0_f32;
+    let text_w = (total - btn_w - gap).max(120.0);
+    let painter = ui.painter().clone();
+    let title_g = painter.layout_no_wrap(title.to_owned(), bold_font(15.0), p.text);
+    let title_h = title_g.size().y;
+    let desc_g = (!desc.is_empty()).then(|| {
+        painter.layout(
+            desc.to_owned(),
+            egui::FontId::proportional(11.5),
+            p.muted,
+            text_w,
+        )
+    });
+    let desc_h = desc_g.as_ref().map(|g| g.size().y + 2.0).unwrap_or(0.0);
+    let head_h = (title_h + desc_h).max(btn_h);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(total, head_h), egui::Sense::hover());
+    let painter = ui.painter().clone();
+    painter.galley(egui::pos2(rect.left(), rect.top()), title_g, p.text);
+    if let Some(g) = desc_g {
+        painter.galley(
+            egui::pos2(rect.left(), rect.top() + title_h + 2.0),
+            g,
+            p.muted,
+        );
+    }
+    let btn_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - btn_w, rect.top() + (head_h - btn_h) / 2.0),
+        egui::vec2(btn_w, btn_h),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(btn_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    let resp = soft_danger_button(&mut child, p, btn_text, btn_w, btn_h, true);
+    let clicked = resp.clicked();
+    let _ = resp.on_hover_text("只清空本卡片的数据（会先弹确认框，确认后才清除）");
+    ui.add_space(4.0);
+    clicked
+}
+
 /// 一张信息卡片格子的内容：标题 / 数值 / 底部说明（汇总卡无说明）、数值颜色
 struct PerfInfoCell<'a> {
     title: &'a str,
@@ -5609,7 +5794,7 @@ fn perf_info_grid(
     }
 }
 
-/// 服务商统计区顶部的四项汇总：总时长 / 已设价模型数 / 预估费用 / 未设价模型数。
+/// 服务商统计区顶部的四项汇总：总时长 / 累计识别条数 / 累计识别字数 / 预估费用。
 /// 第一格标题跟着所选时间范围变（近 24 小时 / 近 7 天 / 近 30 天 / 总累计）。
 fn perf_summary_row(ui: &mut egui::Ui, p: &Palette, range: TimeRange, s: &perf::UsageSummary) {
     let cost_text = if !s.has_models() || s.no_price_at_all() {
@@ -5625,17 +5810,26 @@ fn perf_summary_row(ui: &mut egui::Ui, p: &Palette, range: TimeRange, s: &perf::
     } else {
         p.accent
     };
+    let duration_text = perf::format_audio_duration(s.total_audio_ms);
+    let messages_text = s.total_messages.to_string();
+    let chars_text = s.total_chars.to_string();
     let items = [
         PerfInfoCell {
             title: range.total_label(),
-            value: &perf::format_audio_duration(s.total_audio_ms),
-            hint: "",
+            value: &duration_text,
+            hint: "按实际提交给语音服务的音频时长累计",
             value_color: p.text,
         },
         PerfInfoCell {
-            title: "已设单价模型",
-            value: &format!("{} 个", s.priced_models),
-            hint: "",
+            title: "累计识别条数",
+            value: &messages_text,
+            hint: "成功 + 失败都计入；按 Esc 取消不计",
+            value_color: p.text,
+        },
+        PerfInfoCell {
+            title: "累计识别字数",
+            value: &chars_text,
+            hint: "只累计成功识别出的字数",
             value_color: p.text,
         },
         PerfInfoCell {
@@ -5647,18 +5841,8 @@ fn perf_summary_row(ui: &mut egui::Ui, p: &Palette, range: TimeRange, s: &perf::
                 "预估费用"
             },
             value: &cost_text,
-            hint: "",
+            hint: "按已填写的每小时单价估算",
             value_color: cost_color,
-        },
-        PerfInfoCell {
-            title: "未设单价模型",
-            value: &format!("{} 个", s.unpriced_models),
-            hint: "",
-            value_color: if s.unpriced_models > 0 {
-                p.warn
-            } else {
-                p.muted
-            },
         },
     ];
     perf_info_grid(ui, p, "perf_summary", 4, 54.0, &items);
@@ -5958,6 +6142,62 @@ fn perf_scope_row(
         |r| r.label(),
         true,
     );
+}
+
+/// 紧凑两列信息行的标签列固定宽度：同一列里每个值的左边缘严格对齐
+const KV_PAIR_LABEL_W: f32 = 92.0;
+/// 两列信息行的列间距
+const KV_PAIR_GAP: f32 = 16.0;
+
+/// 紧凑两列信息行：左右各一组「标签：值」，每列等宽、标签列固定宽、值过长自动截断
+/// （截断或带完整提示时悬停可看全文）。设备互联页用它把多行信息合并成一行。
+#[allow(clippy::type_complexity)]
+fn kv_pair_row(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    salt: &str,
+    left: (&str, &str, Color32, &str),
+    right: (&str, &str, Color32, &str),
+) {
+    let total = ui.available_width().max(120.0);
+    let col_w = ((total - KV_PAIR_GAP) * 0.5).max(80.0);
+    let label_font = egui::FontId::proportional(12.5);
+    let value_font = egui::FontId::proportional(13.0);
+    let row_h = 22.0_f32;
+    let (row_rect, _) = ui.allocate_exact_size(egui::vec2(total, row_h), egui::Sense::hover());
+    let painter = ui.painter().clone();
+    let cy = row_rect.center().y;
+    for (idx, (label, value, color, tip)) in [left, right].into_iter().enumerate() {
+        let col_x = row_rect.left() + idx as f32 * (col_w + KV_PAIR_GAP);
+        let label_g = painter.layout_no_wrap(label.to_owned(), label_font.clone(), p.muted);
+        painter.galley(
+            egui::pos2(col_x, cy - label_g.size().y / 2.0),
+            label_g,
+            p.muted,
+        );
+        let shown = if value.is_empty() { "—" } else { value };
+        let val_color = if value.is_empty() { p.muted } else { color };
+        let val_max = (col_w - KV_PAIR_LABEL_W - 4.0).max(20.0);
+        let g_val = perf_elide(&painter, shown, value_font.clone(), val_color, val_max);
+        painter.galley(
+            egui::pos2(col_x + KV_PAIR_LABEL_W + 4.0, cy - g_val.size().y / 2.0),
+            g_val.clone(),
+            val_color,
+        );
+        if g_val.elided || (!tip.is_empty() && tip != shown) {
+            let full = if tip.is_empty() { shown } else { tip };
+            let r = egui::Rect::from_min_size(
+                egui::pos2(col_x, row_rect.top()),
+                egui::vec2(col_w, row_h),
+            );
+            ui.interact(
+                r,
+                ui.id().with(("kv_pair", salt, idx)),
+                egui::Sense::hover(),
+            )
+            .on_hover_text(full);
+        }
+    }
 }
 
 /// 一行「标签 | 值」：固定坐标手绘，标签与值同一字体同一垂直中线，严格水平对齐。
@@ -7180,7 +7420,7 @@ mod layout {
     /// 底部区域（按需出现的极窄状态行 + 按钮行）占窗口最底下这一块，
     /// 量"内容总高"时整块排除
     const BOTTOM_RESERVED: f32 = 90.0;
-    /// 通用设置页高度预算（页面可滚动，只防无意撑高；第二步拆成三张带标题的卡片后放宽）
+    /// 系统设置页高度预算（页面可滚动，只防无意撑高；第二步拆成三张带标题的卡片后放宽）
     const GENERAL_MAX_H: f32 = 1200.0;
     /// 识别选项页如今拆成「通用识别 / 专属设置 / 配置备份」三张卡片；
     /// 页面本身可滚动，给一个比旧预算宽裕的上限，只防布局异常撑高。
@@ -7602,7 +7842,7 @@ mod layout {
     }
 
     /// 第二步版面：四页都要有对应的卡片标题，且按「卡片标题 → 卡片内容」从上往下排；
-    /// 页签文字必须显示为「通用设置」。
+    /// 页签文字必须显示为「系统设置」。
     #[test]
     fn pages_are_split_into_titled_cards() {
         let service = probe_tab(Config::default(), 580.0, 1500.0, |_| {}, Tab::Service);
@@ -7635,7 +7875,7 @@ mod layout {
         let startup = general.text_y("启动与外观").expect("缺少启动与外观卡片");
         assert!(
             overlay < devices && devices < startup,
-            "通用设置三张卡片要按顺序排"
+            "系统设置三张卡片要按顺序排"
         );
         let p2p = probe_tab(Config::default(), 580.0, 1500.0, |_| {}, Tab::P2P);
         let lan = p2p
@@ -7683,7 +7923,7 @@ mod layout {
     }
 
     /// 验收线 2：每个页签内容高度在合理预算内（窗口可滚动），
-    /// 并且每页拆成带标题的独立卡片：语音服务 3 / 识别选项 3 / 通用设置 3 / 设备互联 2。
+    /// 并且每页拆成带标题的独立卡片：语音服务 3 / 识别选项 3 / 系统设置 3 / 设备互联 2。
     #[test]
     fn content_is_compact() {
         for tab in Tab::ALL {
@@ -7705,7 +7945,7 @@ mod layout {
                 "{:?} 页内容总高 {h}px，超了（预算 {budget}px）",
                 tab
             );
-            // 每页按功能分组拆卡——语音服务/识别选项/通用设置各 3 张，设备互联 2 张，性能统计 4 张
+            // 每页按功能分组拆卡——语音服务/识别选项/系统设置各 3 张，设备互联 2 张，性能统计 4 张
             let expected_cards = match tab {
                 Tab::P2P => 2,
                 Tab::Perf => 4,
@@ -7873,12 +8113,17 @@ mod layout {
         assert_eq!(
             Tab::ALL.len(),
             5,
-            "页签应为语音服务/识别选项/通用设置/设备互联/性能统计五个"
+            "页签应为语音服务/识别选项/设备互联/性能统计/系统设置五个"
+        );
+        assert_eq!(
+            Tab::ALL.map(|t| t.label()),
+            ["语音服务", "识别选项", "设备互联", "性能统计", "系统设置"],
+            "「系统设置」必须排在最右边（第五个）"
         );
         assert_eq!(
             Tab::General.label(),
-            "通用设置",
-            "主人要求第三页签显示为「通用设置」"
+            "系统设置",
+            "页签已按主人要求改为「系统设置」"
         );
         assert!(
             Tab::ALL.contains(&Tab::Perf),
@@ -8034,7 +8279,7 @@ mod layout {
         }
     }
 
-    /// 悬浮条设置已并入「通用」页顶部：要有全部控制项，并且排在原通用设置（快捷键等）上面。
+    /// 悬浮条设置已并入「通用」页顶部：要有全部控制项，并且排在原系统设置（快捷键等）上面。
     #[test]
     fn general_page_exposes_overlay_controls_at_top() {
         let snap = probe_tab(Config::default(), 580.0, 1500.0, |_| {}, Tab::General);
@@ -8272,31 +8517,28 @@ mod layout {
         );
     }
 
-    /// 新胶囊要对齐：统计文字和状态文字在同一水平线上，统计胶囊高 32 且真的画出来了
+    /// 顶部栏统计胶囊已删除：只剩右上角状态胶囊，高度仍是 PILL_H 且真的画出来了
     #[test]
     fn header_pills_are_aligned_at_the_same_height() {
         let snap = probe(full_cfg(), 580.0, 1500.0, |_| {});
-        let stats = snap
-            .texts
-            .iter()
-            .find(|t| t.s == "时长" && t.y < 60.0)
-            .expect("统计胶囊缺少「时长」");
         let ready = snap
             .texts
             .iter()
             .find(|t| t.s == "就绪" && t.y < 60.0)
             .expect("状态胶囊缺少「就绪」");
         assert!(
-            (stats.y - ready.y).abs() < 3.0,
-            "统计文字与状态文字必须在同一水平线上：时长 y={:.1}，就绪 y={:.1}",
-            stats.y,
-            ready.y
+            !snap.texts.iter().any(|t| t.s == "时长" && t.y < 60.0),
+            "顶部栏统计胶囊已删除，不应再出现「时长」标签"
         );
         assert!(
-            snap.rects
-                .iter()
-                .any(|r| r.y < 60.0 && (r.h - PILL_H).abs() < 0.6 && r.w > 150.0),
-            "统计胶囊必须真的画出来了（高 {PILL_H}、宽大于 150）"
+            snap.rects.iter().any(|r| {
+                r.y < 60.0
+                    && (r.h - PILL_H).abs() < 0.6
+                    && (40.0..150.0).contains(&r.w)
+                    && ready.x >= r.x
+                    && ready.x <= r.x + r.w
+            }),
+            "状态胶囊必须真的画出来了（高 {PILL_H}，且包住「就绪」文字）"
         );
     }
 
@@ -8369,56 +8611,29 @@ mod layout {
         );
     }
 
-    /// 使用时长按整分钟向下取整：不足 1 分钟显示 0min（和参考图一致）
+    /// 顶部栏统计模块已删除：头部不再显示「时长/条数/识别」统计胶囊，
+    /// 只保留「就绪」状态胶囊；窄窗口下头部文字也不溢出。
     #[test]
-    fn stats_minutes_round_down_by_whole_minute() {
-        assert_eq!(stats_minutes(0), 0);
-        assert_eq!(stats_minutes(59_999), 0, "不足一分钟显示 0min");
-        assert_eq!(stats_minutes(60_000), 1);
-        assert_eq!(stats_minutes(125_999), 2, "按整分钟向下取整，不四舍五入");
-        assert_eq!(stats_minutes(6_000_000), 100);
-    }
-
-    /// 右上角统计胶囊必须显示三项数字，而且都在「就绪」胶囊的左边
-    #[test]
-    fn stats_pill_shows_three_numbers_left_of_status_pill() {
-        let snap = probe(full_cfg(), 580.0, 1500.0, |shared| {
-            shared.stats().record(Duration::from_secs(150), 12);
-            shared.stats().record(Duration::from_secs(210), 12);
-        });
-        // 总时长 360 秒 = 6min，2 条，24 字
-        let in_header = |text: &str| {
-            snap.texts
-                .iter()
-                .find(|t| t.y < 60.0 && t.s == text)
-                .unwrap_or_else(|| panic!("右上角缺少 {text:?}"))
-        };
-        let minutes = in_header("6min");
-        let count = in_header("2");
-        let chars = in_header("24");
-        let ready = in_header("就绪");
-        for (name, t) in [("时长", minutes), ("条数", count), ("字数", chars)] {
-            assert!(
-                t.x < ready.x,
-                "{name} 必须在「就绪」左边：x={:.1}，就绪 x={:.1}",
-                t.x,
-                ready.x
-            );
-        }
-        assert!(
-            minutes.x < count.x && count.x < chars.x,
-            "顺序应为 时长 → 条数 → 识别"
-        );
-    }
-
-    /// 最窄窗口（520）下，统计数字较大时也不能把胶囊或标题挤出窗口
-    #[test]
-    fn stats_pill_fits_the_header_at_the_narrowest_window() {
+    fn header_stats_pill_is_gone_and_status_still_fits() {
         for w in [580.0, 520.0] {
-            let snap = probe(full_cfg(), w, 560.0, |shared| {
-                shared.stats().record(Duration::from_secs(3600), 99);
-                shared.stats().record(Duration::from_secs(3600 * 9), 999);
-            });
+            let snap = probe(full_cfg(), w, 560.0, |_| {});
+            for gone in ["时长", "条数", "识别"] {
+                assert!(
+                    !snap.texts.iter().any(|t| t.y < 60.0 && t.s == gone),
+                    "{w} 宽时顶部栏不应再出现统计标签「{gone}」"
+                );
+            }
+            assert!(
+                !snap
+                    .texts
+                    .iter()
+                    .any(|t| t.y < 60.0 && t.s.ends_with("min")),
+                "{w} 宽时顶部栏不应再出现时长统计数字"
+            );
+            assert!(
+                snap.texts.iter().any(|t| t.y < 60.0 && t.s == "就绪"),
+                "{w} 宽时右上角仍应显示状态胶囊「就绪」"
+            );
             let mut bad = Vec::new();
             for t in &snap.texts {
                 if t.y < 60.0 && t.x + t.w > snap.w - 4.0 {
@@ -9651,21 +9866,23 @@ mod layout {
             580.0,
             1800.0,
             |shared| {
-                shared.perf().record_session(
+                shared.perf().record_session_with_chars(
                     Provider::Qwen,
                     "qwen-audio-3.1-asr-flash-streaming",
                     7_200_000,
                     perf::Outcome::Success,
                     Some(400),
                     Some(600),
+                    120,
                 );
-                shared.perf().record_session(
+                shared.perf().record_session_with_chars(
                     Provider::Qwen,
                     "qwen-audio-3.1-asr-flash-message",
                     1_800_000,
                     perf::Outcome::Success,
                     None,
                     None,
+                    80,
                 );
                 shared
                     .perf()
@@ -9675,13 +9892,14 @@ mod layout {
                         Some(2.0),
                     )
                     .unwrap();
-                shared.perf().record_session(
+                shared.perf().record_session_with_chars(
                     Provider::Doubao,
                     "seed-asr-realtime-2.0",
                     3_600_000,
                     perf::Outcome::Success,
                     None,
                     None,
+                    50,
                 );
             },
             Tab::Perf,
@@ -9712,15 +9930,32 @@ mod layout {
             snap.texts.iter().any(|t| t.s == "3 小时 30 分"),
             "总累计语音时长应为 3 小时 30 分"
         );
-        // 已设置单价的模型 1 个、未设置 2 个：部分预估费用显示 ≥ ¥4.000
+        // 汇总卡片：已按主人要求删除「已设单价模型」「未设单价模型」，
+        // 改为「累计识别条数」与「累计识别字数」
+        for gone in ["已设单价模型", "未设单价模型"] {
+            assert!(
+                !snap.texts.iter().any(|t| t.s == gone),
+                "「{gone}」信息卡片已删除，不应再出现"
+            );
+        }
         assert!(
-            snap.texts.iter().any(|t| t.s == "1 个"),
-            "已设置单价的模型数应为 1 个"
+            snap.texts.iter().any(|t| t.s == "累计识别条数"),
+            "汇总缺少「累计识别条数」信息卡片"
         );
         assert!(
-            snap.texts.iter().any(|t| t.s == "2 个"),
-            "未设置单价的模型数应为 2 个"
+            snap.texts.iter().any(|t| t.s == "累计识别字数"),
+            "汇总缺少「累计识别字数」信息卡片"
         );
+        // 3 次成功识别共 3 条、120+80+50 = 250 字
+        assert!(
+            snap.texts.iter().any(|t| t.s == "3"),
+            "累计识别条数应显示 3"
+        );
+        assert!(
+            snap.texts.iter().any(|t| t.s == "250"),
+            "累计识别字数应显示 250"
+        );
+        // 部分模型无单价：部分预估费用仍应显示 ≥ ¥4.000
         assert!(
             snap.texts.iter().any(|t| t.s == "≥ ¥4.000"),
             "部分模型无单价时应显示 ≥ ¥4.000 并标明部分预估"
@@ -10855,6 +11090,487 @@ mod layout {
         assert!(
             snap_all.texts.iter().any(|t| t.s == "300 毫秒"),
             "全部服务商平均首次响应应为 300 毫秒"
+        );
+    }
+
+    // —— 全部清除 / 设备互联紧凑排版测试 ——
+
+    /// 性能统计页两张卡片各有一个「全部清除」按钮，位于各自「全部」时间按钮上方；
+    /// 点哪张卡片的按钮只清哪张卡片的数据，并且必须先经过弹窗确认（点取消不清）。
+    #[test]
+    fn perf_clear_buttons_position_and_confirm_flow() {
+        let ctx = egui::Context::default();
+        crate::setup_cjk_font(&ctx);
+        setup_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        let mut app = test_util::app(Config::default(), |shared| {
+            shared.perf().record_session_with_chars(
+                Provider::Qwen,
+                "qwen-a",
+                3_600_000,
+                perf::Outcome::Success,
+                Some(100),
+                Some(200),
+                30,
+            );
+            shared.perf().record_session_with_chars(
+                Provider::Qwen,
+                "qwen-a",
+                0,
+                perf::Outcome::Failure {
+                    reason: "连接中断".into(),
+                    explanation: "连接断开".into(),
+                },
+                None,
+                None,
+                0,
+            );
+        });
+        app.tab = Tab::Perf;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(580.0, 1800.0));
+        let ctx2 = ctx.clone();
+        let run_frame =
+            |app: &mut SettingsApp, events: Vec<egui::Event>, time: f64| -> egui::FullOutput {
+                ctx2.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.ui(ui),
+                )
+            };
+        fn find_all(shapes: &[egui::epaint::ClippedShape], target: &str) -> Vec<Pos2> {
+            fn walk(shape: &egui::Shape, target: &str, out: &mut Vec<Pos2>) {
+                match shape {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, target, out)),
+                    egui::Shape::Text(t) if t.galley.text() == target => {
+                        out.push(t.pos + t.galley.size() / 2.0);
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, target, &mut out);
+            }
+            out
+        }
+        fn any_text_contains(shapes: &[egui::epaint::ClippedShape], needle: &str) -> bool {
+            fn walk(shape: &egui::Shape, needle: &str) -> bool {
+                match shape {
+                    egui::Shape::Vec(v) => v.iter().any(|s| walk(s, needle)),
+                    egui::Shape::Text(t) => t.galley.text().contains(needle),
+                    _ => false,
+                }
+            }
+            shapes.iter().any(|cs| walk(&cs.shape, needle))
+        }
+        let click = |pos: Pos2| -> Vec<egui::Event> {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ]
+        };
+        let nearest_center = |mut v: Vec<Pos2>| -> Pos2 {
+            v.sort_by(|a, b| {
+                let d = |p: &Pos2| (p.x - 290.0).abs() + (p.y - 900.0).abs();
+                d(a).partial_cmp(&d(b)).unwrap()
+            });
+            v[0]
+        };
+
+        // 第一帧：两张卡片各有「全部清除」，且都在各自「全部」时间按钮上方
+        let first = run_frame(&mut app, vec![], 0.0);
+        let mut clears = find_all(&first.shapes, "全部清除");
+        clears.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap());
+        assert_eq!(clears.len(), 2, "两张统计卡片应各有一个「全部清除」按钮");
+        let mut alls = find_all(&first.shapes, "全部");
+        alls.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap());
+        assert!(alls.len() >= 2, "两张卡片都应有「全部」时间按钮");
+        for i in 0..2 {
+            assert!(
+                clears[i].y < alls[i].y,
+                "第 {} 张卡片的「全部清除」应在「全部」按钮上方：clear y={:.1} all y={:.1}",
+                i + 1,
+                clears[i].y,
+                alls[i].y
+            );
+        }
+
+        // 点第二张卡片的「全部清除」→ 弹确认框（Modal 需要一帧定尺寸，下一帧才画出来）
+        let _ = run_frame(&mut app, click(clears[1]), 0.1);
+        let _ = run_frame(&mut app, vec![], 0.2);
+        let modal = run_frame(&mut app, vec![], 0.3);
+        assert!(
+            any_text_contains(&modal.shapes, "清空语音识别性能数据？"),
+            "点第二张卡片的全部清除应弹出确认框"
+        );
+        assert_eq!(
+            app.shared.perf().snapshot().successes,
+            1,
+            "确认前不能清数据"
+        );
+        // 点弹窗里的「全部清除」（屏幕中心附近）确认 → 只清识别性能
+        let modal_clear = nearest_center(find_all(&modal.shapes, "全部清除"));
+        let _ = run_frame(&mut app, click(modal_clear), 0.4);
+        let _ = run_frame(&mut app, vec![], 0.5);
+        let snap = app.shared.perf().snapshot();
+        assert_eq!(snap.successes, 0, "识别性能的成功次数应清空");
+        assert_eq!(snap.failures, 0, "识别性能的失败次数应清空");
+        assert!(
+            snap.last_failure.is_none(),
+            "最近失败记录应随识别性能一起清空"
+        );
+        let qwen = snap
+            .models
+            .iter()
+            .find(|m| m.model == "qwen-a")
+            .expect("使用统计不能被识别性能清除影响");
+        assert_eq!(qwen.audio_ms, 3_600_000);
+        assert_eq!(qwen.messages, 2);
+        assert_eq!(qwen.chars, 30);
+
+        // 点第一张卡片的「全部清除」→ 弹确认框 → 取消：数据保持不变
+        let frame = run_frame(&mut app, vec![], 0.6);
+        let mut clears = find_all(&frame.shapes, "全部清除");
+        clears.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap());
+        let _ = run_frame(&mut app, click(clears[0]), 0.7);
+        let _ = run_frame(&mut app, vec![], 0.8);
+        let modal = run_frame(&mut app, vec![], 0.9);
+        assert!(
+            any_text_contains(&modal.shapes, "清空使用时长与费用数据？"),
+            "点第一张卡片的全部清除应弹出确认框"
+        );
+        let cancel = nearest_center(find_all(&modal.shapes, "取消"));
+        let _ = run_frame(&mut app, click(cancel), 1.0);
+        let _ = run_frame(&mut app, vec![], 1.1);
+        assert!(
+            !app.shared.perf().snapshot().models.is_empty(),
+            "点取消不能清空使用统计"
+        );
+
+        // 再点第一张卡片「全部清除」→ 确认：使用统计清空
+        let frame = run_frame(&mut app, vec![], 1.2);
+        let mut clears = find_all(&frame.shapes, "全部清除");
+        clears.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap());
+        let _ = run_frame(&mut app, click(clears[0]), 1.3);
+        let _ = run_frame(&mut app, vec![], 1.4);
+        let modal = run_frame(&mut app, vec![], 1.5);
+        let modal_clear = nearest_center(find_all(&modal.shapes, "全部清除"));
+        let _ = run_frame(&mut app, click(modal_clear), 1.6);
+        let _ = run_frame(&mut app, vec![], 1.7);
+        let snap = app.shared.perf().snapshot();
+        assert!(snap.models.is_empty(), "使用时长、单价、条数/字数应清空");
+        assert_eq!(
+            snap.successes, 0,
+            "识别性能不受使用统计清除影响（此前已清空）"
+        );
+    }
+
+    /// 设备互联页信息压缩成两列对齐行：本机设备两行、WebDAV 同步状态两行；
+    /// 设备配对区左右两列并排；已配对设备压成紧凑两行卡片。
+    #[test]
+    fn p2p_and_webdav_rows_are_compacted_into_aligned_two_columns() {
+        use crate::clipboard_sync::{DisplayView, PairMessage, PeerRow};
+        use crate::webdav::ContentKind;
+        let now_unix = unix_now();
+        for w in [580.0_f32, 520.0] {
+            let snap = probe_with(
+                Config::default(),
+                w,
+                2400.0,
+                |_| {},
+                Tab::P2P,
+                |app| {
+                    let mut s = SyncSnapshot::initial(true, "我的电脑".into());
+                    s.phase = SyncPhase::Running;
+                    s.local_did = Some("0123456789abcdef0123456789abcdef".into());
+                    s.listening = true;
+                    s.local_port = Some(47823);
+                    s.peers.push(PeerRow {
+                        did: "abcdef0123456789abcdef0123456789".into(),
+                        name: "23013RK75C".into(),
+                        state: PeerConnectivity::Online,
+                        last_addr: Some("192.168.1.62:47821".into()),
+                        last_seen: Some(now_unix - 9 * 3600),
+                        since: None,
+                    });
+                    s.pairing.display = Some(DisplayView {
+                        code: "482 719".into(),
+                        started: Instant::now(),
+                        port: 47823,
+                    });
+                    s.pairing.message = Some(PairMessage {
+                        text: "已生成配对码，等待手机输入".into(),
+                        ok: true,
+                    });
+                    app.clipboard_sync.set_snapshot_for_tests(s);
+                    let mut d = WebdavSnapshot::initial(true, true);
+                    d.phase = WebdavPhase::Connected;
+                    d.last_sync_time = Some("2026-12-24 04:10:05".into());
+                    d.last_sync_result = Some("同步成功".into());
+                    d.last_sync_ok = Some(true);
+                    d.last_content = Some(ContentKind::Text);
+                    app.webdav_sync.set_snapshot_for_tests(d);
+                },
+            );
+            let find = |text: &str| {
+                snap.texts
+                    .iter()
+                    .find(|t| t.s == text)
+                    .unwrap_or_else(|| panic!("{w} 宽时缺少文本「{text}」"))
+            };
+            // 同一行的两列：y 相同 ±2，左列 x < 右列 x
+            for (left, right) in [
+                ("设备名称：", "本机设备 ID："),
+                ("同步状态：", "监听状态："),
+                ("连接状态：", "最近同步时间："),
+                ("最近同步结果：", "最近同步内容："),
+            ] {
+                let l = find(left);
+                let r = find(right);
+                assert!(
+                    (l.y - r.y).abs() < 2.0,
+                    "{w} 宽时「{left}」与「{right}」应在同一行：y={:.1} vs {:.1}",
+                    l.y,
+                    r.y
+                );
+                assert!(l.x < r.x, "{w} 宽时「{left}」应在左列、「{right}」应在右列");
+            }
+            // 右列标签 x 严格对齐（两列等宽）
+            let col2: Vec<f32> = [
+                "本机设备 ID：",
+                "监听状态：",
+                "最近同步时间：",
+                "最近同步内容：",
+            ]
+            .iter()
+            .map(|s| find(s).x)
+            .collect();
+            assert!(
+                col2.iter().all(|x| (x - col2[0]).abs() < 0.75),
+                "{w} 宽时右列标签未对齐：{col2:?}"
+            );
+            // 设备配对两列并排
+            let left_title = find("电脑生成配对码");
+            let right_title = find("输入手机显示的配对码");
+            assert!(
+                (left_title.y - right_title.y).abs() < 2.0,
+                "{w} 宽时配对区两列应顶边对齐"
+            );
+            assert!(left_title.x < right_title.x);
+            assert!(
+                snap.texts.iter().any(|t| t.s == "482 719"),
+                "{w} 宽时生成的配对码应显示"
+            );
+            // 最近同步时间在常规与最窄窗口下都必须完整显示（不被截断成 …）
+            assert!(
+                snap.texts
+                    .iter()
+                    .any(|t| t.s.contains("2026-12-24 04:10:05")),
+                "{w} 宽时「最近同步时间」被截断"
+            );
+            // 已配对设备卡片：名称第一行、详情第二行、解除按钮与名称同一行
+            let name = find("23013RK75C");
+            let detail = snap
+                .texts
+                .iter()
+                .find(|t| t.s.contains("设备 ID：") && t.s.contains("最近连接："))
+                .unwrap_or_else(|| panic!("{w} 宽时已配对设备应有紧凑详情行"));
+            assert!(detail.y > name.y, "{w} 宽时详情应在设备名下一行");
+            let unfriend = snap
+                .texts
+                .iter()
+                .find(|t| t.s == "解除配对")
+                .unwrap_or_else(|| panic!("{w} 宽时应有解除配对按钮"));
+            assert!(
+                (unfriend.y + unfriend.h / 2.0 - (name.y + name.h / 2.0)).abs() < 4.0,
+                "{w} 宽时解除配对按钮应与设备名同一行"
+            );
+            // 文字与控件都不能超出窗口
+            for t in &snap.texts {
+                assert!(
+                    t.x >= 0.0 && t.x + t.w <= w - 4.0 + 0.5,
+                    "{w} 宽时文字超出窗口：{:?} x={:.1} w={:.1}",
+                    t.s,
+                    t.x,
+                    t.w
+                );
+            }
+            let widest = snap.rects.iter().map(|r| r.w).fold(0.0f32, f32::max);
+            assert!(widest <= w + 0.5, "{w} 宽时控件把面板撑宽了：{widest}");
+        }
+    }
+
+    /// 已配对设备卡片：点「解除配对」原地变成「确认解除 / 取消」，点取消恢复；不会一碰就删。
+    #[test]
+    fn peer_remove_button_asks_for_confirmation_in_place() {
+        use crate::clipboard_sync::PeerRow;
+        let ctx = egui::Context::default();
+        crate::setup_cjk_font(&ctx);
+        setup_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        let mut app = test_util::app(Config::default(), |_| {});
+        let did = "abcdef0123456789abcdef0123456789";
+        let mut s = SyncSnapshot::initial(true, "我的电脑".into());
+        s.phase = SyncPhase::Running;
+        s.peers.push(PeerRow {
+            did: did.into(),
+            name: "23013RK75C".into(),
+            state: PeerConnectivity::Online,
+            last_addr: None,
+            last_seen: None,
+            since: None,
+        });
+        app.clipboard_sync.set_snapshot_for_tests(s);
+        app.tab = Tab::P2P;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(580.0, 2400.0));
+        let ctx2 = ctx.clone();
+        let run_frame =
+            |app: &mut SettingsApp, events: Vec<egui::Event>, time: f64| -> egui::FullOutput {
+                ctx2.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.ui(ui),
+                )
+            };
+        fn find_text(shapes: &[egui::epaint::ClippedShape], target: &str) -> Option<Pos2> {
+            fn walk(shape: &egui::Shape, target: &str, out: &mut Option<Pos2>) {
+                match shape {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, target, out)),
+                    egui::Shape::Text(t) if t.galley.text() == target => {
+                        *out = Some(t.pos + t.galley.size() / 2.0);
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = None;
+            for cs in shapes {
+                walk(&cs.shape, target, &mut out);
+            }
+            out
+        }
+        let click = |pos: Pos2| -> Vec<egui::Event> {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ]
+        };
+
+        let first = run_frame(&mut app, vec![], 0.0);
+        let btn = find_text(&first.shapes, "解除配对").expect("已配对设备应有「解除配对」按钮");
+        let _ = run_frame(&mut app, click(btn), 0.1);
+        let second = run_frame(&mut app, vec![], 0.2);
+        assert_eq!(
+            app.p2p_remove_confirm.as_deref(),
+            Some(did),
+            "点解除配对只进入确认态，不能直接删"
+        );
+        assert!(
+            find_text(&second.shapes, "确认解除").is_some(),
+            "原地应出现「确认解除」"
+        );
+        let cancel = find_text(&second.shapes, "取消").expect("确认态应有「取消」");
+        let _ = run_frame(&mut app, click(cancel), 0.3);
+        let third = run_frame(&mut app, vec![], 0.4);
+        assert!(app.p2p_remove_confirm.is_none(), "点取消应退出确认态");
+        assert!(find_text(&third.shapes, "解除配对").is_some());
+        assert!(find_text(&third.shapes, "确认解除").is_none());
+    }
+
+    /// 品牌名：腾讯云的 AI 模型品牌是混元——语音服务下拉显示「混元 (腾讯云)」，
+    /// 性能统计两张卡片的下拉显示「混元 Hunyuan」，识别选项页卡片标题显示「混元专属设置」。
+    #[test]
+    fn tencent_brand_names_show_in_provider_dropdowns() {
+        let cfg = Config {
+            provider: Provider::Tencent,
+            ..Config::default()
+        };
+        let service = probe_tab(cfg.clone(), 580.0, 1500.0, |_| {}, Tab::Service);
+        assert!(
+            service.texts.iter().any(|t| t.s == "混元 (腾讯云)"),
+            "语音服务服务商下拉应显示「混元 (腾讯云)」"
+        );
+        assert!(
+            !service.texts.iter().any(|t| t.s == "腾讯云"),
+            "不应再把服务商名称写成「腾讯云」"
+        );
+        let options = probe_tab(cfg.clone(), 580.0, 1500.0, |_| {}, Tab::Options);
+        assert!(
+            options.texts.iter().any(|t| t.s == "混元专属设置"),
+            "识别选项页的专属设置卡片应显示「混元专属设置」"
+        );
+        let perf = probe_with(
+            cfg,
+            580.0,
+            1800.0,
+            |_| {},
+            Tab::Perf,
+            |app| {
+                app.perf_provider = Some(Provider::Tencent);
+            },
+        );
+        let shown = perf.texts.iter().filter(|t| t.s == "混元 Hunyuan").count();
+        assert!(
+            shown >= 2,
+            "性能统计两张卡片的下拉都应显示「混元 Hunyuan」，实际 {shown} 处"
+        );
+        assert!(
+            !perf.texts.iter().any(|t| t.s == "腾讯云 Tencent"),
+            "性能统计不应再显示旧名称「腾讯云 Tencent」"
+        );
+    }
+
+    /// 点「测试识别」前会把未保存的配置同步给会话线程：必须和点「保存」一样去掉首尾空白，
+    /// 否则粘贴进来带空格/换行的密钥或地址能通过校验，会话线程却拿着带空白的串去建连。
+    #[test]
+    fn test_recognize_path_trims_pasted_credentials_for_session() {
+        let mut app = test_util::app(full_cfg(), |_| {});
+        app.edit.qwen.api_key = " sk-test \n".into();
+        app.edit.qwen.base_url = " wss://dashscope.aliyuncs.com/api-ws/v1/inference ".into();
+        app.sync_to_shared();
+        {
+            let shared = app.shared_cfg.lock().unwrap();
+            assert_eq!(
+                shared.qwen.api_key, "sk-test",
+                "会话线程拿到的密钥必须去掉首尾空白"
+            );
+            assert_eq!(
+                shared.qwen.base_url, "wss://dashscope.aliyuncs.com/api-ws/v1/inference",
+                "接口地址也要去掉首尾空白，否则测试识别会连不上"
+            );
+        }
+        assert!(
+            app.has_unsaved_changes(),
+            "只同步给测试识别，不能悄悄把编辑区标成已保存"
         );
     }
 }

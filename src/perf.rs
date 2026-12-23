@@ -1,7 +1,7 @@
 //! v1.9.0 性能统计：按「服务商 + 模型」分别累计使用时长与自定义单价费用估算，
 //! 并记录识别成功率、首次/最终响应时间与最近一次识别失败原因。
 //!
-//! 单独保存为 `perf.json`（与 config.json / stats.json / history.json 同一目录）：
+//! 单独保存为 `perf.json`（与 config.json / history.json 同一目录）：
 //! - 不混进配置：不影响配置版本升级，也不会误触发「未保存」提醒；
 //! - 不写音频内容、识别正文、API Key / 密钥；失败原因落盘前统一脱敏；
 //! - 每次会话结束 / 修改单价时原子写盘；文件很小，且不在音频采集回调里做。
@@ -15,7 +15,8 @@ use std::sync::Mutex;
 /// 统计文件结构版本：以后改结构时 +1，读老文件按缺省值兼容。
 /// v2：新增按服务商分别累计的识别性能（旧版本没有服务商归属的数据只保留在合计里）。
 /// v3：新增按固定时间片分桶的明细，支持「日 / 周 / 月」时间范围查询。
-pub const PERF_FILE_VERSION: u32 = 3;
+/// v4：每个模型新增 messages（累计识别条数）与 chars（累计识别字数）。
+pub const PERF_FILE_VERSION: u32 = 4;
 /// 失败原因/说明里的原始文本最多保留这么多字符，避免异常超长文本把统计文件撑大。
 const MAX_REASON_CHARS: usize = 120;
 /// 分桶时间片长度（秒）：10 分钟一片。只用整片与窗口起点有交集来判断归属，
@@ -96,13 +97,17 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// 一个时间片内某个模型的音频使用量
+/// 一个时间片内某个模型的音频使用量与识别条数/字数
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelUse {
     pub provider: Provider,
     pub model: String,
     pub audio_ms: u64,
+    /// 识别条数（成功 + 失败，按 Esc 取消不计）
+    pub messages: u64,
+    /// 成功识别出的字数（失败与取消不计）
+    pub chars: u64,
 }
 
 /// 一个 10 分钟时间片的明细桶：按模型记音频时长、按服务商记识别性能
@@ -124,6 +129,10 @@ pub struct ModelStats {
     pub audio_ms: u64,
     /// 自定义每小时单价（元/小时）；`None` = 未设置（不等于免费）。
     pub price_per_hour: Option<f64>,
+    /// 累计识别条数（成功 + 失败，不管成功失败都算；按 Esc 取消不计）
+    pub messages: u64,
+    /// 累计识别字数（只累计成功识别出的字数）
+    pub chars: u64,
 }
 
 /// 最近一次真正发生的识别失败（只保留最近一条，新错误覆盖旧错误）。
@@ -383,6 +392,10 @@ pub struct UsageSummary {
     pub unpriced_models: usize,
     /// 只累加已设置单价模型的预估费用（未设置的不当作 0 元）
     pub estimated_cost: f64,
+    /// 累计识别条数（成功 + 失败，取消不计）
+    pub total_messages: u64,
+    /// 累计识别字数（只算成功识别的字数）
+    pub total_chars: u64,
 }
 
 impl UsageSummary {
@@ -421,6 +434,13 @@ pub fn summarize(models: &[ModelStats]) -> UsageSummary {
     let mut sum = UsageSummary::default();
     for m in models {
         sum.total_audio_ms = sum.total_audio_ms.saturating_add(m.audio_ms);
+        sum.total_messages = sum.total_messages.saturating_add(m.messages);
+        sum.total_chars = sum.total_chars.saturating_add(m.chars);
+        // 只有真正用过（有音频时长）或填了单价的模型才参与费用口径：
+        // 0 秒且没设单价的模型（比如刚连上就失败、凭据未填）不能把「费用」拖成部分预估。
+        if m.audio_ms == 0 && m.price_per_hour.is_none() {
+            continue;
+        }
         match m.price_per_hour {
             Some(price) if price.is_finite() && price >= 0.0 => {
                 sum.priced_models += 1;
@@ -593,7 +613,8 @@ impl Perf {
     }
 
     /// 记一次识别会话的结局：累计模型音频时长、成功/失败次数、响应时间与最近失败原因，
-    /// 然后原子写盘。`audio_ms == 0` 时不会凭空创建模型使用记录。
+    /// 然后原子写盘。不传字数的旧调用（测试/兼容）按 0 字处理。
+    #[cfg(test)]
     pub fn record_session(
         &self,
         provider: Provider,
@@ -603,6 +624,30 @@ impl Perf {
         first_response_ms: Option<u64>,
         final_response_ms: Option<u64>,
     ) {
+        self.record_session_with_chars(
+            provider,
+            model,
+            audio_ms,
+            outcome,
+            first_response_ms,
+            final_response_ms,
+            0,
+        );
+    }
+
+    /// 同 `record_session`，额外记录本次成功识别出的字数（失败/取消传 0）。
+    /// 识别条数按「成功 + 失败」累计（取消不算），字数只在成功时累加。
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_session_with_chars(
+        &self,
+        provider: Provider,
+        model: &str,
+        audio_ms: u64,
+        outcome: Outcome,
+        first_response_ms: Option<u64>,
+        final_response_ms: Option<u64>,
+        chars: u64,
+    ) {
         self.record_session_at(
             provider,
             model,
@@ -610,6 +655,7 @@ impl Perf {
             outcome,
             first_response_ms,
             final_response_ms,
+            chars,
             now_unix_secs(),
         );
     }
@@ -624,6 +670,7 @@ impl Perf {
         outcome: Outcome,
         first_response_ms: Option<u64>,
         final_response_ms: Option<u64>,
+        chars: u64,
         now_secs: u64,
     ) {
         let model = model.trim();
@@ -632,25 +679,38 @@ impl Perf {
         } else {
             model
         };
+        let counted = !matches!(outcome, Outcome::Cancelled);
+        let counted_u64 = u64::from(counted);
+        let added_chars = if matches!(outcome, Outcome::Success) {
+            chars
+        } else {
+            0
+        };
         // 整段「改内存 + 写盘」串行：避免两个写者乱序落盘
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let disk = {
             let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
 
             // 1) 历史总计（「全部」口径直接读它，所以清理旧分桶不会影响「全部」）
-            if audio_ms > 0 {
+            //    条数按模型累计（成功/失败都算，取消不算）；字数只在成功时累加。
+            //    0 毫秒音频的失败也要记条数，所以这里不再只看 audio_ms。
+            if audio_ms > 0 || counted {
                 if let Some(entry) = guard
                     .models
                     .iter_mut()
                     .find(|m| m.provider == provider && m.model == model)
                 {
                     entry.audio_ms = entry.audio_ms.saturating_add(audio_ms);
+                    entry.messages = entry.messages.saturating_add(counted_u64);
+                    entry.chars = entry.chars.saturating_add(added_chars);
                 } else {
                     guard.models.push(ModelStats {
                         provider,
                         model: model.to_string(),
                         audio_ms,
                         price_per_hour: None,
+                        messages: counted_u64,
+                        chars: added_chars,
                     });
                 }
             }
@@ -690,23 +750,25 @@ impl Perf {
 
             // 2) 当前时间片的明细桶（「日/周/月」口径读它）。
             //    没有时长、又是取消的任务什么都不记，别在文件里留下空桶。
-            if audio_ms > 0 || !matches!(outcome, Outcome::Cancelled) {
+            if audio_ms > 0 || counted {
                 let slot = now_secs / SECS_PER_BUCKET;
                 let bucket = guard.buckets.entry(slot).or_default();
-                if audio_ms > 0 {
-                    if let Some(mu) = bucket
-                        .models
-                        .iter_mut()
-                        .find(|x| x.provider == provider && x.model == model)
-                    {
-                        mu.audio_ms = mu.audio_ms.saturating_add(audio_ms);
-                    } else {
-                        bucket.models.push(ModelUse {
-                            provider,
-                            model: model.to_string(),
-                            audio_ms,
-                        });
-                    }
+                if let Some(mu) = bucket
+                    .models
+                    .iter_mut()
+                    .find(|x| x.provider == provider && x.model == model)
+                {
+                    mu.audio_ms = mu.audio_ms.saturating_add(audio_ms);
+                    mu.messages = mu.messages.saturating_add(counted_u64);
+                    mu.chars = mu.chars.saturating_add(added_chars);
+                } else {
+                    bucket.models.push(ModelUse {
+                        provider,
+                        model: model.to_string(),
+                        audio_ms,
+                        messages: counted_u64,
+                        chars: added_chars,
+                    });
                 }
                 match &outcome {
                     Outcome::Success => ProviderPerf::entry(&mut bucket.providers, provider)
@@ -764,7 +826,8 @@ impl Perf {
         };
 
         let cutoff = now_unix_secs().saturating_sub(win_secs);
-        let mut model_ms: BTreeMap<(Provider, String), u64> = BTreeMap::new();
+        // key = (服务商, 模型) → (音频毫秒, 识别条数, 识别字数)
+        let mut model_acc: BTreeMap<(Provider, String), (u64, u64, u64)> = BTreeMap::new();
         let mut providers: Vec<ProviderPerf> = Vec::new();
         let (mut successes, mut failures) = (0u64, 0u64);
         let (mut first_sum, mut first_cnt) = (0u64, 0u64);
@@ -779,8 +842,12 @@ impl Perf {
                 continue;
             }
             for mu in &bucket.models {
-                let key = model_ms.entry((mu.provider, mu.model.clone())).or_default();
-                *key = key.saturating_add(mu.audio_ms);
+                let acc = model_acc
+                    .entry((mu.provider, mu.model.clone()))
+                    .or_default();
+                acc.0 = acc.0.saturating_add(mu.audio_ms);
+                acc.1 = acc.1.saturating_add(mu.messages);
+                acc.2 = acc.2.saturating_add(mu.chars);
             }
             for pp in &bucket.providers {
                 successes = successes.saturating_add(pp.successes);
@@ -793,14 +860,18 @@ impl Perf {
             }
         }
 
-        let mut models: Vec<ModelStats> = model_ms
+        let mut models: Vec<ModelStats> = model_acc
             .into_iter()
-            .map(|((provider, model), audio_ms)| ModelStats {
-                price_per_hour: price_of(provider, &model),
-                provider,
-                model,
-                audio_ms,
-            })
+            .map(
+                |((provider, model), (audio_ms, messages, chars))| ModelStats {
+                    price_per_hour: price_of(provider, &model),
+                    provider,
+                    model,
+                    audio_ms,
+                    messages,
+                    chars,
+                },
+            )
             .collect();
         models.sort_by(|a, b| {
             a.provider
@@ -851,8 +922,69 @@ impl Perf {
                     model: model.to_string(),
                     audio_ms: 0,
                     price_per_hour: price,
+                    messages: 0,
+                    chars: 0,
                 });
             }
+            let after = guard.clone();
+            (before, after)
+        };
+        if let Err(e) = self.persist(&after) {
+            let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = before;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// 清空「服务商使用时长与费用估算」卡片的数据：
+    /// 各模型的音频时长、已填单价、累计识别条数/字数（含按时间分桶的明细）。
+    /// 不影响「语音识别性能」数据。写盘失败时回滚内存，不能界面清空、磁盘还留着。
+    pub fn clear_usage(&self) -> Result<(), String> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (before, after) = {
+            let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+            let before = guard.clone();
+            guard.models.clear();
+            for bucket in guard.buckets.values_mut() {
+                bucket.models.clear();
+            }
+            guard
+                .buckets
+                .retain(|_, b| !b.models.is_empty() || !b.providers.is_empty());
+            let after = guard.clone();
+            (before, after)
+        };
+        if let Err(e) = self.persist(&after) {
+            let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = before;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// 清空「语音识别性能」卡片的数据：
+    /// 合计与分服务商的成功/失败次数、响应时间累计、最近一次识别失败记录（含时间分桶明细）。
+    /// 不影响使用时长、单价、累计识别条数/字数。写盘失败时回滚内存。
+    pub fn clear_performance(&self) -> Result<(), String> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (before, after) = {
+            let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+            let before = guard.clone();
+            guard.successes = 0;
+            guard.failures = 0;
+            guard.first_response_ms_sum = 0;
+            guard.first_response_count = 0;
+            guard.final_response_ms_sum = 0;
+            guard.final_response_count = 0;
+            guard.providers.clear();
+            guard.last_failure = None;
+            for bucket in guard.buckets.values_mut() {
+                bucket.providers.clear();
+            }
+            guard
+                .buckets
+                .retain(|_, b| !b.models.is_empty() || !b.providers.is_empty());
             let after = guard.clone();
             (before, after)
         };
@@ -893,6 +1025,8 @@ fn normalize(d: &mut Disk) {
             .find(|e| e.provider == m.provider && e.model == m.model)
         {
             existing.audio_ms = existing.audio_ms.saturating_add(m.audio_ms);
+            existing.messages = existing.messages.saturating_add(m.messages);
+            existing.chars = existing.chars.saturating_add(m.chars);
             if existing.price_per_hour.is_none() {
                 existing.price_per_hour = m.price_per_hour;
             }
@@ -934,7 +1068,11 @@ fn normalize(d: &mut Disk) {
                 .iter_mut()
                 .find(|e| e.provider == mu.provider && e.model == mu.model)
             {
-                Some(e) => e.audio_ms = e.audio_ms.saturating_add(mu.audio_ms),
+                Some(e) => {
+                    e.audio_ms = e.audio_ms.saturating_add(mu.audio_ms);
+                    e.messages = e.messages.saturating_add(mu.messages);
+                    e.chars = e.chars.saturating_add(mu.chars);
+                }
                 None => models.push(mu),
             }
         }
@@ -1044,7 +1182,7 @@ pub fn describe_failure(raw: &str, secrets: &[String]) -> (String, String) {
         return (
             "麦克风启动失败".to_string(),
             format!(
-                "没能打开麦克风开始录音（{s}）：请检查麦克风是否插好、是否被其他程序独占，必要时在「通用设置」里换一台。"
+                "没能打开麦克风开始录音（{s}）：请检查麦克风是否插好、是否被其他程序独占，必要时在「系统设置」里换一台。"
             ),
         );
     }
@@ -1216,24 +1354,44 @@ mod tests {
                 model: "a".into(),
                 audio_ms: 3_600_000,
                 price_per_hour: Some(2.0),
+                messages: 3,
+                chars: 40,
             },
             ModelStats {
                 provider: Provider::Qwen,
                 model: "b".into(),
                 audio_ms: 7_200_000,
                 price_per_hour: Some(0.0),
+                messages: 5,
+                chars: 60,
             },
             ModelStats {
                 provider: Provider::Doubao,
                 model: "c".into(),
                 audio_ms: 1_800_000,
                 price_per_hour: None,
+                messages: 2,
+                chars: 25,
+            },
+            // 0 毫秒音频且没设单价（例如刚连上就失败）：不参与费用口径，但条数要算进去
+            ModelStats {
+                provider: Provider::Doubao,
+                model: "failed-only".into(),
+                audio_ms: 0,
+                price_per_hour: None,
+                messages: 1,
+                chars: 0,
             },
         ];
         let sum = summarize(&models);
         assert_eq!(sum.total_audio_ms, 3_600_000 + 7_200_000 + 1_800_000);
+        assert_eq!(sum.total_messages, 11, "条数按全部模型累计（含 0 秒失败）");
+        assert_eq!(sum.total_chars, 125);
         assert_eq!(sum.priced_models, 2, "设了 0 元也算已设置单价");
-        assert_eq!(sum.unpriced_models, 1, "没设单价必须单独计数");
+        assert_eq!(
+            sum.unpriced_models, 1,
+            "没设单价必须单独计数；0 秒且未设单价的模型不参与费用口径"
+        );
         approx(sum.estimated_cost, 2.0);
         assert!(sum.partial(), "有未设单价的模型时必须标明是部分预估");
         assert!(sum.has_models());
@@ -1245,6 +1403,8 @@ mod tests {
             model: "Hy-ASR".into(),
             audio_ms: 3_600_000,
             price_per_hour: None,
+            messages: 1,
+            chars: 10,
         }];
         let sum = summarize(&none);
         assert_eq!(sum.priced_models, 0);
@@ -1325,7 +1485,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_audio_sessions_do_not_create_usage_rows() {
+    fn zero_audio_sessions_add_no_usage_time_but_count_message() {
         let perf = Perf::memory();
         perf.record_session(
             Provider::Qwen,
@@ -1339,7 +1499,10 @@ mod tests {
             None,
         );
         let snap = perf.snapshot();
-        assert!(snap.models.is_empty(), "没提交音频不能凭空增加使用时长");
+        assert_eq!(snap.models.len(), 1);
+        assert_eq!(snap.models[0].audio_ms, 0, "没提交音频不能凭空增加使用时长");
+        assert_eq!(snap.models[0].messages, 1, "失败也要计入累计识别条数");
+        assert_eq!(snap.models[0].chars, 0, "失败没有识别字数");
         assert_eq!(snap.failures, 1);
         assert_eq!(snap.successes, 0);
         assert!(snap
@@ -1387,7 +1550,7 @@ mod tests {
         // 模拟重启：重新从磁盘加载
         let reloaded = Perf::load_from(path.clone());
         let snap = reloaded.snapshot();
-        assert_eq!(snap.models.len(), 2);
+        assert_eq!(snap.models.len(), 3);
         let qwen = snap
             .models
             .iter()
@@ -1395,6 +1558,7 @@ mod tests {
             .unwrap();
         assert_eq!(qwen.audio_ms, 3_600_000);
         assert_eq!(qwen.price_per_hour, Some(2.5));
+        assert_eq!(qwen.messages, 1);
         let doubao = snap
             .models
             .iter()
@@ -1402,6 +1566,15 @@ mod tests {
             .unwrap();
         assert_eq!(doubao.audio_ms, 1_800_000);
         assert_eq!(doubao.price_per_hour, None, "没设置的单价重载后仍是未设置");
+        assert_eq!(doubao.messages, 1);
+        let tencent = snap
+            .models
+            .iter()
+            .find(|m| m.provider == Provider::Tencent)
+            .unwrap();
+        assert_eq!(tencent.audio_ms, 0, "0 毫秒失败不增加使用时长");
+        assert_eq!(tencent.messages, 1, "失败也计入累计识别条数");
+        assert_eq!(tencent.chars, 0);
         assert_eq!(snap.successes, 2);
         assert_eq!(snap.failures, 1);
         assert!((snap.first_response_avg_ms.unwrap() - 450.0).abs() < 1e-9);
@@ -1528,24 +1701,32 @@ mod tests {
                 model: "Hy-ASR".into(),
                 audio_ms: 1,
                 price_per_hour: None,
+                messages: 0,
+                chars: 0,
             },
             ModelStats {
                 provider: Provider::Qwen,
                 model: "b".into(),
                 audio_ms: 2,
                 price_per_hour: None,
+                messages: 0,
+                chars: 0,
             },
             ModelStats {
                 provider: Provider::Doubao,
                 model: "d".into(),
                 audio_ms: 3,
                 price_per_hour: None,
+                messages: 0,
+                chars: 0,
             },
             ModelStats {
                 provider: Provider::Qwen,
                 model: "a".into(),
                 audio_ms: 4,
                 price_per_hour: None,
+                messages: 0,
+                chars: 0,
             },
         ];
         let all = filter_models(&models, None);
@@ -1934,6 +2115,7 @@ mod tests {
             Outcome::Success,
             Some(900),
             None,
+            11,
             t_old,
         );
         perf.record_session_at(
@@ -1943,6 +2125,7 @@ mod tests {
             Outcome::Success,
             Some(600),
             Some(700),
+            22,
             t_10d,
         );
         perf.record_session_at(
@@ -1952,6 +2135,7 @@ mod tests {
             Outcome::Success,
             Some(400),
             Some(500),
+            33,
             t_2d,
         );
         perf.record_session_at(
@@ -1961,6 +2145,7 @@ mod tests {
             Outcome::Success,
             Some(100),
             Some(200),
+            44,
             t_now,
         );
         perf.set_price(Provider::Qwen, "m-recent", Some(3.6))
@@ -1982,10 +2167,14 @@ mod tests {
         approx(d.final_response_avg_ms.unwrap(), 200.0);
         assert_eq!(d.stats_for(Some(Provider::Qwen)).successes, 1);
         assert_eq!(d.stats_for(Some(Provider::Doubao)).effective_tasks(), 0);
+        // 窗口里的条数与字数只统计窗口内
+        let dsum = summarize(&d.models);
+        assert_eq!(dsum.total_messages, 1);
+        assert_eq!(dsum.total_chars, 44);
         // 窗口里的模型也要带上已保存的单价，费用按窗口内时长算
         let priced = d.models.iter().find(|m| m.model == "m-recent").unwrap();
         assert_eq!(priced.price_per_hour, Some(3.6));
-        approx(summarize(&d.models).estimated_cost, 3.6 / 3600.0);
+        approx(dsum.estimated_cost, 3.6 / 3600.0);
 
         let w = perf.window(TimeRange::Week);
         assert_eq!(audio_of(&w, "m-recent"), 1000);
@@ -1993,6 +2182,9 @@ mod tests {
         assert_eq!(audio_of(&w, "m-10d"), 0, "10 天前不该算进近 7 天");
         assert_eq!(w.models.len(), 2);
         assert_eq!(w.successes, 2);
+        let wsum = summarize(&w.models);
+        assert_eq!(wsum.total_messages, 2, "近 7 天两条");
+        assert_eq!(wsum.total_chars, 33 + 44, "近 7 天字数");
         approx(
             w.stats_for(Some(Provider::Doubao))
                 .first_response_avg_ms
@@ -2008,6 +2200,9 @@ mod tests {
         assert_eq!(audio_of(&m, "m-old"), 0, "40 天前不该算进近 30 天");
         assert_eq!(m.models.len(), 3);
         assert_eq!(m.successes, 3);
+        let msum = summarize(&m.models);
+        assert_eq!(msum.total_messages, 3, "近 30 天三条");
+        assert_eq!(msum.total_chars, 22 + 33 + 44);
         approx(
             m.stats_for(Some(Provider::Doubao))
                 .first_response_avg_ms
@@ -2024,6 +2219,9 @@ mod tests {
         assert_eq!(audio_of(&a, "m-recent"), 1000);
         assert_eq!(a.models.len(), 4);
         assert_eq!(a.successes, 4);
+        let asum = summarize(&a.models);
+        assert_eq!(asum.total_messages, 4, "全部四条");
+        assert_eq!(asum.total_chars, 11 + 22 + 33 + 44);
         approx(
             a.first_response_avg_ms.unwrap(),
             (900.0 + 600.0 + 400.0 + 100.0) / 4.0,
@@ -2076,7 +2274,10 @@ mod tests {
         assert_eq!(d.failures, 1);
         assert_eq!(d.stats_for(Some(Provider::Tencent)).failures, 1);
         assert_eq!(d.stats_for(None).failures, 1);
-        assert!(d.models.is_empty(), "0 毫秒音频不能凭空创建使用记录");
+        assert_eq!(d.models.len(), 1);
+        assert_eq!(d.models[0].audio_ms, 0, "0 毫秒失败不增加使用时长");
+        assert_eq!(d.models[0].messages, 1, "失败要计入累计识别条数");
+        assert_eq!(d.models[0].chars, 0);
     }
 
     /// 时间桶重启后保留，且重启读取时也会清理超期旧桶（不影响历史总计）。
@@ -2095,6 +2296,7 @@ mod tests {
                 Outcome::Success,
                 Some(50),
                 Some(80),
+                7,
                 now,
             );
             perf.record_session_at(
@@ -2104,6 +2306,7 @@ mod tests {
                 Outcome::Success,
                 Some(60),
                 Some(90),
+                8,
                 now.saturating_sub(20 * day),
             );
             perf.record_session_at(
@@ -2113,6 +2316,7 @@ mod tests {
                 Outcome::Success,
                 Some(70),
                 Some(100),
+                9,
                 now.saturating_sub(40 * day),
             );
         }
@@ -2131,6 +2335,161 @@ mod tests {
         let d = reloaded.window(TimeRange::Day);
         assert_eq!(audio_of(&d, "m-recent"), 1234);
         assert_eq!(d.models.len(), 1);
+        cleanup(&dir);
+    }
+
+    /// 累计识别条数与字数：成功/失败都算条数，取消不算；字数只算成功识别的。
+    #[test]
+    fn messages_and_chars_count_success_and_failure_but_not_cancel() {
+        let perf = Perf::memory();
+        perf.record_session_with_chars(
+            Provider::Qwen,
+            "m",
+            1000,
+            Outcome::Success,
+            Some(100),
+            Some(200),
+            12,
+        );
+        perf.record_session_with_chars(
+            Provider::Qwen,
+            "m",
+            500,
+            Outcome::Failure {
+                reason: "连接中断".into(),
+                explanation: "连接断开".into(),
+            },
+            None,
+            None,
+            0,
+        );
+        perf.record_session_with_chars(
+            Provider::Qwen,
+            "m",
+            300,
+            Outcome::Cancelled,
+            None,
+            None,
+            99,
+        );
+        perf.record_session_with_chars(
+            Provider::Doubao,
+            "other",
+            800,
+            Outcome::Success,
+            None,
+            None,
+            5,
+        );
+        let snap = perf.snapshot();
+        let qwen = snap
+            .models
+            .iter()
+            .find(|m| m.provider == Provider::Qwen)
+            .unwrap();
+        assert_eq!(qwen.messages, 2, "成功 1 + 失败 1；取消不算");
+        assert_eq!(qwen.chars, 12, "字数只算成功的 12 字；失败与取消不计");
+        let doubao = snap
+            .models
+            .iter()
+            .find(|m| m.provider == Provider::Doubao)
+            .unwrap();
+        assert_eq!(doubao.messages, 1);
+        assert_eq!(doubao.chars, 5);
+        // 筛选服务商后汇总跟着变
+        let qwen_sum = summarize(&filter_models(&snap.models, Some(Provider::Qwen)));
+        assert_eq!(qwen_sum.total_messages, 2);
+        assert_eq!(qwen_sum.total_chars, 12);
+    }
+
+    /// 两个「全部清除」互相独立：清使用统计不影响识别性能，反之亦然；重启后保持。
+    #[test]
+    fn clear_usage_and_clear_performance_are_independent_and_persist() {
+        let dir = test_dir("clear");
+        let path = dir.join("perf.json");
+        {
+            let perf = Perf::load_from(path.clone());
+            perf.record_session_with_chars(
+                Provider::Qwen,
+                "m",
+                3_600_000,
+                Outcome::Success,
+                Some(100),
+                Some(200),
+                30,
+            );
+            perf.record_session_with_chars(
+                Provider::Qwen,
+                "m",
+                0,
+                Outcome::Failure {
+                    reason: "连接中断".into(),
+                    explanation: "连接断开".into(),
+                },
+                None,
+                None,
+                0,
+            );
+            perf.set_price(Provider::Qwen, "m", Some(2.0)).unwrap();
+
+            // 只清「服务商使用时长与费用估算」：模型时长/单价/条数/字数清空，识别性能保留
+            perf.clear_usage().unwrap();
+            let snap = perf.snapshot();
+            assert!(snap.models.is_empty(), "使用统计应清空");
+            assert_eq!(snap.successes, 1, "识别性能成功次数不受影响");
+            assert_eq!(snap.failures, 1, "识别性能失败次数不受影响");
+            assert!(snap.last_failure.is_some(), "最近失败记录属于识别性能");
+            assert_eq!(
+                snap.stats_for(Some(Provider::Qwen)).first_response_avg_ms,
+                Some(100.0)
+            );
+            // 窗口汇总的使用统计也清，但识别性能仍在
+            let day = perf.window(TimeRange::Day);
+            assert!(day.models.is_empty());
+            assert_eq!(day.successes, 1);
+            assert_eq!(day.failures, 1);
+        }
+        // 重启验证「只清使用统计」确实落盘
+        {
+            let reloaded = Perf::load_from(path.clone());
+            let snap = reloaded.snapshot();
+            assert!(snap.models.is_empty());
+            assert_eq!(snap.successes, 1);
+            assert_eq!(snap.failures, 1);
+
+            // 再清「语音识别性能」：成功/失败/响应时间/最近失败清空，使用统计不受影响（此时本就为空）
+            reloaded.record_session_with_chars(
+                Provider::Doubao,
+                "d",
+                500,
+                Outcome::Success,
+                Some(10),
+                Some(20),
+                3,
+            );
+            reloaded.clear_performance().unwrap();
+            let snap = reloaded.snapshot();
+            assert_eq!(snap.successes, 0);
+            assert_eq!(snap.failures, 0);
+            assert!(snap.last_failure.is_none(), "最近失败随识别性能一起清空");
+            assert!(snap.first_response_avg_ms.is_none());
+            assert!(snap.final_response_avg_ms.is_none());
+            assert!(snap.providers.is_empty());
+            let d = snap.models.iter().find(|m| m.model == "d").unwrap();
+            assert_eq!(d.audio_ms, 500, "使用统计不受识别性能清除影响");
+            assert_eq!(d.messages, 1);
+            assert_eq!(d.chars, 3);
+            let day = reloaded.window(TimeRange::Day);
+            assert_eq!(day.successes, 0);
+            assert_eq!(day.failures, 0);
+            assert_eq!(audio_of(&day, "d"), 500);
+            assert_eq!(summarize(&day.models).total_messages, 1);
+        }
+        // 重启验证「清识别性能」也落盘
+        let final_snap = Perf::load_from(path.clone()).snapshot();
+        assert_eq!(final_snap.successes, 0);
+        assert_eq!(final_snap.failures, 0);
+        assert!(final_snap.models.iter().any(|m| m.model == "d"));
         cleanup(&dir);
     }
 }

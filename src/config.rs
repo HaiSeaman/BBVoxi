@@ -196,7 +196,8 @@ impl Provider {
         match self {
             Provider::Qwen => "千问（阿里云百炼）",
             Provider::Doubao => "豆包（火山引擎）",
-            Provider::Tencent => "腾讯云",
+            // 混元才是 AI 模型品牌，腾讯云只是所属云厂商（就像千问/豆包）
+            Provider::Tencent => "混元 (腾讯云)",
         }
     }
 
@@ -205,7 +206,8 @@ impl Provider {
         match self {
             Provider::Qwen => "千问 Qwen",
             Provider::Doubao => "豆包 Doubao",
-            Provider::Tencent => "腾讯云 Tencent",
+            // 混元才是 AI 模型品牌，腾讯云只是所属云厂商（就像千问/豆包）
+            Provider::Tencent => "混元 Hunyuan",
         }
     }
 
@@ -1139,6 +1141,23 @@ mod tests {
         assert_eq!(cfg.tencent.secret_key, "");
         assert_eq!(cfg.tencent.engine_model_type, TENCENT_ENGINE);
         assert_eq!(TENCENT_ENGINE, "Hy-ASR");
+    }
+
+    /// 腾讯云只是云厂商，AI 模型品牌是混元：语音服务下拉显示「混元 (腾讯云)」、
+    /// 性能统计下拉/表格显示「混元 Hunyuan」（与千问/豆包命名风格一致）。
+    #[test]
+    fn tencent_provider_uses_hunyuan_brand_name() {
+        assert_eq!(Provider::Tencent.label(), "混元 (腾讯云)");
+        assert_eq!(Provider::Tencent.short_label(), "混元 Hunyuan");
+        assert_eq!(Provider::Qwen.label(), "千问（阿里云百炼）");
+        assert_eq!(Provider::Qwen.short_label(), "千问 Qwen");
+        assert_eq!(Provider::Doubao.label(), "豆包（火山引擎）");
+        assert_eq!(Provider::Doubao.short_label(), "豆包 Doubao");
+        // 配置序列化仍用稳定的内部键 tencent，不因展示名改动破坏老配置
+        assert_eq!(
+            serde_json::to_string(&Provider::Tencent).unwrap(),
+            "\"tencent\""
+        );
     }
 
     /// 粘贴进来的地址/模型名常带首尾空白：保存与导入备份都要去掉（含千问模型名，

@@ -271,6 +271,12 @@ impl WebdavService {
         }
     }
 
+    /// 界面单测用：直接替换快照，验证同步状态两列排版（不启动后台线程）。
+    #[cfg(test)]
+    pub fn set_snapshot_for_tests(&self, next: WebdavSnapshot) {
+        *lock_snapshot(&self.snapshot) = next;
+    }
+
     pub fn snapshot(&self) -> WebdavSnapshot {
         lock_snapshot(&self.snapshot).clone()
     }
