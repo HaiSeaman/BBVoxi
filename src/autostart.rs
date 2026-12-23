@@ -141,8 +141,10 @@ fn read_command(name: &str) -> Option<String> {
     }
     buf.truncate(size as usize);
     let units: Vec<u16> = buf
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .collect();
     // REG_SZ 带结尾的 0，去掉它，免得日志里出现一个看不见的字符
     Some(

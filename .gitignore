@@ -49,3 +49,5 @@ desktop.ini
 id_rsa*
 *credential*
 *secret*
+# 例外：WebDAV 密码 DPAPI 封装是普通源码模块（不是密钥文件），必须入库
+!src/webdav/secret.rs

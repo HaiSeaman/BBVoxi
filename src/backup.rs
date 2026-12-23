@@ -1,8 +1,9 @@
 //! 配置备份：把整份配置导出成 JSON 到软件所在目录，再一键导入恢复。
 //!
 //! 只包含配置（三家 API Key / 接口地址 / 模型、快捷键、主题、悬浮条、提示音、
-//! 麦克风、个人词典、敏感词与所有开关）；不含统计和历史记录。
-//! 备份文件里 API Key 是明文，界面会提醒主人不要外传。
+//! 麦克风、个人词典、敏感词、设备互联与 WebDAV 开关等）；不含统计和历史记录。
+//! 备份文件里 API Key 是明文，界面会提醒主人不要外传；
+//! WebDAV 密码**不进入备份**（明文与 DPAPI 密文都不导出），导入后需要重新填写。
 
 use crate::config::Config;
 use crate::storage::atomic_write;
@@ -69,12 +70,15 @@ pub fn export(cfg: &Config) -> Result<PathBuf> {
 }
 
 fn write_backup(cfg: &Config, path: &Path) -> Result<()> {
+    let mut exported = cfg.clone();
+    // 安全取舍：WebDAV 密码属于登录凭据，既不以明文也不以 DPAPI 密文进入备份
+    exported.webdav.clear_password();
     let file = BackupFile {
         format: BACKUP_FORMAT.to_string(),
         format_version: BACKUP_VERSION,
         exported_at: crate::history::now_local_timestamp(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
-        config: cfg.clone(),
+        config: exported,
     };
     let json = serde_json::to_string_pretty(&file).context("序列化配置备份失败")?;
     atomic_write(path, json.as_bytes())
@@ -254,6 +258,39 @@ mod tests {
         std::fs::write(&path, future.to_string()).unwrap();
         let err = read_backup(&path).unwrap_err().to_string();
         assert!(err.contains("版本较新"), "应先提示升级软件，实际：{err}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// WebDAV 配置能随备份恢复（地址、用户名、目录、开关、图片上限），
+    /// 但密码绝不能出现在备份文件里，导入后也不能带回来。
+    #[test]
+    fn webdav_password_is_never_exported_or_imported() {
+        let path = temp_path("webdav-password");
+        let mut cfg = sample_cfg();
+        cfg.webdav.enabled = true;
+        cfg.webdav.server_url = "https://dav.example.com/dav".into();
+        cfg.webdav.username = "alice".into();
+        cfg.webdav.remote_path = "xime".into();
+        cfg.webdav.image_max_mb = 10;
+        cfg.webdav.auto_sync = false;
+        cfg.webdav.password = "备份绝不该带的密码".into();
+        cfg.webdav.password_enc = "ZmFrZS1kcGFwaS1jaXBoZXI=".into();
+        write_backup(&cfg, &path).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("备份绝不该带的密码"), "备份不能有明文密码");
+        assert!(!raw.contains("password_enc"), "备份不能带 DPAPI 密文");
+        let preview = read_backup(&path).unwrap();
+        assert!(preview.config.webdav.enabled);
+        assert_eq!(
+            preview.config.webdav.server_url,
+            "https://dav.example.com/dav"
+        );
+        assert_eq!(preview.config.webdav.username, "alice");
+        assert_eq!(preview.config.webdav.remote_path, "xime");
+        assert_eq!(preview.config.webdav.image_max_mb, 10);
+        assert!(!preview.config.webdav.auto_sync);
+        assert!(preview.config.webdav.password.is_empty());
+        assert!(preview.config.webdav.password_enc.is_empty());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

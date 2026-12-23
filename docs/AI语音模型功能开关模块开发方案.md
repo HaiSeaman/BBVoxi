@@ -3,7 +3,7 @@
 > 目标：把三家语音识别服务**官方真实支持**的可调功能，做成软件里看得见、拨得动、拨了真生效的开关；
 > 同时把现在那些「拨了也不接线」的假开关修掉。
 >
-> 核对时间：2026-12-15；最新增补：2026-12-23（v1.8.0，见 §二十一）。官方文档随时会变，所有结论都标了来源链接（见文末）。
+> 核对时间：2026-12-15；最新增补：2026-12-23（v1.8.1，见 §二十二；v1.8.0 见 §二十一）。官方文档随时会变，所有结论都标了来源链接（见文末）。
 >
 > **状态：已实施，随 v1.5.0（2026-12-15）发布。** 实施结果与偏差记录见 §5.4 与 §7 的说明；
 > 实际测试为 258 条通过 / 0 失败 / 8 条标 `ignore` 的手动用例。
@@ -1187,5 +1187,19 @@ HMAC-SHA1 签名；而 **腾讯云 TokenHub 大模型服务平台**的语音识�
 - **工具链与许可证**：最低 Rust 1.92（BBVoxi 仍 Edition 2021；xime-p2p 为 Edition 2024）；许可证由 MIT 正式改为 **GPL-3.0-or-later**，`LICENSE` 为 GNU 官方全文（SHA-256 `3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986`）；第三方声明见 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。Release 由 `.github/workflows/release-windows.yml` 固定 Rust 1.92.0。
 - **验证与产物（v1.8.0）**：`cargo fmt --all -- --check`、`cargo check --locked` 通过；`cargo test --locked` **435 通过 / 0 失败 / 8 ignored**（新增 `clipboard_sync` 模块 28 项，含官方回环配对与官方 Node 离线/重连）；`cargo clippy --all-targets --locked -- -D warnings` 零警告；`cargo build --release --locked` 成功（本机 Rust 1.97.1）；产物 `dist\BBVoxi-1.8.0.exe`，**10,193,408 字节**，SHA-256 `c924499e9e8732ddc7f9fccfbf45e9900b7390b6dc416d00c9a2a16569516bb4`。
 - **未实测项**：未连接真实 Android XIME 手机验收配对/同步，未用真实 API Key 在线回归 ASR，未打开 GUI / 悬浮条做人工验收；Rust 1.92.0 未在本地实际编译（rustup 下载卡住已清理，本机以 1.97.1 验证，CI 已固定 1.92.0）。
+
+---
+
+## 二十二、v1.8.1 补充：WebDAV 云端剪贴板同步、拉取间隔与界面重排（2026-12-23，当前实现）
+
+> 本节是 v1.8.1 的现行状态说明；**语音识别三家协议、开关字段与请求参数仍未变化**，§十九、§二十、§二十一的 ASR 实现仍为当前版本，§一～§二十中的页签数量、依赖数量与许可证说明为历史快照，§二十一为 v1.8.0 快照，以本节为准。完整记录见 [WebDAV云端剪贴板同步功能实现报告-v1.8.1.md](./WebDAV云端剪贴板同步功能实现报告-v1.8.1.md) 与 [RELEASE_v1.8.1.md](./RELEASE_v1.8.1.md)。
+
+- **不改 ASR**：千问/豆包/腾讯云识别客户端与「语音服务」「识别选项」页的模型开关、参数映射保持原实现；`src/asr/qwen.rs` 仅 `chunks_exact(2)`→`as_chunks::<2>()` 工具链兼容小修，无功能变化；`WebdavConfig` 与 ASR 配置互不影响。
+- **新增模块**：`src/webdav/`（11 个文件：`mod.rs`、`protocol.rs`、`client.rs`、`secret.rs`、`image_clipboard.rs`、`watcher.rs`、`sync_logic.rs`、`state.rs`、`service.rs`、`mock_server.rs`（仅测试）、`tests.rs`）与 `src/clipboard_sync/shared_echo.rs`（P2P/WebDAV 共享回声表）；设置页仍 4 个页签，WebDAV 卡片位于「设备互联」页 P2P 卡片下方，默认关闭。
+- **协议与能力**：对齐 XIME 官方 `webdav-clipboard-sync` 1.1.0（GPL-3.0，仅协议参考、独立 Rust 实现）的 `current.json` + `blobs/<sha256>.<ext>` 与 snake_case Profile JSON；支持双向文字与图片（Windows 剪贴板 PNG/CF_DIBV5/CF_DIB + 资源管理器复制的单个图片文件 CF_HDROP，最长边 4096、大小 1~20 MB 默认 5 MB；下载校验大小与 SHA-256；写回 PNG + CF_DIB；HEIC/AVIF 暂不支持）；P2P 与 WebDAV 可同时/单独启用，共享回声 + 自写回/转换后 PNG hash 登记 + `note_uploaded` 防循环；修复缺父目录 PUT 返回 403 的 Go `x/net/webdav` 风格服务器（403/404/409 先 MKCOL 再重试）与安卓官方插件缺 `blobs` 目录 PUT 403 问题（连接后主动建 `clipboard`/`blobs`）。
+- **拉取间隔与 UI**：新增 `WebdavConfig.pull_interval_seconds`（1~600 秒，默认 30 秒，与 XIME 插件同名同范围，加载/保存/导入夹紧）；「图片上限」与「拉取间隔」合并为同一行左右等宽对称控件（左下拉框、右全宽数字输入框，580 宽均 183×31px、520 宽均 153×31px，列距 16px，数字左对齐、可点击输入/拖动微调），说明合并为一行紧凑提示。
+- **安全与配置**：WebDAV 密码仅以 Windows DPAPI 密文 `password_enc` 保存，不写明文/日志/Debug/配置备份（导入后重填）；HTTPS 用 rustls 正常校验证书且无关闭开关，`http://` 界面给出明文警告；URL 校验拒绝内嵌凭据与查询串；配置版本仍为 3，老配置缺 `webdav` 自动补默认关闭。
+- **依赖与验证（v1.8.1）**：直接依赖 21→22（新增 `image 0.25.10`，启用 png/jpeg/gif/webp/bmp 解码），`Cargo.lock` 295→298（新增 `color_quant`/`gif`/`image-webp`）；`cargo fmt --all -- --check`、`cargo check --locked`、`cargo clippy --all-targets --locked -- -D warnings` 零警告；`cargo test --locked` **496 通过 / 0 失败 / 10 ignored**；`cargo build --release --locked` 成功（本机 Rust 1.97.1）；产物 `dist\BBVoxi-1.8.1.exe`，**10,820,608 字节**，SHA-256 `4A6CDA6893CE3252135AF0E86C1FAD05C335E9AB95A33923F5DDE54ACEA0A1D4`。
+- **未实测项**：未做真实 Android 手机图片双向最终人工验收（文字双向已由用户真机确认；图片已做模拟服务器、真实剪贴板组件与真实 WebDAV 服务器组件联调）；未做 GUI 窗口人工验收；未用真实 API Key 在线回归 ASR。
 
 ---

@@ -13,7 +13,8 @@ use crate::config::{
     canonical_qwen_vad_model, canonical_tencent_engine, qwen_model_is_31, qwen_model_is_message,
     qwen_model_supports_context, CommonFeature, Config, DoubaoDelay, OverlaySize, Provider,
     ThemeMode, ZhVariant, QWEN_CONTEXT_RECENT_MAX, QWEN_CONTEXT_RECENT_MIN, QWEN_MODELS,
-    QWEN_VAD_FAR, QWEN_VAD_NEAR, SOUND_VOLUME_MAX, TENCENT_ENGINE,
+    QWEN_VAD_FAR, QWEN_VAD_NEAR, SOUND_VOLUME_MAX, TENCENT_ENGINE, WEBDAV_IMAGE_MAX_MB_MAX,
+    WEBDAV_IMAGE_MAX_MB_MIN, WEBDAV_PULL_INTERVAL_MAX_SECS, WEBDAV_PULL_INTERVAL_MIN_SECS,
 };
 use crate::history;
 use crate::hotkey::{self, Hotkey};
@@ -21,6 +22,7 @@ use crate::overlay;
 use crate::session::{Cmd, Shared, Snapshot};
 use crate::tag_input::DictionaryTagInput;
 use crate::update::{self, Release};
+use crate::webdav::{WebdavPhase, WebdavService, WebdavSnapshot};
 use eframe::egui;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -353,7 +355,7 @@ enum Tab {
     Options,
     /// 三家共用的应用设置：悬浮条 / 快捷键 / 麦克风 / 提示音 / 开机自启 / 界面主题
     General,
-    /// XIME 设备互联：P2P 配对与双向纯文本剪贴板同步（默认关闭）
+    /// XIME 设备互联：P2P 配对（局域网）与 WebDAV 云端同步（跨网络），默认关闭
     P2P,
 }
 
@@ -374,7 +376,7 @@ impl Tab {
             Tab::Service => "服务商、凭据与个人词典",
             Tab::Options => "共用识别开关与当前服务商的专属设置",
             Tab::General => "录音悬浮条、快捷键、麦克风、提示音、开机自启、界面主题",
-            Tab::P2P => "与手机 XIME 配对并互通纯文本剪贴板（仅局域网，默认关闭）",
+            Tab::P2P => "与手机 XIME 局域网配对，或通过 WebDAV 云端同步文字与图片（默认关闭）",
         }
     }
 }
@@ -454,6 +456,8 @@ pub struct SettingsApp {
     overlay_pos_reset: bool,
     /// 设备互联后台服务控制器（只发命令、读快照，网络线程独立）
     clipboard_sync: Arc<ClipboardSync>,
+    /// WebDAV 云端剪贴板同步控制器（独立后台线程，与 P2P 互不影响）
+    webdav_sync: Arc<WebdavService>,
     /// 输入手机配对码的文本框
     p2p_code_input: String,
     /// 配对码输入格式错误（前端即时校验，不经过后台）
@@ -470,6 +474,7 @@ impl SettingsApp {
         cmd_tx: UnboundedSender<Cmd>,
         paused: Arc<AtomicBool>,
         clipboard_sync: Arc<ClipboardSync>,
+        webdav_sync: Arc<WebdavService>,
     ) -> Self {
         let autostart = autostart::is_enabled();
         let saved = cfg.clone();
@@ -505,6 +510,7 @@ impl SettingsApp {
             import_preview: None,
             overlay_pos_reset: false,
             clipboard_sync,
+            webdav_sync,
             p2p_code_input: String::new(),
             p2p_error: None,
             p2p_remove_confirm: None,
@@ -1311,6 +1317,7 @@ impl SettingsApp {
         // 导入的配置可能改了设备互联开关：和点保存一致，立刻按新值启停后台服务
         self.clipboard_sync
             .set_enabled(self.saved.clipboard_sync.enabled);
+        self.webdav_sync.set_config(self.saved.webdav.clone());
         Ok(())
     }
 
@@ -1348,7 +1355,7 @@ impl SettingsApp {
             ui.add_space(8.0);
             ui.label(
                 small(
-                    "会覆盖当前全部配置（API Key / 接口地址 / 模型 / 开关 / 快捷键 / 主题 / 悬浮条 / 提示音等）并立即生效；当前配置会先另存为 config.before-import.json。",
+                    "会覆盖当前全部配置（API Key / 接口地址 / 模型 / 开关 / 快捷键 / 主题 / 悬浮条 / 提示音等）并立即生效；当前配置会先另存为 config.before-import.json。WebDAV 密码不会随备份导出/导入，导入后需要重新填写。",
                 )
                 .color(p.muted),
             );
@@ -2000,6 +2007,288 @@ impl SettingsApp {
             Some(P2pAction::CancelJoin) => self.clipboard_sync.cancel_join(),
             Some(P2pAction::RemovePeer(did)) => self.clipboard_sync.remove_peer(did),
             None => {}
+        }
+
+        // 同一页面下方的 WebDAV 云端同步卡片（与上面的局域网 P2P 独立，默认关闭）
+        self.webdav_section(ui, p);
+    }
+
+    /// 「设备互联」页里的 WebDAV 云端剪贴板同步卡片（协议与手机 XIME 官方插件互通）。
+    ///
+    /// 与 P2P 卡片相互独立：可单独启用、单独关闭，也可同时启用。
+    fn webdav_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        enum DavUiAction {
+            Test,
+            SyncNow,
+            SaveConfig,
+        }
+        let snap: WebdavSnapshot = self.webdav_sync.snapshot();
+        let mut action: Option<DavUiAction> = None;
+
+        card(p, ui, |ui, p| {
+            ui.label(body("WebDAV 云端同步（不同网络）").strong().color(p.text));
+            wrap_label(
+                ui,
+                small("与安卓 XIME 的 WebDAV 剪贴板同步插件互通：连接同一个 WebDAV 服务器，不同网络也能同步文字和图片（默认关闭）。")
+                    .color(p.muted),
+            );
+            ui.add_space(2.0);
+
+            setting_row(
+                ui,
+                p,
+                "启用 WebDAV 同步",
+                "保存后生效：开启后台同步，关闭立即释放（默认关）",
+                &mut self.edit.webdav.enabled,
+                true,
+            );
+            if self.edit.webdav.enabled != snap.enabled {
+                let hint = if self.edit.webdav.enabled {
+                    "WebDAV 同步已打开：点右下角「保存」或下方「保存配置」后生效"
+                } else {
+                    "WebDAV 同步已关闭：点右下角「保存」或下方「保存配置」后停止后台同步"
+                };
+                wrap_label(ui, small(hint).color(p.warn));
+            }
+            sep_tight(ui, p);
+            setting_row(
+                ui,
+                p,
+                "自动双向同步",
+                "开启后本地复制自动上传并定时拉取；关闭则仅手动同步",
+                &mut self.edit.webdav.auto_sync,
+                self.edit.webdav.enabled,
+            );
+            sep_tight(ui, p);
+            setting_row(
+                ui,
+                p,
+                "文字同步",
+                "同步剪贴板纯文本（按 SHA-256 去重）",
+                &mut self.edit.webdav.sync_text,
+                self.edit.webdav.enabled,
+            );
+            sep_tight(ui, p);
+            setting_row(
+                ui,
+                p,
+                "图片同步",
+                "同步图片原图（PNG 无损，最长边 4096 像素）",
+                &mut self.edit.webdav.sync_image,
+                self.edit.webdav.enabled,
+            );
+            sep_tight(ui, p);
+            let image_max = &mut self.edit.webdav.image_max_mb;
+            let pull_interval = &mut self.edit.webdav.pull_interval_seconds;
+            two_column_form_row(
+                ui,
+                p,
+                "图片上限",
+                "拉取间隔",
+                |ui, w| {
+                    let current =
+                        (*image_max).clamp(WEBDAV_IMAGE_MAX_MB_MIN, WEBDAV_IMAGE_MAX_MB_MAX);
+                    egui::ComboBox::from_id_salt("webdav_image_max_mb")
+                        .selected_text(body(format!("{current} MB")))
+                        .width(w)
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            for mb in WEBDAV_IMAGE_MAX_MB_CHOICES {
+                                ui.selectable_value(image_max, mb, format!("{mb} MB"));
+                            }
+                        });
+                },
+                |ui, w| {
+                    number_field(
+                        ui,
+                        p,
+                        pull_interval,
+                        WEBDAV_PULL_INTERVAL_MIN_SECS,
+                        WEBDAV_PULL_INTERVAL_MAX_SECS,
+                        " 秒",
+                        w,
+                        "自动双向同步时每隔多少秒拉取一次远端；范围 1~600 秒，默认 30 秒。\n连续复制可调小（如 1 秒）；坚果云免费版每 30 分钟限 600 次请求，调小易触发 503 限流",
+                    );
+                },
+            );
+            wrap_label(
+                ui,
+                small("图片上限 1~20 MB（默认 5 MB，超限不上传/不接收）；拉取间隔 1~600 秒（默认 30 秒，越小越及时，过小易触发 503 限流）")
+                    .color(p.muted),
+            );
+
+            sep(ui, p);
+            ui.label(body("WebDAV 服务器").strong().color(p.text));
+            wrap_label(
+                ui,
+                small("与手机 XIME 插件填同一套地址、账号和远程目录。推荐使用 https:// 地址；http:// 会明文传输账号密码。")
+                    .color(p.muted),
+            );
+            ui.add_space(4.0);
+            form_row(ui, "服务器", p, |ui, w| {
+                field_edit(ui, &mut self.edit.webdav.server_url, false, w);
+            });
+            wrap_label(
+                ui,
+                small("例如 https://dav.jianguoyun.com/dav/（坚果云）或 https://host:port/dav/")
+                    .color(p.muted),
+            );
+            let url_trimmed = self.edit.webdav.server_url.trim();
+            if !url_trimmed.is_empty() && !crate::webdav::is_https(url_trimmed) {
+                wrap_label(
+                    ui,
+                    small("注意：当前使用 http:// 明文连接，账号密码和剪贴板内容可能被窃听；建议改用 https:// 地址。")
+                        .color(p.warn),
+                );
+            }
+            form_row(ui, "用户名", p, |ui, w| {
+                field_edit(ui, &mut self.edit.webdav.username, false, w);
+            });
+            self.webdav_password_row(ui, p);
+            form_row(ui, "远程目录", p, |ui, w| {
+                field_edit(ui, &mut self.edit.webdav.remote_path, false, w);
+            });
+            wrap_label(
+                ui,
+                small("留空为服务器根目录；如填 xime → 远端文件为 dav/xime/clipboard/current.json")
+                    .color(p.muted),
+            );
+
+            sep_tight(ui, p);
+            let testing = snap.testing;
+            let sync_busy = snap.manual_sync_busy || testing;
+            let test_label = if testing {
+                "测试中…"
+            } else {
+                "测试连接"
+            };
+            let sync_label = if snap.manual_sync_busy {
+                "同步中…"
+            } else {
+                "立即同步"
+            };
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled_ui(!testing, |ui| {
+                        secondary_button(ui, p, test_label, 92.0, FORM_CTRL_H)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    action = Some(DavUiAction::Test);
+                }
+                if ui
+                    .add_enabled_ui(snap.enabled && !sync_busy, |ui| {
+                        secondary_button(ui, p, sync_label, 92.0, FORM_CTRL_H)
+                    })
+                    .inner
+                    .on_disabled_hover_text("先勾选「启用 WebDAV 同步」并保存，再点「立即同步」")
+                    .clicked()
+                {
+                    action = Some(DavUiAction::SyncNow);
+                }
+                if primary_button(ui, p, "保存配置", 96.0, FORM_CTRL_H).clicked() {
+                    action = Some(DavUiAction::SaveConfig);
+                }
+            });
+
+            sep(ui, p);
+            ui.label(body("同步状态").strong().color(p.text));
+            ui.add_space(2.0);
+            let headline = snap.phase.headline();
+            let status_color = if snap.phase.is_error() {
+                p.danger
+            } else {
+                match snap.phase {
+                    WebdavPhase::Connected | WebdavPhase::Syncing => p.ok,
+                    WebdavPhase::Disabled => p.muted,
+                    _ => p.accent,
+                }
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(small("连接状态：").color(p.muted));
+                ui.label(body(headline).strong().color(status_color));
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(small("最近同步时间：").color(p.muted));
+                ui.label(body(snap.last_sync_time.as_deref().unwrap_or("尚未同步")).color(p.text));
+            });
+            let (result_text, result_color) = match (&snap.last_sync_result, snap.last_sync_ok) {
+                (Some(t), Some(true)) => (t.as_str(), p.ok),
+                (Some(t), Some(false)) => (t.as_str(), p.danger),
+                (Some(t), None) => (t.as_str(), p.text),
+                (None, _) => ("—", p.muted),
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(small("最近同步结果：").color(p.muted));
+                ui.label(body(result_text).color(result_color));
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(small("最近同步内容：").color(p.muted));
+                ui.label(body(snap.last_content.map(|k| k.label()).unwrap_or("—")).color(p.text));
+            });
+            if let Some(err) = &snap.upload_error {
+                wrap_label(ui, small(format!("上传失败：{err}")).color(p.danger));
+            }
+            if let Some(err) = &snap.download_error {
+                wrap_label(ui, small(format!("下载失败：{err}")).color(p.danger));
+            }
+            if snap.testing {
+                wrap_label(ui, small("正在测试连接…").color(p.accent));
+            }
+            if let Some(res) = &snap.test_result {
+                wrap_label(
+                    ui,
+                    small(format!("测试结果：{}", res.message))
+                        .strong()
+                        .color(if res.ok { p.ok } else { p.danger }),
+                );
+            }
+            wrap_label(
+                ui,
+                small("说明：密码用 Windows DPAPI 加密保存在本机，不写入日志、不导出到配置备份；只有勾选「启用 WebDAV 同步」并保存后才会把剪贴板内容上传。")
+                    .color(p.muted),
+            );
+        });
+
+        match action {
+            Some(DavUiAction::Test) => {
+                if self.edit.webdav.server_url.trim().is_empty() {
+                    self.set_status(false, "请先填写 WebDAV 服务器地址再测试连接");
+                } else {
+                    self.webdav_sync.test_connection(self.edit.webdav.clone());
+                }
+            }
+            Some(DavUiAction::SyncNow) => {
+                if self.has_unsaved_changes() {
+                    self.set_status(
+                        false,
+                        "有改动还没保存：请先点「保存」或「保存配置」，再点「立即同步」",
+                    );
+                } else {
+                    self.webdav_sync.sync_now();
+                }
+            }
+            Some(DavUiAction::SaveConfig) => {
+                self.save();
+            }
+            None => {}
+        }
+    }
+
+    /// WebDAV 密码输入行：默认遮挡，右侧内嵌「显示/隐藏」，与其它密钥框完全一致。
+    fn webdav_password_row(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let show = self.shown_key.as_deref() == Some("webdav_password");
+        let mut toggled = false;
+        ui.push_id("webdav_password", |ui| {
+            toggled = secret_form_row(ui, "密码", p, &mut self.edit.webdav.password, show);
+        });
+        if toggled {
+            if show {
+                self.shown_key = None;
+            } else {
+                self.shown_key = Some("webdav_password".into());
+            }
         }
     }
 
@@ -3100,6 +3389,7 @@ impl SettingsApp {
                 // 设备互联总开关以落盘配置为准：保存成功后立即启动或停止后台服务
                 self.clipboard_sync
                     .set_enabled(self.edit.clipboard_sync.enabled);
+                self.webdav_sync.set_config(self.edit.webdav.clone());
                 self.set_status(true, "已保存");
                 true
             }
@@ -3387,6 +3677,9 @@ fn format_last_seen(last_seen: Option<i64>, now: i64) -> String {
 
 // —— 排版常量与语义字号 ——
 
+/// WebDAV 图片大小上限下拉可选档位（MB）：落在配置允许的 1~20 范围内
+const WEBDAV_IMAGE_MAX_MB_CHOICES: [u32; 5] = [1, 2, 5, 10, 20];
+
 /// 设置卡里"标签列"的宽度：所有行都从这个位置开始排控件，右侧自然对齐成一条线
 const LABEL_W: f32 = 56.0;
 /// 表单里输入框 / 下拉框 / 按钮统一的行高（和 egui 默认 interact_size.y 对齐）
@@ -3508,6 +3801,112 @@ fn form_row(
             |ui| {
                 ui.set_max_width(ctrl_w);
                 add(ui, ctrl_w);
+            },
+        );
+    });
+}
+
+/// 一行并排两个等宽设置项：`[标签][控件]   [标签][控件]`。
+///
+/// 两列各占可用宽度的一半（中间留 16px 呼吸间距），标签列仍沿用 `LABEL_W`，
+/// 两个控件同宽同高、左右对称，第一列控件左边缘与其它 `form_row` 对齐。
+/// 窄窗口下两列一起收缩，不把卡片撑宽。
+fn two_column_form_row(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    left_label: &str,
+    right_label: &str,
+    left_add: impl FnOnce(&mut egui::Ui, f32),
+    right_add: impl FnOnce(&mut egui::Ui, f32),
+) {
+    const COLUMN_GAP: f32 = 16.0;
+    ui.push_id((left_label, right_label), |ui| {
+        ui.horizontal(|ui| {
+            let gap = ui.spacing().item_spacing.x;
+            let total = ui.available_width();
+            let col_w = ((total - COLUMN_GAP) * 0.5).max(120.0);
+            // 由这里精确控制两列间距，避免外层默认 item_spacing 把列距叠加变大
+            ui.spacing_mut().item_spacing.x = 0.0;
+            form_column(ui, p, col_w, left_label, gap, left_add);
+            ui.add_space(COLUMN_GAP);
+            form_column(ui, p, col_w, right_label, gap, right_add);
+        });
+    });
+}
+
+/// `two_column_form_row` 的单列：标签固定 `LABEL_W`，控件铺满本列剩余宽度。
+fn form_column(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    col_w: f32,
+    label: &str,
+    gap: f32,
+    add: impl FnOnce(&mut egui::Ui, f32),
+) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(col_w, FORM_CTRL_H),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.scope(|ui| {
+                ui.set_min_width(LABEL_W);
+                ui.label(body(label).color(p.muted));
+            });
+            ui.add_space(gap);
+            let ctrl_w = (col_w - LABEL_W - gap).max(60.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(ctrl_w, FORM_CTRL_H),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_max_width(ctrl_w);
+                    add(ui, ctrl_w);
+                },
+            );
+        },
+    );
+}
+
+/// 与输入框/下拉框同宽同高、同底色描边的全宽数字输入框。
+///
+/// `DragValue` 默认是小小的紧凑按钮；这里在局部 scope 里套用输入框配色，并把
+/// 它撑满整列宽度、左对齐（点击后可直接输入，左右拖动可微调），与左边的下拉框
+/// 形成对称的「一对控件」；同时屏蔽 egui 自带英文拖拽提示，只留中文说明。
+#[allow(clippy::too_many_arguments)]
+fn number_field(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    value: &mut u32,
+    min: u32,
+    max: u32,
+    suffix: &str,
+    width: f32,
+    hover_text: &str,
+) {
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size = egui::vec2(width, FORM_CTRL_H);
+        ui.spacing_mut().button_padding = egui::vec2(10.0, 7.0);
+        ui.style_mut().explanation_tooltips = false;
+        apply_soft_visuals(ui.visuals_mut(), p, p.field, p.border, p.text);
+        ui.visuals_mut().extreme_bg_color = p.field;
+        ui.visuals_mut().selection.bg_fill = p.accent.gamma_multiply(0.35);
+        ui.visuals_mut().selection.stroke = Stroke::new(1.0, p.accent);
+        // top_down(Align::Min) 让 DragValue 内部 AtomLayout 左对齐（与输入框/下拉框一致），
+        // 同时它仍撑满 width×FORM_CTRL_H 的控件区
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, FORM_CTRL_H),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                let resp = ui.add(
+                    egui::DragValue::new(value)
+                        .range(min..=max)
+                        .speed(1)
+                        .suffix(suffix)
+                        .min_decimals(0)
+                        .max_decimals(0),
+                );
+                if !hover_text.is_empty() {
+                    resp.on_hover_text(hover_text);
+                }
             },
         );
     });
@@ -4621,6 +5020,7 @@ mod test_util {
             tx,
             Arc::new(AtomicBool::new(false)),
             ClipboardSync::for_tests(),
+            WebdavService::for_tests(),
         )
     }
 }
@@ -4686,6 +5086,35 @@ mod tests {
             !app.has_unsaved_changes() && app.sensitive_words_input.input.is_empty(),
             "丢弃改动要把标签框里的半截文字一起清掉"
         );
+    }
+
+    /// WebDAV 设置同样参与「有改动未保存」判断；选「不保存」必须整份回滚（含密码）。
+    #[test]
+    fn webdav_edits_count_as_unsaved_and_discard_rolls_back() {
+        let mut app = test_util::app(Config::default(), |_| {});
+        app.edit.webdav.enabled = true;
+        assert!(app.has_unsaved_changes(), "打开 WebDAV 总开关必须算未保存");
+        app.discard_changes();
+        assert!(!app.has_unsaved_changes());
+        assert!(!app.edit.webdav.enabled);
+
+        app.edit.webdav.server_url = "https://dav.example.com/dav".into();
+        assert!(
+            app.has_unsaved_changes(),
+            "改 WebDAV 服务器地址必须算未保存"
+        );
+        app.edit = app.saved.clone();
+        app.edit.webdav.password = "p".into();
+        assert!(app.has_unsaved_changes(), "改 WebDAV 密码必须算未保存");
+        app.edit = app.saved.clone();
+        app.edit.webdav.image_max_mb = 20;
+        assert!(app.has_unsaved_changes(), "改图片大小上限必须算未保存");
+        app.edit = app.saved.clone();
+        app.edit.webdav.pull_interval_seconds = 45;
+        assert!(app.has_unsaved_changes(), "改拉取间隔必须算未保存");
+        app.discard_changes();
+        assert_eq!(app.edit.webdav.image_max_mb, 5);
+        assert_eq!(app.edit.webdav.pull_interval_seconds, 30);
     }
 
     /// 回归：有未保存改动时点「导入配置」必须拦住，不能把刚改的内容静默覆盖掉。
@@ -5699,9 +6128,9 @@ mod layout {
     /// 识别选项页如今除了通用识别开关，还承载当前服务商专属设置（豆包最多）；
     /// 页面本身可滚动，给一个比旧预算宽裕的上限，只防布局异常撑高。
     const OPTIONS_MAX_H: f32 = 1100.0;
-    /// 设备互联页：总开关 + 本机设备信息 + 两个配对方向 + 已配对设备列表 + 说明，
-    /// 内容天然比旧的三页多；页面可滚动，预算按实测留出余量，只防布局异常撑高。
-    const P2P_MAX_H: f32 = 760.0;
+    /// 设备互联页：局域网 P2P 卡片 + WebDAV 云端同步卡片（两张独立卡片），
+    /// 内容比旧的三页多；页面可滚动，预算按实测留出余量，只防布局异常撑高。
+    const P2P_MAX_H: f32 = 1800.0;
 
     impl Snapshot {
         fn sizes(&self) -> impl Iterator<Item = (f32, f32)> + '_ {
@@ -5913,6 +6342,141 @@ mod layout {
         }
     }
 
+    /// WebDAV 云端同步设置区放在「设备互联」页里：必填控件/开关/状态项齐全，
+    /// 580 与最窄 520 窗口下都不能把面板撑宽，内容高度在预算内。
+    #[test]
+    fn webdav_section_lives_in_p2p_page_with_required_controls() {
+        let mut cfg = Config::default();
+        cfg.webdav.enabled = true;
+        cfg.webdav.server_url =
+            "https://dav.jianguoyun.com/dav/very/long/path/with/many/words".into();
+        cfg.webdav.username = "alice@example.com".into();
+        cfg.webdav.remote_path = "xime-clipboard-folder".into();
+        cfg.webdav.password = "secret-password".into();
+        cfg.webdav.image_max_mb = 20;
+        cfg.webdav.pull_interval_seconds = 3;
+        // 高度给足，保证 WebDAV 卡片整块都在可见区域内被绘制出来（页面本身可滚动）
+        for w in [580.0, 520.0] {
+            let snap = probe_tab(cfg.clone(), w, 2600.0, |_| {}, Tab::P2P);
+            let left_label = snap
+                .texts
+                .iter()
+                .find(|t| t.s == "图片上限")
+                .expect("应绘制「图片上限」标签");
+            let right_label = snap
+                .texts
+                .iter()
+                .find(|t| t.s == "拉取间隔")
+                .expect("应绘制「拉取间隔」标签");
+            // 同一行、左图片上限右拉取间隔
+            assert!(
+                (left_label.y - right_label.y).abs() <= 1.0,
+                "{w} 宽时两个标签不在同一行：{} vs {}",
+                left_label.y,
+                right_label.y
+            );
+            assert!(
+                right_label.x > left_label.x + 100.0,
+                "{w} 宽时「拉取间隔」应在右侧一列：{} vs {}",
+                left_label.x,
+                right_label.x
+            );
+            // 两个控件（下拉框与数字输入框）都是输入框底色、等宽等高、水平对齐
+            let field_fill = [0xF0, 0xF2, 0xFC, 0xFF];
+            let controls: Vec<&RectI> = snap
+                .rects
+                .iter()
+                .filter(|r| {
+                    r.fill == field_fill
+                        && (r.y - left_label.y).abs() <= 20.0
+                        && (28.0..=34.0).contains(&r.h)
+                })
+                .collect();
+            assert_eq!(
+                controls.len(),
+                2,
+                "{w} 宽时应恰好有下拉框与数字输入框两个控件：{controls:?}"
+            );
+            assert!(
+                (controls[0].w - controls[1].w).abs() <= 0.75,
+                "{w} 宽时两个控件应等宽对称：{:?}",
+                controls
+            );
+            assert!(
+                (controls[0].h - controls[1].h).abs() <= 1.0,
+                "{w} 宽时两个控件应等高：{:?}",
+                controls
+            );
+            assert!(
+                (controls[0].y - controls[1].y).abs() <= 1.0,
+                "{w} 宽时两个控件应水平对齐：{:?}",
+                controls
+            );
+            assert!(controls[0].x < controls[1].x);
+            // 两个控件里的文字（20 MB / 3 秒）也在同一水平线上，且左对齐进各自输入框
+            let left_value = snap
+                .texts
+                .iter()
+                .find(|t| t.s == "20 MB")
+                .expect("应绘制当前图片上限 20 MB");
+            let right_value = snap
+                .texts
+                .iter()
+                .find(|t| t.s == "3")
+                .expect("应绘制当前拉取间隔 3");
+            let right_unit = snap
+                .texts
+                .iter()
+                .find(|t| t.s == " 秒")
+                .expect("应绘制拉取间隔单位 秒");
+            assert!(
+                (left_value.y - right_value.y).abs() <= 1.0,
+                "{w} 宽时两个控件文字不在同一高度：{} vs {}",
+                left_value.y,
+                right_value.y
+            );
+            assert!(
+                right_value.x > controls[1].x && right_value.x < controls[1].x + 24.0,
+                "{w} 宽时数字应左对齐在输入框内侧：text_x={} ctrl_x={}",
+                right_value.x,
+                controls[1].x
+            );
+            assert!(right_unit.x > right_value.x);
+            for label in [
+                "WebDAV 云端同步（不同网络）",
+                "启用 WebDAV 同步",
+                "自动双向同步",
+                "文字同步",
+                "图片同步",
+                "图片上限",
+                "拉取间隔",
+                "WebDAV 服务器",
+                "服务器",
+                "用户名",
+                "密码",
+                "远程目录",
+                "测试连接",
+                "立即同步",
+                "保存配置",
+                "同步状态",
+                "连接状态：",
+                "最近同步时间：",
+                "最近同步结果：",
+                "最近同步内容：",
+            ] {
+                assert!(
+                    snap.text_y(label).is_some(),
+                    "{w} 宽的设备互联页缺少 WebDAV 控件「{label}」"
+                );
+            }
+            let widest = snap.rects.iter().map(|r| r.w).fold(0.0f32, f32::max);
+            assert!(
+                widest <= w + 0.5,
+                "{w} 宽的 WebDAV 设置把面板撑宽了：{widest}"
+            );
+        }
+    }
+
     /// 验收线 2：每个页签内容高度在合理预算内（窗口可滚动），卡片每页一张。
     /// 识别选项页现在承载服务商专属设置，高度预算单独放宽。
     #[test]
@@ -5934,10 +6498,12 @@ mod layout {
                 "{:?} 页内容总高 {h}px，超了（预算 {budget}px）",
                 tab
             );
+            // 设备互联页现在有两张独立卡片：局域网 P2P + WebDAV 云端同步
+            let expected_cards = if tab == Tab::P2P { 2 } else { 1 };
             assert_eq!(
                 snap.card_count([255, 255, 255, 255]),
-                1,
-                "{:?} 页应有且仅有一张内容卡",
+                expected_cards,
+                "{:?} 页内容卡数量不对",
                 tab
             );
         }

@@ -1,13 +1,15 @@
 [package]
 name = "bbvoxi"
-# Cargo 要求 version 为 SemVer 三段式（1.8.0）；界面上以 v1.8.0 原样显示，
+# Cargo 要求 version 为 SemVer 三段式（1.8.1）；界面上以 v1.8.1 原样显示，
 # 主人靠它分辨"我测的到底是不是新版"，**自动更新也是拿它跟 GitHub 上的最新版本比**。
 # 发新版时务必改这里（只改发布产物名不行），详见 README「发布新版本」一节。
 # 1.8.0：设备互联（XIME 官方 P2P 配对 + 双向纯文本剪贴板）、许可证改 GPL-3.0-or-later。
-version = "1.8.0"
+# 1.8.1：设备互联页新增 WebDAV 云端剪贴板同步（文字 + 图片、1~600 秒拉取间隔、
+# DPAPI 密码保护、共享回声防循环），兼容 XIME 官方 webdav-clipboard-sync 1.1.0 插件。
+version = "1.8.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "BBVoxi - Windows 语音输入法：按住快捷键说话，松开即自动输入；支持 XIME 设备互联与双向纯文本剪贴板同步"
+description = "BBVoxi - Windows 语音输入法：按住快捷键说话，松开即自动输入；支持 XIME 设备互联、局域网 P2P 与 WebDAV 云端剪贴板同步（文字/图片）"
 # 实际最低版本取完整 Windows 依赖树中声明的最高 MSRV：egui/eframe 0.35 要求 1.92；
 # 新增的 xime-p2p 为 Edition 2024（≥1.85），其加密依赖最高要求 1.89。因此本版起需要 1.92+。
 rust-version = "1.92"
@@ -50,7 +52,8 @@ windows = { version = "0.62.2", features = [
     "Win32_System_DataExchange",      # 剪贴板读写（兜底粘贴用）
     "Win32_System_LibraryLoader",     # 取本程序模块句柄：创建悬浮条毛玻璃下层窗口
     "Win32_System_Memory",            # GlobalAlloc：剪贴板内存必须内核托管
-    "Win32_System_Ole",               # CF_UNICODETEXT 常量
+    "Win32_System_Ole",               # CF_UNICODETEXT / CF_DIB / CF_DIBV5 常量
+    "Win32_Security_Cryptography",    # DPAPI：WebDAV 密码加密保存（不落明文）
     "Win32_Graphics_Gdi",             # SetWindowRgn/CreateRoundRectRgn：悬浮条圆角窗口
     "Win32_Graphics_Dwm",             # DwmEnableBlurBehindWindow：恢复悬浮条前景逐像素透明
     "Win32_UI_Input_KeyboardAndMouse",
@@ -72,7 +75,17 @@ ureq = { version = "~3.2", default-features = false, features = [
     "win-system-proxy",
 ] }
 # 校验下载下来的 exe 的 SHA-256（GitHub 每个发布资产都公布了这个指纹）
+# 同时用于 WebDAV 剪贴板同步的内容去重（与 Xime 协议一致：SHA-256 小写 hex）
 sha2 = "0.10.9"
+# WebDAV 剪贴板图片解码（Windows 剪贴板 DIB/PNG 与 Xime 图片格式互转）。
+# 只开需要的格式，不启用 rayon：同步线程单线程处理，避免多余依赖和体积。
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
+    "bmp",
+] }
 # 安全替换**正在运行的自己**：Windows 不许覆盖运行中的 exe，这个库按标准姿势做
 # 「旧的改名让位 → 新的就位 → 下次启动清掉旧文件」，比自己手写可靠
 self-replace = "1.5.0"

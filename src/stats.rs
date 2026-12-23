@@ -142,6 +142,10 @@ impl Stats {
 }
 
 /// 原子累加，溢出时停在 u64::MAX（正常用一辈子也到不了）
+///
+/// 注：`fetch_update` 在更新的 Rust 里被改名为 `try_update`（1.95 起），
+/// 但项目 MSRV 是 1.92，这里保留旧名并屏蔽弃用提示。
+#[allow(deprecated)]
 fn saturating_add(cell: &AtomicU64, value: u64) {
     let _ = cell.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
         Some(cur.saturating_add(value))

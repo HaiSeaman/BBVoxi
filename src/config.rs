@@ -437,6 +437,175 @@ pub struct ClipboardSyncConfig {
     pub enabled: bool,
 }
 
+/// WebDAV 同步的单张图片大小限制（MB）：默认 5，范围 1~20（与 Xime 设置页范围一致）。
+pub const WEBDAV_IMAGE_MAX_MB_DEFAULT: u32 = 5;
+pub const WEBDAV_IMAGE_MAX_MB_MIN: u32 = 1;
+pub const WEBDAV_IMAGE_MAX_MB_MAX: u32 = 20;
+
+/// 自动拉取远端的最小间隔（秒）：默认 30，范围 1~600（与 Xime 插件 `pull_interval_seconds` 一致）。
+pub const WEBDAV_PULL_INTERVAL_DEFAULT_SECS: u32 = 30;
+pub const WEBDAV_PULL_INTERVAL_MIN_SECS: u32 = 1;
+pub const WEBDAV_PULL_INTERVAL_MAX_SECS: u32 = 600;
+
+/// Xime 兼容的 WebDAV 云端剪贴板同步配置（默认关闭，由用户自己启用）。
+///
+/// 协议参数与 Xime 官方插件 `webdav-clipboard-sync` 1.1.0 一致：
+/// 服务器地址、用户名、密码、远程目录（留空为根目录）。
+/// 密码只以 Windows DPAPI 密文（`password_enc`，Base64）写入 `config.json`；
+/// 内存中的明文 `password` 不参与序列化，也不进入配置备份。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebdavConfig {
+    /// WebDAV 同步总开关（默认关闭）
+    pub enabled: bool,
+    /// 自动双向同步：本地复制自动上传 + 定时拉取远端；关闭后只能手动「立即同步」
+    pub auto_sync: bool,
+    /// 同步文字（默认开）
+    pub sync_text: bool,
+    /// 同步图片（默认开）
+    pub sync_image: bool,
+    /// 单张图片大小限制（MB，1~20，默认 5）
+    pub image_max_mb: u32,
+    /// 自动双向同步时定时拉取远端的间隔（秒，1~600，默认 30；与 Xime 插件
+    /// `pull_interval_seconds` 同名同范围；数值越小越及时，但太小易触发服务器 503 限流）
+    pub pull_interval_seconds: u32,
+    /// WebDAV 服务器地址（例如 https://dav.jianguoyun.com/dav/）
+    pub server_url: String,
+    /// 用户名（留空时不发送认证头，与官方插件一致）
+    pub username: String,
+    /// 远程目录（留空为根目录，形如 xime）
+    pub remote_path: String,
+    /// DPAPI 加密后的密码密文（Base64）；仅落盘，不导出到备份
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password_enc: String,
+    /// 内存中的明文密码：不序列化（`#[serde(skip)]`），界面输入与连接使用
+    #[serde(skip)]
+    pub password: String,
+}
+
+impl Default for WebdavConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_sync: true,
+            sync_text: true,
+            sync_image: true,
+            image_max_mb: WEBDAV_IMAGE_MAX_MB_DEFAULT,
+            pull_interval_seconds: WEBDAV_PULL_INTERVAL_DEFAULT_SECS,
+            server_url: String::new(),
+            username: String::new(),
+            remote_path: String::new(),
+            password_enc: String::new(),
+            password: String::new(),
+        }
+    }
+}
+
+/// Debug 输出对密码（明文与密文）一律脱敏，避免排障/崩溃信息意外把密码写进日志。
+impl std::fmt::Debug for WebdavConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebdavConfig")
+            .field("enabled", &self.enabled)
+            .field("auto_sync", &self.auto_sync)
+            .field("sync_text", &self.sync_text)
+            .field("sync_image", &self.sync_image)
+            .field("image_max_mb", &self.image_max_mb)
+            .field("pull_interval_seconds", &self.pull_interval_seconds)
+            .field("server_url", &self.server_url)
+            .field("username", &self.username)
+            .field("remote_path", &self.remote_path)
+            .field(
+                "password_enc",
+                &if self.password_enc.is_empty() {
+                    "<空>"
+                } else {
+                    "<已脱敏>"
+                },
+            )
+            .field(
+                "password",
+                &if self.password.is_empty() {
+                    "<空>"
+                } else {
+                    "<已脱敏>"
+                },
+            )
+            .finish()
+    }
+}
+
+impl WebdavConfig {
+    /// 设置里的单张图片上限（字节）。
+    pub fn image_max_bytes(&self) -> u64 {
+        let mb = self
+            .image_max_mb
+            .clamp(WEBDAV_IMAGE_MAX_MB_MIN, WEBDAV_IMAGE_MAX_MB_MAX) as u64;
+        mb * 1024 * 1024
+    }
+
+    /// 自动双向同步的拉取间隔（已夹在 1~600 秒范围内）。
+    pub fn pull_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(
+            self.pull_interval_seconds
+                .clamp(WEBDAV_PULL_INTERVAL_MIN_SECS, WEBDAV_PULL_INTERVAL_MAX_SECS)
+                as u64,
+        )
+    }
+
+    /// 把内存明文密码用 DPAPI 加密成密文（只调用在准备落盘的副本上）。
+    /// 空密码会清空密文；加密失败返回错误（绝不回退成明文保存）。
+    pub fn seal_password(&mut self) -> Result<()> {
+        self.password_enc = crate::webdav::secret::protect(&self.password)
+            .context("加密 WebDAV 密码失败，未写入配置")?;
+        Ok(())
+    }
+
+    /// 从 DPAPI 密文解密到内存明文密码（加载配置时调用）。
+    /// 失败返回错误由调用方记录，日志里不打印密码或密文。
+    pub fn unseal_password(&mut self) -> Result<()> {
+        self.password = crate::webdav::secret::unprotect(&self.password_enc)?;
+        Ok(())
+    }
+
+    /// 去掉服务器地址/用户名/远程目录的首尾空白，并把图片大小限制夹回 1~20。
+    /// 返回是否有改动（与 `Config::trim_text_fields` 的约定一致）。
+    pub fn normalize(&mut self) -> bool {
+        let mut changed = false;
+        for field in [
+            &mut self.server_url,
+            &mut self.username,
+            &mut self.remote_path,
+        ] {
+            let trimmed = field.trim();
+            if trimmed.len() != field.len() {
+                *field = trimmed.to_string();
+                changed = true;
+            }
+        }
+        let mb = self
+            .image_max_mb
+            .clamp(WEBDAV_IMAGE_MAX_MB_MIN, WEBDAV_IMAGE_MAX_MB_MAX);
+        if mb != self.image_max_mb {
+            self.image_max_mb = mb;
+            changed = true;
+        }
+        let interval = self
+            .pull_interval_seconds
+            .clamp(WEBDAV_PULL_INTERVAL_MIN_SECS, WEBDAV_PULL_INTERVAL_MAX_SECS);
+        if interval != self.pull_interval_seconds {
+            self.pull_interval_seconds = interval;
+            changed = true;
+        }
+        changed
+    }
+
+    /// 清空密码（明文与密文）：配置备份导出/导入时调用，备份不携带 WebDAV 密码。
+    pub fn clear_password(&mut self) {
+        self.password.clear();
+        self.password_enc.clear();
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -450,6 +619,8 @@ pub struct Config {
     pub theme: ThemeMode,
     /// 与 XIME 手机的局域网 P2P 剪贴板同步（只存开关；身份 / 配对表另存 `p2p/`）。
     pub clipboard_sync: ClipboardSyncConfig,
+    /// 与 XIME 手机的 WebDAV 云端剪贴板同步（不同网络也能用；默认关闭）。
+    pub webdav: WebdavConfig,
 }
 
 impl Default for Config {
@@ -467,6 +638,7 @@ impl Default for Config {
             options: Options::default(),
             theme: ThemeMode::default(),
             clipboard_sync: ClipboardSyncConfig::default(),
+            webdav: WebdavConfig::default(),
         }
     }
 }
@@ -657,11 +829,19 @@ fn load_from(file: &std::path::Path) -> Result<(Config, bool)> {
     // ponytail: 配置损坏时回退默认值，不让用户被一个坏文件卡死
     match serde_json::from_str::<Config>(&text) {
         Ok(mut cfg) => {
+            // WebDAV 密码（如已保存）用 DPAPI 解密回内存；失败只记日志，不阻止启动，
+            // 由主人到「设备互联」页重新填写密码即可。日志绝不打印密码/密文。
+            if let Err(e) = cfg.webdav.unseal_password() {
+                crate::log::log(format!(
+                    "已保存的 WebDAV 密码无法解密（可能更换了 Windows 账户或电脑，{e}）：请在「设备互联」页重新填写密码"
+                ));
+            }
             let volume_fixed = clamp_sound_volume(&mut cfg);
             let engine_fixed = normalize_tencent_engine(&mut cfg);
             let qwen_fixed = normalize_qwen_options(&mut cfg);
+            let webdav_fixed = cfg.webdav.normalize();
             let migrated = migrate(&mut cfg);
-            if migrated || volume_fixed || engine_fixed || qwen_fixed {
+            if migrated || volume_fixed || engine_fixed || qwen_fixed || webdav_fixed {
                 // 写回**读的那个文件**（`save_to(file)`），不是默认路径：
                 // 否则从一个非默认路径读进来时，会把主人真正的配置覆盖掉。
                 if let Err(e) = cfg.save_to(file) {
@@ -790,6 +970,8 @@ pub(crate) fn normalize_imported(mut cfg: Config) -> Config {
     let _ = normalize_qwen_options(&mut cfg);
     let _ = migrate(&mut cfg);
     cfg.trim_text_fields();
+    // 备份文件不携带 WebDAV 密码（也不接受手工塞进来的密文）：导入后需要重新填写
+    cfg.webdav.clear_password();
     cfg
 }
 
@@ -815,6 +997,7 @@ impl Config {
                 *field = trimmed.to_string();
             }
         }
+        let _ = self.webdav.normalize();
     }
 
     pub fn save(&self) -> Result<()> {
@@ -822,7 +1005,10 @@ impl Config {
     }
 
     pub fn save_to(&self, path: &std::path::Path) -> Result<()> {
-        let json = serde_json::to_string_pretty(self)?;
+        // 绝不能把 WebDAV 明文密码写进配置文件：在内存副本里先用 DPAPI 加密成密文再序列化
+        let mut disk = self.clone();
+        disk.webdav.seal_password()?;
+        let json = serde_json::to_string_pretty(&disk)?;
         crate::storage::atomic_write(path, json.as_bytes())?;
         Ok(())
     }
@@ -1892,5 +2078,125 @@ mod tests {
         // 关闭总开关只改这一个字段，不碰凭据
         cfg.clipboard_sync.enabled = false;
         assert_eq!(cfg.qwen.api_key, "sk-qwen-keep");
+    }
+
+    /// WebDAV 默认关闭；老配置里没有 webdav 字段时读成默认值（不悄悄启用同步）。
+    #[test]
+    fn webdav_defaults_are_disabled_and_import_normalizes() {
+        let d = WebdavConfig::default();
+        assert!(!d.enabled, "WebDAV 默认必须关闭，由用户自己启用");
+        assert!(d.auto_sync && d.sync_text && d.sync_image);
+        assert_eq!(d.image_max_mb, WEBDAV_IMAGE_MAX_MB_DEFAULT);
+        assert_eq!(d.pull_interval_seconds, WEBDAV_PULL_INTERVAL_DEFAULT_SECS);
+        assert_eq!(
+            d.pull_interval_seconds, 30,
+            "拉取间隔默认 30 秒（与 Xime 插件一致）"
+        );
+        assert_eq!(d.pull_interval(), std::time::Duration::from_secs(30));
+        assert!(d.server_url.is_empty() && d.username.is_empty() && d.remote_path.is_empty());
+
+        let old_json = r#"{"version":3,"provider":"qwen","hotkey":"ctrl+win",
+            "qwen":{},"doubao":{},"tencent":{},"options":{},"clipboard_sync":{"enabled":true}}"#;
+        let cfg: Config = serde_json::from_str(old_json).expect("老配置必须能读");
+        assert_eq!(cfg.webdav, WebdavConfig::default());
+        assert!(cfg.clipboard_sync.enabled, "老字段要原样保留");
+
+        let mut imported = Config::default();
+        imported.webdav.server_url = "  https://host/dav/  ".into();
+        imported.webdav.username = " alice\n".into();
+        imported.webdav.remote_path = " xime ".into();
+        imported.webdav.image_max_mb = 999;
+        imported.webdav.pull_interval_seconds = 0;
+        imported.webdav.password = "backup-plain".into();
+        imported.webdav.password_enc = "cipher".into();
+        let normalized = normalize_imported(imported);
+        assert_eq!(normalized.webdav.server_url, "https://host/dav/");
+        assert_eq!(normalized.webdav.username, "alice");
+        assert_eq!(normalized.webdav.remote_path, "xime");
+        assert_eq!(normalized.webdav.image_max_mb, WEBDAV_IMAGE_MAX_MB_MAX);
+        assert_eq!(
+            normalized.webdav.pull_interval_seconds, WEBDAV_PULL_INTERVAL_MIN_SECS,
+            "0 秒应被夹回下限 1 秒"
+        );
+        // 上限同样夹回 600 秒，且 pull_interval() 始终返回夹紧后的值
+        let mut over = WebdavConfig {
+            pull_interval_seconds: 9999,
+            ..WebdavConfig::default()
+        };
+        assert_eq!(over.pull_interval(), std::time::Duration::from_secs(600));
+        over.normalize();
+        assert_eq!(over.pull_interval_seconds, WEBDAV_PULL_INTERVAL_MAX_SECS);
+        let under = WebdavConfig {
+            pull_interval_seconds: 0,
+            ..WebdavConfig::default()
+        };
+        assert_eq!(under.pull_interval(), std::time::Duration::from_secs(1));
+        // 新字段会随配置 JSON 持久化并在读回后保留
+        let mut saved = Config::default();
+        saved.webdav.pull_interval_seconds = 123;
+        let back: Config = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(back.webdav.pull_interval_seconds, 123);
+        assert!(
+            normalized.webdav.password.is_empty() && normalized.webdav.password_enc.is_empty(),
+            "备份导入不能携带 WebDAV 密码（无论明文还是密文）"
+        );
+    }
+
+    /// WebDAV 密码必须经 DPAPI 加密后落盘：文件里绝无明文，重新加载能解回原密码。
+    #[test]
+    fn webdav_password_is_encrypted_on_disk_and_restored_on_load() {
+        let dir = std::env::temp_dir().join(format!("bbvoxi-webdav-cfg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let mut cfg = Config::default();
+        cfg.webdav.enabled = true;
+        cfg.webdav.server_url = "https://dav.example.com/dav".into();
+        cfg.webdav.username = "alice".into();
+        cfg.webdav.password = "p@ss-密码-123".into();
+        cfg.save_to(&path).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("p@ss-密码-123"), "配置文件绝不能有明文密码");
+        assert!(
+            !raw.contains("\"password\""),
+            "明文 password 字段不参与序列化"
+        );
+        assert!(raw.contains("password_enc"), "应保存 DPAPI 密文");
+        // Debug 输出也不能泄露密码（记录日志/排障时的意外途径）
+        let dump = format!("{:?}", cfg.webdav);
+        assert!(
+            !dump.contains("p@ss-密码-123"),
+            "Debug 不能含明文密码：{dump}"
+        );
+        assert!(!dump.contains("\"password_enc\": \""), "{dump}");
+
+        let (back, first_run) = load_from(&path).expect("应能正常读回");
+        assert!(!first_run);
+        assert!(back.webdav.enabled);
+        assert_eq!(
+            back.webdav.password, "p@ss-密码-123",
+            "加载后应解密回原密码"
+        );
+        assert_eq!(back.webdav.username, "alice");
+
+        // 空密码不写 password_enc 字段
+        let mut empty = Config::default();
+        empty.webdav.server_url = "https://dav.example.com/dav".into();
+        empty.save_to(&path).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("password_enc"));
+        let (back, _) = load_from(&path).unwrap();
+        assert!(back.webdav.password.is_empty());
+
+        // 密文损坏（比如换了电脑）：解密失败只记录，不阻止加载，不崩溃
+        let mut broken = raw.clone();
+        broken = broken.replace(
+            "\"server_url\": \"https://dav.example.com/dav\"",
+            "\"server_url\": \"https://dav.example.com/dav\", \"password_enc\": \"aGVsbG8=\"",
+        );
+        assert!(broken.contains("password_enc"), "测试构造的坏密文应写入");
+        std::fs::write(&path, broken).unwrap();
+        let (back, _) = load_from(&path).expect("密文解不开也不能阻止启动");
+        assert!(back.webdav.password.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

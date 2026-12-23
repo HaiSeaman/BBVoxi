@@ -835,6 +835,8 @@ fn handle_remote_clipboard(ctx: &mut Ctx, profile: Profile) {
         Ok(()) => {
             let seq = unsafe { GetClipboardSequenceNumber() };
             ctx.guard.note_remote_write(&hash, seq, now);
+            // 同时登记到共享回声表：WebDAV 渠道的监听线程看到这次写入后不再重复上传
+            super::shared_echo::note_engine_write(&hash, seq);
             crate::log::log("P2P：已接收远端剪贴板并写入本机（方向：Android → Windows）");
             mark_activity(ctx, SyncDirection::ToWindows, now);
         }
@@ -861,6 +863,10 @@ fn pump_local(ctx: &mut Ctx) {
     let did = identity.did().to_hex();
     for change in changes {
         let now = Instant::now();
+        // 另一条同步渠道（WebDAV）刚把远端内容写回剪贴板：不要再通过 P2P 发一遍（防重复/循环）
+        if super::shared_echo::is_engine_echo(&events::text_hash(&change.text), change.seq, now) {
+            continue;
+        }
         match ctx.guard.on_local(&change.text, change.seq, now) {
             LocalAction::Send => {
                 let profile = Profile::from_text(change.text, Some(did.clone()));

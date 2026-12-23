@@ -17,6 +17,7 @@ mod devices;
 mod events;
 mod pairing;
 mod service;
+pub(crate) mod shared_echo;
 mod state;
 mod watcher;
 

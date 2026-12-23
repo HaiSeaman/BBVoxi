@@ -1058,8 +1058,10 @@ mod tests {
             .expect("需要 BBVOXI_QWEN_PCM（16k/16bit/mono 裸 PCM）");
         let raw = std::fs::read(&path).expect("读取 PCM 文件失败");
         let samples: Vec<i16> = raw
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c))
             .collect();
 
         let mut outs = Vec::new();
