@@ -6,6 +6,7 @@ mod autostart;
 mod backup;
 mod clipboard;
 mod clipboard_sync;
+mod clipboard_watcher;
 mod config;
 mod history;
 mod hotkey;
@@ -203,9 +204,9 @@ fn window_geometry() -> (f32, f32, [f32; 2]) {
         use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
         let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
         if sw > 0 && sh > 0 {
-            // 580：设置行改成「左标题+说明、右开关」的行卡片后需要更多横向空间，
-            // 500 宽时说明只剩十几个字的宽度；580 在 1024 宽的最小屏幕上也放得下
-            let w = 580.0f32;
+            // 640：第二步版面调整（每页拆成多张带标题的卡片）后给正文更多横向呼吸空间；
+            // 1024 宽的最小屏幕也放得下，最小宽度仍是 520（见 min_inner_size）。
+            let w = 640.0f32;
             // 预留标题栏与任务栏的空间
             let h = ((sh as f32) - 160.0).clamp(560.0, 900.0);
             let x = ((sw as f32) - w) / 2.0;
@@ -213,7 +214,7 @@ fn window_geometry() -> (f32, f32, [f32; 2]) {
             return (w, h, [x, y]);
         }
     }
-    (580.0, 780.0, [120.0, 80.0])
+    (640.0, 780.0, [120.0, 80.0])
 }
 
 /// 单实例保护：命名互斥量已存在说明已有实例在运行；第二个实例再通过
@@ -279,42 +280,144 @@ fn single_instance_lock_waiting(timeout: Duration) -> bool {
     }
 }
 
-/// egui 默认字体不含中文字形，必须挂一个系统字体，否则中文全是豆腐块。
+/// egui 默认字体不含中文字形，必须挂系统字体，否则中文全是豆腐块。
+///
+/// 字体分工（「统一清爽紫调」第一步精修）：
+/// - 英文数字优先 Segoe UI（Windows 自带），比微软雅黑里的拉丁字母更干净；
+/// - 中文用微软雅黑常规（msyh.ttc），粗体用微软雅黑粗体（msyhbd.ttc）；
+/// - 额外注册一个粗体字族 `bold`（见 `ui::BOLD_FAMILY`）：egui 的 `.strong()` 只改颜色
+///   不会真的加粗，标题/行标题/选中页签/主按钮统一用这个字族显式绘字。
+///
+/// 某个字体文件读不到时会自动退回已有字体，最坏情况只是没有粗体，不会报错。
 fn setup_cjk_font(ctx: &egui::Context) {
-    const CANDIDATES: [&str; 2] = [
+    const CJK_CANDIDATES: [&str; 2] = [
         "C:\\Windows\\Fonts\\msyh.ttc",
         "C:\\Windows\\Fonts\\simhei.ttf",
     ];
+    const CJK_BOLD: &str = "C:\\Windows\\Fonts\\msyhbd.ttc";
+    const LATIN: &str = "C:\\Windows\\Fonts\\segoeui.ttf";
+    const LATIN_BOLD: &str = "C:\\Windows\\Fonts\\segoeuib.ttf";
+
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         "hud".to_owned(),
         egui::FontData::from_static(include_bytes!("../assets/fonts/BBVoxiHudDigits.ttf")).into(),
     );
-    // 悬浮条计时专用圆体（M PLUS Rounded 1c ExtraBold，仅裁剪保留数字与冒号，SIL OFL 1.1）。
-    fonts.families.insert(
-        egui::FontFamily::Name("hud".into()),
-        vec!["hud".to_owned(), "cjk".to_owned()],
-    );
-    // 中文优先用微软雅黑；等宽族（键帽、设置页数值）仍让自带等宽字体排第一、中文兜底。
-    match CANDIDATES.iter().find_map(|p| std::fs::read(p).ok()) {
+
+    // 英文/数字字体（找不到就跳过，交给后面的中文/默认字体兜底）
+    let mut latin_ok = false;
+    if let Ok(data) = std::fs::read(LATIN) {
+        fonts
+            .font_data
+            .insert("latin".to_owned(), egui::FontData::from_owned(data).into());
+        latin_ok = true;
+    }
+    let mut latin_bold_ok = false;
+    if let Ok(data) = std::fs::read(LATIN_BOLD) {
+        fonts.font_data.insert(
+            "latin_bold".to_owned(),
+            egui::FontData::from_owned(data).into(),
+        );
+        latin_bold_ok = true;
+    }
+
+    // 中文：常规 + 粗体；等宽族（键帽、设备 ID）仍让自带等宽字体排第一、中文兜底。
+    let mut cjk_ok = false;
+    match CJK_CANDIDATES.iter().find_map(|p| std::fs::read(p).ok()) {
         Some(data) => {
             fonts
                 .font_data
                 .insert("cjk".to_owned(), egui::FontData::from_owned(data).into());
             fonts
                 .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .insert(0, "cjk".to_owned());
-            fonts
-                .families
                 .entry(egui::FontFamily::Monospace)
                 .or_default()
                 .push("cjk".to_owned());
+            cjk_ok = true;
         }
         None => log::log("未找到系统中文字体，界面中文可能显示为方块"),
     }
+    let mut cjk_bold_ok = false;
+    if let Ok(data) = std::fs::read(CJK_BOLD) {
+        fonts.font_data.insert(
+            "cjk_bold".to_owned(),
+            egui::FontData::from_owned(data).into(),
+        );
+        cjk_bold_ok = true;
+    }
+
+    // 悬浮条计时专用圆体（M PLUS Rounded 1c ExtraBold，仅裁剪保留数字与冒号，SIL OFL 1.1）。
+    // 中文字体缺失时绝不能在字族里引用不存在的 "cjk"（egui 会直接 panic），所以按实际
+    // 加载结果拼兜底：有中文就接上，没有就只留数字字体。
+    let mut hud_family = vec!["hud".to_owned()];
+    if cjk_ok {
+        hud_family.push("cjk".to_owned());
+    }
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("hud".into()), hud_family);
+
+    // 常规字族顺序：Segoe UI → 微软雅黑 → egui 自带字体（emoji 等兜底）
+    let defaults = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let mut proportional: Vec<String> = Vec::new();
+    if latin_ok {
+        proportional.push("latin".to_owned());
+    }
+    if cjk_ok {
+        proportional.push("cjk".to_owned());
+    }
+    proportional.extend(defaults);
+    fonts
+        .families
+        .insert(egui::FontFamily::Proportional, proportional);
+
+    // 粗体字族：真实粗体优先，缺哪个字（如 emoji/生僻字）就退回常规字族
+    let mut bold: Vec<String> = Vec::new();
+    if latin_bold_ok {
+        bold.push("latin_bold".to_owned());
+    }
+    if cjk_bold_ok {
+        bold.push("cjk_bold".to_owned());
+    }
+    if bold.is_empty() {
+        // 一个粗体文件都没找到：直接复用常规字族，至少字能正常显示
+        bold = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+    } else if let Some(regular) = fonts.families.get(&egui::FontFamily::Proportional) {
+        bold.extend(regular.iter().cloned());
+    }
+    fonts
+        .families
+        .insert(egui::FontFamily::Name(ui::BOLD_FAMILY.into()), bold);
+
     ctx.set_fonts(fonts);
+    ui::mark_bold_family_installed(ctx);
+}
+
+/// 让 Windows 原生标题栏跟随应用主题（深色主题不再留一条白边）。
+///
+/// `DWMWA_USE_IMMERSIVE_DARK_MODE`（属性 20）在 Win10 20H1+ 与 Win11 都有效；
+/// 系统不支持时调用会失败，直接忽略即可——最多标题栏颜色不跟，不影响任何功能。
+#[cfg(windows)]
+fn set_titlebar_dark(hwnd: isize, dark: bool) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    let value: i32 = if dark { 1 } else { 0 };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            HWND(hwnd as *mut core::ffi::c_void),
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&value as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -371,6 +474,8 @@ struct App {
     wake: Option<WakeEvent>,
     /// 首次真正跑进事件循环后再清更新备份：配置读取/界面初始化失败时备份仍留着可回滚
     startup_cleanup_pending: bool,
+    /// 上一次设置给 Windows 标题栏的深浅（只在变化时调一次系统接口）
+    titlebar_dark: Option<bool>,
     open_item: MenuItem,
     record_item: MenuItem,
     lock_item: MenuItem,
@@ -465,6 +570,7 @@ impl App {
             win_pos,
             wake,
             startup_cleanup_pending: true,
+            titlebar_dark: None,
             open_item: MenuItem::new("打开设置", true, None),
             record_item: MenuItem::new("开始录音", true, None),
             lock_item: MenuItem::new(
@@ -613,9 +719,36 @@ impl App {
     }
 }
 
+impl App {
+    /// 让 Windows 原生标题栏跟着界面深浅走（跟随系统、强制浅色/深色都按当前实际 visuals 判断）。
+    /// 只在深浅变化时调一次系统接口；拿不到窗口句柄（如测试环境）就安静跳过。
+    fn sync_titlebar(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        {
+            use raw_window_handle::HasWindowHandle as _;
+            let dark = ctx.global_style().visuals.dark_mode;
+            if self.titlebar_dark == Some(dark) {
+                return;
+            }
+            let hwnd = frame.window_handle().ok().and_then(|h| match h.as_raw() {
+                raw_window_handle::RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+                _ => None,
+            });
+            if let Some(hwnd) = hwnd {
+                set_titlebar_dark(hwnd, dark);
+                self.titlebar_dark = Some(dark);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (ctx, frame);
+    }
+}
+
 impl eframe::App for App {
     /// eframe 0.35：窗口隐藏时仍会调用 logic，托盘状态都在这里维护
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // 深色主题时让 Windows 原生标题栏同步变深（浅色主题恢复浅色）
+        self.sync_titlebar(ctx, frame);
         // 已经进入正常事件循环，清掉上次升级留下的旧版备份；任何更早的启动失败都会
         // 在到达这里之前返回，备份仍然保留，供主人手动恢复。
         if self.startup_cleanup_pending {

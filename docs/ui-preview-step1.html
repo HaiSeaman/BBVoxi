@@ -1,0 +1,635 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>BBVoxi · 第一步精修效果图</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { background: #E9E7F0; }
+  body {
+    width: 1320px;
+    padding: 28px 30px 30px;
+    font-family: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+    color: #1B1830;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* ---------- 页头 ---------- */
+  .page-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 24px; margin-bottom: 18px; }
+  .eyebrow { font-size: 11px; letter-spacing: .14em; color: #5B21B6; font-weight: 700; margin-bottom: 6px; }
+  h1 { font-size: 22px; font-weight: 700; letter-spacing: -0.01em; color: #1B1830; }
+  .page-head p { font-size: 12.5px; color: #6E6A86; margin-top: 5px; }
+  .legend { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; max-width: 620px; }
+  .chip { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 10px 0 6px; border-radius: 13px; background: #fff; border: 1px solid #E2DDF0; font-size: 11.5px; color: #3A3556; white-space: nowrap; }
+  .chip b { width: 16px; height: 16px; border-radius: 50%; background: #5B21B6; color: #fff; font-size: 10px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; }
+
+  /* ---------- 两栏 ---------- */
+  .stage { display: flex; gap: 40px; align-items: flex-start; justify-content: center; }
+  .col { width: 580px; }
+  .col-head { display: flex; align-items: center; gap: 8px; height: 26px; margin-bottom: 8px; font-size: 13px; font-weight: 700; color: #2B2545; }
+  .col-sub { font-size: 11.5px; font-weight: 400; color: #6E6A86; margin-left: 2px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; }
+  .dot-old { background: #A8A3BC; }
+  .dot-new { background: #5B21B6; }
+
+  /* ---------- 窗口通用 ---------- */
+  .win {
+    width: 580px; height: 860px;
+    border-radius: 10px; overflow: hidden;
+    display: flex; flex-direction: column;
+    position: relative;
+    box-shadow: 0 24px 60px rgba(30, 20, 70, .18), 0 2px 6px rgba(30, 20, 70, .10);
+  }
+  .titlebar {
+    height: 32px; flex: none; display: flex; align-items: center;
+    padding: 0 0 0 10px; gap: 8px;
+    background: #F4F4F7; border-bottom: 1px solid #E7E7EC;
+    font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+    font-size: 11px; color: #3A3A44;
+  }
+  .appicon { width: 14px; height: 14px; }
+  .wbtns { margin-left: auto; display: flex; height: 100%; }
+  .wbtns span { width: 44px; display: flex; align-items: center; justify-content: center; font-size: 10px; color: #5A5A66; }
+
+  .outer { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 12px 16px 12px; }
+
+  /* ---------- 现在（旧）配色 ---------- */
+  .old-theme {
+    --bg: #F4F5FD; --card: #FFFFFF; --field: #F0F2FC; --border: #D9DFF4;
+    --text: #161A32; --muted: #5D6890; --accent: #4C55DD; --primary: #5B21B6;
+    --ok: #086B3F;
+    background: var(--bg); color: var(--text);
+    font-family: "Microsoft YaHei", "Segoe UI", sans-serif;
+  }
+  /* ---------- 改后（新）配色 ---------- */
+  .new-theme {
+    --bg: #F6F5FB; --card: #FFFFFF; --field: #F3F1FA; --border: #E8E4F3;
+    --text: #1B1830; --muted: #6E6A86; --accent: #5B21B6; --primary: #5B21B6;
+    --ok: #0F7B4A;
+    background: var(--bg); color: var(--text);
+    font-family: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  }
+
+  /* ---------- 顶栏 ---------- */
+  .header { display: flex; align-items: center; gap: 10px; height: 40px; flex: none; }
+  .logo { width: 40px; height: 40px; margin-right: 4px; }
+  .brand { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .brand-name { font-size: 22px; line-height: 1.05; color: var(--text); letter-spacing: 0; }
+  .old-theme .brand-name { font-weight: 400; }
+  .new-theme .brand-name { font-weight: 700; letter-spacing: -0.015em; }
+  .brand-sub { font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+
+  .header-right { display: flex; align-items: center; gap: 10px; flex: none; }
+
+  .stats {
+    height: 32px; border-radius: 16px; background: #fff;
+    border: 1px solid #BAC1EF;
+    display: flex; align-items: center; padding: 0 11px;
+    font-size: 12px; color: var(--muted); white-space: nowrap;
+  }
+  .stats .badge { width: 22px; height: 22px; border-radius: 50%; display: flex; align-items: center; justify-content: center; margin-right: 7px; flex: none; }
+  .stats .badge.mic { background: #FBE5EC; color: #E65B8A; }
+  .stats .badge.txt { background: #E2E4FA; color: #4C55DD; font-size: 13px; font-weight: 700; font-family: "Segoe UI", sans-serif; }
+  .stats .metric { display: flex; align-items: baseline; gap: 4px; }
+  .stats .metric b { font-size: 14.5px; color: var(--text); font-weight: 400; text-shadow: .35px 0 0 currentColor; font-family: "Microsoft YaHei", "Segoe UI", sans-serif; }
+  .stats .vsep { width: 1px; height: 14px; background: #D1D7F1; margin: 0 6px; }
+  .stats .secgap { width: 8px; }
+
+  /* 改后的纯文字统计：去彩色徽章 */
+  .new-theme .stats { border-color: var(--border); padding: 0 13px; gap: 4px; font-size: 12px; }
+  .new-theme .stats .metric { gap: 5px; }
+  .new-theme .stats .metric b { font-size: 13.5px; font-weight: 700; color: var(--text); text-shadow: none; font-family: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif; }
+  .new-theme .stats .vsep { background: #E8E4F3; margin: 0 7px; }
+  .new-theme .stats .secgap { width: 6px; }
+
+  .status {
+    height: 32px; border-radius: 16px; padding: 0 12px;
+    display: flex; align-items: center; gap: 7px;
+    font-size: 13px; color: #086B3F; white-space: nowrap;
+    text-shadow: .35px 0 0 currentColor;
+  }
+  .old-theme .status { background: rgb(216, 228, 230); border: 1px solid #ADCCC4; }
+  .new-theme .status { background: rgb(222, 233, 228); border: 1px solid #B5D2C2; color: var(--ok); }
+  .status .sdot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; text-shadow: none; }
+
+  /* ---------- 页签 ---------- */
+  .tabs {
+    margin-top: 6px; flex: none;
+    background: var(--field); border: 1px solid var(--border);
+    border-radius: 12px; padding: 3px; display: flex; gap: 4px;
+  }
+  .tab {
+    flex: 1; height: 30px; border-radius: 9px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 13px; color: var(--muted); position: relative; white-space: nowrap;
+  }
+  .old-theme .tab.active {
+    background: #fff; border: 1px solid #A8AFEC; color: var(--accent);
+    text-shadow: .35px 0 0 currentColor;
+  }
+  .tab.active::after {
+    content: ""; position: absolute; left: 50%; transform: translateX(-50%);
+    width: 28px; height: 2.5px; border-radius: 2px;
+    background: linear-gradient(90deg, #4C55DD, #0E9E94, #E65B8A);
+    bottom: 4px;
+  }
+  .new-theme .tabs { background: #F1EEF9; border-color: #E5E0F2; }
+  .new-theme .tab.active {
+    background: #fff; border: 1px solid #DACFF0; color: var(--accent); font-weight: 700;
+  }
+  .new-theme .tab.active::after {
+    width: 24px; height: 2px; background: var(--accent); bottom: 4.5px;
+  }
+
+  /* ---------- 滚动区与卡片 ---------- */
+  .scrollwrap { flex: 1; min-height: 0; overflow: hidden; margin-top: 6px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 14px; padding: 10px 18px 14px;
+    box-shadow: 0 3px 14px rgba(20, 15, 60, .04);
+  }
+  .new-theme .card {
+    border-radius: 16px; border-color: #ECE8F6; padding: 12px 18px 14px;
+    box-shadow: 0 10px 26px rgba(40, 28, 90, .06), 0 1px 2px rgba(40, 28, 90, .04);
+  }
+
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 0; }
+  .row-main { flex: 1; min-width: 0; }
+  .row-title { font-size: 13px; line-height: 1.35; color: var(--text); }
+  .old-theme .row-title { font-weight: 400; }
+  .new-theme .row-title { font-weight: 700; }
+  .row-desc { font-size: 11.5px; line-height: 1.45; color: var(--muted); margin-top: 1px; }
+
+  .sep { height: 1px; background: var(--border); margin: 8px 0; }
+  .new-theme .sep { background: #EDE9F7; margin: 9px 0; }
+
+  .block { padding: 3px 0 2px; }
+  .block-title { font-size: 13px; color: var(--text); }
+  .old-theme .block-title { font-weight: 400; }
+  .new-theme .block-title { font-weight: 700; }
+  .block-desc { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+
+  /* 开关 */
+  .toggle { width: 40px; height: 22px; border-radius: 11px; position: relative; flex: none; border: 1px solid var(--border); background: var(--field); }
+  .toggle::after {
+    content: ""; position: absolute; width: 16px; height: 16px; border-radius: 50%;
+    top: 2px; left: 2px; background: #fff; box-shadow: 0 1.5px 2.5px rgba(0, 0, 0, .16);
+  }
+  .toggle.on { background: var(--primary); border-color: var(--primary); }
+  .toggle.on::after { left: 20px; }
+  .new-theme .toggle { background: #EAE6F5; border-color: #DCD6EE; }
+  .new-theme .toggle.on { background: var(--primary); border-color: var(--primary); }
+
+  /* 分段器（满宽） */
+  .seg3 { display: flex; gap: 14px; margin-top: 6px; }
+  .seg {
+    flex: 1; height: 30px; border-radius: 9px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 13px; border: 1px solid var(--border);
+    background: var(--field); color: var(--muted);
+  }
+  .old-theme .seg.on {
+    background: #EAEBFB; border-color: #7D85E5; color: var(--accent);
+    text-shadow: .35px 0 0 currentColor;
+  }
+  .new-theme .seg { background: var(--field); border-color: var(--border); }
+  .new-theme .seg.on {
+    background: #EFE9F8; border-color: #D2C3EF; color: var(--accent); font-weight: 700;
+  }
+
+  /* 按钮 */
+  .btn {
+    height: 30px; padding: 0 12px; border-radius: 9px;
+    border: 1px solid var(--border); background: var(--field); color: var(--text);
+    font-size: 13px; font-family: inherit; display: inline-flex; align-items: center; justify-content: center; white-space: nowrap;
+  }
+  .new-theme .btn { background: #F5F3FB; border-color: #E2DDF0; color: #2B2545; }
+  .btn.w108 { width: 108px; padding: 0; }
+  .btn.w80 { width: 80px; padding: 0; }
+  .btn.w52 { width: 52px; padding: 0; }
+  .btn.primary {
+    background: var(--primary); border-color: var(--primary); color: #fff;
+    font-weight: 700; text-shadow: 0 0.5px 0 rgba(0, 0, 0, .28);
+  }
+  .new-theme .btn.primary { text-shadow: none; box-shadow: 0 4px 10px rgba(91, 33, 182, .22); }
+
+  .hint { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+
+  /* 快捷键键帽 */
+  .keys { width: 148px; height: 30px; flex: none; display: flex; align-items: center; gap: 5px; }
+  .keycap {
+    height: 26px; padding: 0 9px; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--field);
+    display: inline-flex; align-items: center; justify-content: center;
+    font-family: Consolas, "Cascadia Mono", monospace; font-size: 12.5px; color: var(--text);
+    box-shadow: 0 2px 0 rgba(20, 15, 60, .08);
+  }
+  .plus { font-size: 12px; color: var(--muted); }
+
+  /* 下拉框 */
+  .combo {
+    width: 252px; height: 30px; border-radius: 9px; border: 1px solid var(--border);
+    background: var(--field); display: flex; align-items: center; justify-content: space-between;
+    padding: 0 10px; font-size: 13px; color: var(--text);
+  }
+  .caret { width: 0; height: 0; border-left: 4px solid transparent; border-right: 4px solid transparent; border-top: 5px solid var(--muted); }
+
+  /* 音量条 */
+  .vol { width: 204px; display: flex; align-items: center; gap: 8px; flex: none; justify-content: flex-end; }
+  .slider { width: 140px; height: 18px; position: relative; display: flex; align-items: center; }
+  .slider .track { width: 100%; height: 4px; border-radius: 2px; background: var(--border); }
+  .slider .fill { position: absolute; left: 0; width: 70px; height: 4px; border-radius: 2px; background: var(--accent); }
+  .slider .knob { position: absolute; left: 63px; width: 14px; height: 14px; border-radius: 50%; background: #fff; border: 1.5px solid var(--accent); box-shadow: 0 1px 2px rgba(0, 0, 0, .12); }
+  .vol-value { width: 48px; text-align: right; font-size: 13px; color: var(--text); }
+
+  /* 主题三段 */
+  .theme-seg { display: flex; gap: 14px; flex: none; }
+  .theme-seg .seg { width: 80px; flex: none; }
+
+  /* ---------- 底栏 ---------- */
+  .footer { flex: none; margin-top: 8px; border-top: 1px solid var(--border); padding-top: 8px; display: flex; align-items: center; gap: 8px; }
+  .new-theme .footer { border-top-color: #E8E4F3; }
+  .footer .btn { height: 34px; }
+  .footer-right { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+  .ver { font-size: 11.5px; color: var(--muted); }
+  .footer .btn.primary { width: 68px; padding: 0; }
+
+  /* ---------- 改后标注 ---------- */
+  .sb { position: absolute; right: 6px; top: 238px; width: 6px; height: 220px; border-radius: 3px; background: #D8D1EC; }
+  .marker {
+    position: absolute; width: 19px; height: 19px; border-radius: 50%;
+    background: #5B21B6; color: #fff; border: 2px solid #fff;
+    font-size: 10.5px; font-weight: 700; display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 3px 8px rgba(91, 33, 182, .38); z-index: 5;
+  }
+  .m-bold { left: 145px; top: 52px; }
+  .m-copy { left: 262px; top: 158px; }
+  .m-bar  { right: 16px; top: 212px; }
+
+  /* ---------- 底部说明 ---------- */
+  .notes {
+    margin-top: 16px; display: flex; gap: 12px; align-items: stretch;
+  }
+  .note-card {
+    flex: 1; background: #fff; border: 1px solid #E2DDF0; border-radius: 12px;
+    padding: 12px 14px; font-size: 12px; line-height: 1.6; color: #3A3556;
+  }
+  .note-card h3 { font-size: 12px; font-weight: 700; color: #5B21B6; margin-bottom: 5px; letter-spacing: .02em; }
+  .note-card p + p { margin-top: 2px; }
+  .note-card b.n { display: inline-block; width: 16px; height: 16px; border-radius: 50%; background: #5B21B6; color: #fff; font-size: 10px; text-align: center; line-height: 16px; margin-right: 4px; }
+  .muted { color: #6E6A86; }
+</style>
+</head>
+<body>
+
+<div class="page-head">
+  <div>
+    <div class="eyebrow">BBVOXI · UI 精修 · 第一步 · 方向示意</div>
+    <h1>设置界面：现在 vs 改后</h1>
+    <p>左边是按当前 v1.8.1 代码还原的「通用」页；右边是「统一清爽紫调」第一步精修后的效果。</p>
+  </div>
+  <div class="legend">
+    <span class="chip"><b>1</b>配色收敛</span>
+    <span class="chip"><b>2</b>真粗体</span>
+    <span class="chip"><b>3</b>文案瘦身</span>
+    <span class="chip"><b>4</b>滚动条可见</span>
+    <span class="chip"><b>5</b>深色标题栏</span>
+  </div>
+</div>
+
+<div class="stage">
+
+  <!-- ======================= 现在（v1.8.1） ======================= -->
+  <section class="col">
+    <div class="col-head"><span class="dot dot-old"></span>现在<span class="col-sub">v1.8.1 · 通用页还原</span></div>
+    <div class="win old-theme">
+      <div class="titlebar">
+        <img class="appicon" src="../assets/icon.png" alt="">
+        <span>BBVoxi 语音输入法</span>
+        <div class="wbtns"><span>─</span><span>▢</span><span>✕</span></div>
+      </div>
+      <div class="outer">
+        <div class="header">
+          <img class="logo" src="../assets/icon.png" alt="">
+          <div class="brand">
+            <div class="brand-name">BBVoxi</div>
+            <div class="brand-sub">按住 Ctrl + Win 说话</div>
+          </div>
+          <div class="header-right">
+            <div class="stats">
+              <span class="badge mic">
+                <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><rect x="4.2" y="1.2" width="3.6" height="5.6" rx="1.8" fill="currentColor"/><path d="M2.4 5.6a3.6 3.6 0 0 0 7.2 0" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><path d="M6 9.2v1.6M4.4 10.8h3.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+              </span>
+              <span class="metric">时长<b>0min</b></span>
+              <span class="vsep"></span>
+              <span class="metric">条数<b>9</b></span>
+              <span class="secgap"></span>
+              <span class="badge txt">T</span>
+              <span class="metric">识别<b>144</b></span>
+            </div>
+            <div class="status"><span class="sdot"></span>就绪</div>
+          </div>
+        </div>
+
+        <div class="tabs">
+          <div class="tab">语音服务</div>
+          <div class="tab">识别选项</div>
+          <div class="tab active">通用</div>
+          <div class="tab">设备互联</div>
+        </div>
+
+        <div class="scrollwrap">
+          <div class="card">
+            <div class="row">
+              <div class="row-main">
+                <div class="row-title">录音悬浮条</div>
+                <div class="row-desc">录音时在屏幕底部显示圆角彩虹音量条与计时（可拖动，不抢焦点）</div>
+              </div>
+              <div class="toggle on"></div>
+            </div>
+            <div class="sep"></div>
+
+            <div class="block">
+              <div class="block-title">悬浮条大小</div>
+              <div class="block-desc">小 / 中 / 大，默认中号；圆角、波形与数字按 1 / 2 / 3 倍同步放大</div>
+              <div class="seg3">
+                <div class="seg">小</div>
+                <div class="seg on">中</div>
+                <div class="seg">大</div>
+              </div>
+            </div>
+            <div class="sep"></div>
+
+            <div class="row">
+              <div class="row-main">
+                <div class="row-title">固定悬浮条位置</div>
+                <div class="row-desc">锁定后位置不变、鼠标点击直接穿透悬浮条；解锁可在这里或托盘菜单关闭</div>
+              </div>
+              <div class="toggle"></div>
+            </div>
+            <div class="sep"></div>
+
+            <div class="row">
+              <div class="row-main">
+                <div class="row-title">悬浮条位置</div>
+                <div class="row-desc">默认位置：屏幕底部居中</div>
+              </div>
+              <button class="btn w108">恢复默认位置</button>
+            </div>
+            <div class="hint">提示：录音中按 Esc 可取消本次输入；未锁定时拖动悬浮条，松手会自动记住位置。</div>
+            <div class="sep"></div>
+
+            <div class="row">
+              <div class="row-main">
+                <div class="row-title">快捷键</div>
+                <div class="row-desc">按住说话，松开自动输入</div>
+              </div>
+              <div class="keys"><span class="keycap">Ctrl</span><span class="plus">+</span><span class="keycap">Win</span></div>
+              <button class="btn w80">重新录制</button>
+            </div>
+            <div class="sep"></div>
+
+            <div class="row">
+              <div class="row-main">
+                <div class="row-title">麦克风</div>
+                <div class="row-desc">录音用哪一台；默认跟随 Windows</div>
+              </div>
+              <div class="combo"><span>系统默认</span><span class="caret"></span></div>
+              <button class="btn w52">刷新</button>
+            </div>
+            <div class="sep"></div>
+
+            <div class="row">
+              <div class="row-main">
+                <div class="row-title">提示音</div>
+                <div class="row-desc">按下快捷键「咚」一声，识别出文字「叮」一声（测试识别不出声）</div>
+              </div>
+              <div class="toggle on"></div>
+            </div>
+            <div style="height:2px"></div>
+            <div class="row">
+              <div class="row-main">
+                <div class="row-title">提示音音量</div>
+                <div class="row-desc">0%～200%，0% 就是静音</div>
+              </div>
+              <div class="vol">
+                <div class="slider"><div class="track"></div><div class="fill"></div><div class="knob"></div></div>
+                <span class="vol-value">100%</span>
+              </div>
+            </div>
+            <div class="sep"></div>
+
+            <div class="row">
+              <div class="row-main">
+                <div class="row-title">开机自启</div>
+                <div class="row-desc">登录 Windows 后自动在后台待命，不弹窗口</div>
+              </div>
+              <div class="toggle"></div>
+            </div>
+            <div class="sep"></div>
+
+            <div class="row">
+              <div class="row-main">
+                <div class="row-title">界面主题</div>
+                <div class="row-desc">跟随系统的深浅色，或固定一种</div>
+              </div>
+              <div class="theme-seg">
+                <div class="seg on">跟随系统</div>
+                <div class="seg">浅色</div>
+                <div class="seg">深色</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="footer">
+          <button class="btn w80">测试识别</button>
+          <button class="btn w80">项目地址</button>
+          <button class="btn w80">检查更新</button>
+          <div class="footer-right">
+            <span class="ver">v1.8.1</span>
+            <button class="btn primary">保存</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================= 改后（第一步精修） ======================= -->
+  <section class="col">
+    <div class="col-head"><span class="dot dot-new"></span>改后<span class="col-sub">统一清爽紫调 · 第一步精修</span></div>
+    <div class="win new-theme">
+      <div class="titlebar">
+        <img class="appicon" src="../assets/icon.png" alt="">
+        <span>BBVoxi 语音输入法</span>
+        <div class="wbtns"><span>─</span><span>▢</span><span>✕</span></div>
+      </div>
+      <div class="outer">
+        <div class="header">
+          <img class="logo" src="../assets/icon.png" alt="">
+          <div class="brand">
+            <div class="brand-name">BBVoxi</div>
+            <div class="brand-sub">按住 Ctrl + Win 说话</div>
+          </div>
+          <div class="header-right">
+            <div class="stats">
+              <span class="metric">时长<b>0min</b></span>
+              <span class="vsep"></span>
+              <span class="metric">条数<b>9</b></span>
+              <span class="vsep"></span>
+              <span class="metric">识别<b>144</b></span>
+            </div>
+            <div class="status"><span class="sdot"></span>就绪</div>
+          </div>
+        </div>
+
+        <div class="tabs">
+          <div class="tab">语音服务</div>
+          <div class="tab">识别选项</div>
+          <div class="tab active">通用</div>
+          <div class="tab">设备互联</div>
+        </div>
+
+        <div class="scrollwrap">
+          <div class="card">
+            <div class="row">
+              <div class="row-main">
+                <div class="row-title">录音悬浮条</div>
+                <div class="row-desc">录音时在屏幕底部显示音量条与计时</div>
+              </div>
+              <div class="toggle on"></div>
+            </div>
+            <div class="sep"></div>
+
+            <div class="block">
+              <div class="block-title">悬浮条大小</div>
+              <div class="block-desc">小 / 中 / 大，默认中号</div>
+              <div class="seg3">
+                <div class="seg">小</div>
+                <div class="seg on">中</div>
+                <div class="seg">大</div>
+              </div>
+            </div>
+            <div class="sep"></div>
+
+            <div class="row">
+              <div class="row-main">
+                <div class="row-title">固定悬浮条位置</div>
+                <div class="row-desc">锁定后位置不变、鼠标点击穿透</div>
+              </div>
+              <div class="toggle"></div>
+            </div>
+            <div class="sep"></div>
+
+            <div class="row">
+              <div class="row-main">
+                <div class="row-title">悬浮条位置</div>
+                <div class="row-desc">默认位置：屏幕底部居中</div>
+              </div>
+              <button class="btn w108">恢复默认位置</button>
+            </div>
+            <div class="hint">录音中按 Esc 取消；拖动悬浮条会自动记住位置。</div>
+            <div class="sep"></div>
+
+            <div class="row">
+              <div class="row-main">
+                <div class="row-title">快捷键</div>
+                <div class="row-desc">按住说话，松开自动输入</div>
+              </div>
+              <div class="keys"><span class="keycap">Ctrl</span><span class="plus">+</span><span class="keycap">Win</span></div>
+              <button class="btn w80">重新录制</button>
+            </div>
+            <div class="sep"></div>
+
+            <div class="row">
+              <div class="row-main">
+                <div class="row-title">麦克风</div>
+                <div class="row-desc">默认跟随 Windows，可选具体设备</div>
+              </div>
+              <div class="combo"><span>系统默认</span><span class="caret"></span></div>
+              <button class="btn w52">刷新</button>
+            </div>
+            <div class="sep"></div>
+
+            <div class="row">
+              <div class="row-main">
+                <div class="row-title">提示音</div>
+                <div class="row-desc">开始「咚」，识别成功「叮」</div>
+              </div>
+              <div class="toggle on"></div>
+            </div>
+            <div style="height:2px"></div>
+            <div class="row">
+              <div class="row-main">
+                <div class="row-title">提示音音量</div>
+                <div class="row-desc">0%～200%，0% 即静音</div>
+              </div>
+              <div class="vol">
+                <div class="slider"><div class="track"></div><div class="fill"></div><div class="knob"></div></div>
+                <span class="vol-value">100%</span>
+              </div>
+            </div>
+            <div class="sep"></div>
+
+            <div class="row">
+              <div class="row-main">
+                <div class="row-title">开机自启</div>
+                <div class="row-desc">登录 Windows 后在后台待命，不弹窗口</div>
+              </div>
+              <div class="toggle"></div>
+            </div>
+            <div class="sep"></div>
+
+            <div class="row">
+              <div class="row-main">
+                <div class="row-title">界面主题</div>
+                <div class="row-desc">跟随系统，或固定一种</div>
+              </div>
+              <div class="theme-seg">
+                <div class="seg on">跟随系统</div>
+                <div class="seg">浅色</div>
+                <div class="seg">深色</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="footer">
+          <button class="btn w80">测试识别</button>
+          <button class="btn w80">项目地址</button>
+          <button class="btn w80">检查更新</button>
+          <div class="footer-right">
+            <span class="ver">v1.8.1</span>
+            <button class="btn primary">保存</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 浮层标注 -->
+      <div class="sb"></div>
+      <div class="marker m-bold">2</div>
+      <div class="marker m-copy">3</div>
+      <div class="marker m-bar">4</div>
+    </div>
+  </section>
+</div>
+
+<!-- ======================= 图注 ======================= -->
+<div class="notes">
+  <div class="note-card">
+    <h3>第一步精修做了什么</h3>
+    <p><b class="n">1</b><b>颜色收敛：</b>全界面只留一个主紫 #5B21B6 + 中性灰 + 状态色（绿/黄/红）。删掉页签下面的三色极光渐变线、统计胶囊里的彩色圆徽章，按钮/开关/选中态统一用主紫。</p>
+    <p><b class="n">2</b><b>真粗体：</b>用 Windows 自带的微软雅黑粗体做品牌名、行标题、选中页签、主按钮，英文数字用 Segoe UI。现在写完 .strong() 其实没变粗，改完后层级一眼分明。</p>
+    <p><b class="n">3</b><b>文案瘦身：</b>每行说明压成一句短话，详细解释放鼠标悬停提示里；「代价/警告」类提示保留。</p>
+    <p><b class="n">4</b><b>滚动条可见：</b>细圆角淡紫滚动条，平时淡、悬停加深，不再把滚动条藏起来让人以为页面到底了。</p>
+  </div>
+  <div class="note-card">
+    <h3>还有一项看不见的改动</h3>
+    <p><b class="n">5</b><b>深色标题栏：</b>切到深色主题时，Windows 顶部标题栏也跟着变深（现在会留一条白边）。</p>
+    <p class="muted" style="margin-top:8px">这一版只做「视觉精修」，<b>不动布局结构</b>：卡片数、控件位置、保存流程和所有功能都不变；Logo 和悬浮条的粉彩彩虹保留（它们是品牌记忆点）。</p>
+    <p class="muted">注：这是网页模拟的效果示意图，实际以编译出的软件为准。</p>
+  </div>
+</div>
+
+</body>
+</html>

@@ -72,7 +72,7 @@ BBVoxi 自身代码以 **GPL-3.0-or-later** 发布，完整条款见根目录 [L
 
 ## 五、其余 Rust 依赖（以 Cargo.lock 为准）
 
-除上表主要组件外，程序还链接 Rust 依赖；完整版本由 [Cargo.lock](./Cargo.lock) 固定。直接依赖的许可证表达式如下（由 `cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc` 核对，检查日期 2026-12-23）：
+除上表主要组件外，程序还链接 Rust 依赖；完整版本由 [Cargo.lock](./Cargo.lock) 固定。直接依赖的许可证表达式如下（由 `cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc` 核对，检查日期 2026-12-24）：
 
 | 直接依赖 | 锁定版本 | 许可证表达式 |
 |---|---|---|
@@ -85,6 +85,7 @@ BBVoxi 自身代码以 **GPL-3.0-or-later** 发布，完整条款见根目录 [L
 | haze | 0.3.0 | MIT |
 | image | 0.25.10 | MIT OR Apache-2.0 |
 | percent-encoding | 2.3.2 | MIT OR Apache-2.0 |
+| raw-window-handle | 0.6.2 | MIT OR Apache-2.0 OR Zlib |
 | ring | 0.17.14 | Apache-2.0 AND ISC |
 | rustls | 0.23.44 | Apache-2.0 OR ISC OR MIT |
 | self-replace | 1.5.0 | Apache-2.0 |
@@ -99,7 +100,7 @@ BBVoxi 自身代码以 **GPL-3.0-or-later** 发布，完整条款见根目录 [L
 | windows | 0.62.2 | MIT OR Apache-2.0 |
 | xime-p2p | 0.1.0（`db9dbc8…`） | GPL-3.0-or-later |
 
-Windows x86_64 目标共解析到 **298 个依赖包**（含上述 22 个直接依赖与传递依赖；v1.8.1 新增直接依赖 `image 0.25.10`，启用图片各格式特性后锁文件新增 `color_quant`（MIT）、`gif`（MIT OR Apache-2.0）、`image-webp`（MIT OR Apache-2.0）3 个包，295 → 298）。大多数为 MIT / Apache-2.0 / BSD / ISC / Zlib 等宽松许可；需特别注意的传递依赖包括但不限于：
+Windows x86_64 目标共解析到 **298 个依赖包**（含上述 23 个直接依赖与传递依赖；v1.8.1 新增直接依赖 `image 0.25.10`，启用图片各格式特性后锁文件新增 `color_quant`（MIT）、`gif`（MIT OR Apache-2.0）、`image-webp`（MIT OR Apache-2.0）3 个包，295 → 298；v1.8.2 新增直接依赖 `raw-window-handle 0.6.2` 读取主窗口原生句柄以同步深色标题栏，该包原本已是 `eframe` 依赖树内的传递依赖，因此包总数仍为 298）。大多数为 MIT / Apache-2.0 / BSD / ISC / Zlib 等宽松许可；需特别注意的传递依赖包括但不限于：
 
 - `xime-sync-domain`：GPL-3.0-or-later（随 libximep2p 一同引入）。
 - `epaint_default_fonts`：字体许可 `(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0`，其字体许可原文已保留于 `THIRD_PARTY_LICENSES/epaint_default_fonts/`。

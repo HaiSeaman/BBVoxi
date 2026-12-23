@@ -925,10 +925,10 @@ fn salvage_keys(text: &str) -> Config {
 /// 配置文件覆盖成空配置 —— API Key 全部永久丢失，而且毫无提示。
 /// 另存一份之后，最坏也能把它改回 `config.json` 救回来。
 fn backup_unreadable(file: &std::path::Path, why: &str) -> bool {
-    let backup = bad_backup_path(file);
-    let saved = std::fs::copy(file, &backup);
-    match saved {
-        Ok(_) => {
+    // 和历史/统计共用 storage 里同一份「.json.bad / .json.bad.N 不覆盖旧备份」实现，
+    // 命名规则只有一处，避免三份实现日后跑偏。
+    match crate::storage::backup_bad_file(file) {
+        Ok(backup) => {
             crate::log::log(format!(
                 "配置文件无法使用（{why}）：原文件已另存为 {}，本次先用默认配置启动。\
                  想恢复的话把它改回 config.json 即可。",
@@ -946,22 +946,6 @@ fn backup_unreadable(file: &std::path::Path, why: &str) -> bool {
     }
 }
 
-/// 坏配置备份文件名：第一次用 `config.json.bad`；若它已存在（之前坏过），
-/// 依次用 `.bad.2`、`.bad.3`…，绝不覆盖之前唯一可恢复的备份。
-fn bad_backup_path(file: &std::path::Path) -> std::path::PathBuf {
-    let first = file.with_extension("json.bad");
-    if !first.exists() {
-        return first;
-    }
-    for n in 2..=9999u32 {
-        let candidate = file.with_extension(format!("json.bad.{n}"));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    file.with_extension(format!("json.bad.{}", std::process::id()))
-}
-
 /// 导入备份时把配置整理成当前版本该有的样子：老版本升级、音量夹回范围、
 /// 接口地址/资源 ID/模型名去首尾空白（和界面点保存时的处理保持一致）。
 pub(crate) fn normalize_imported(mut cfg: Config) -> Config {
@@ -976,21 +960,24 @@ pub(crate) fn normalize_imported(mut cfg: Config) -> Config {
 }
 
 impl Config {
-    /// 去掉接口地址 / 模型名 / 资源 ID / 腾讯实时凭据的首尾空白。
+    /// 去掉接口地址 / 模型名 / 资源 ID / 各家密钥与腾讯实时凭据的首尾空白。
     ///
     /// 粘贴进来的这些字段常带空格或换行：校验时会被忽略（照样放行），实际建连却用原串
-    /// → 报"非法接口地址"或 404。界面点保存和导入备份都走这一处，口径保持一致。
+    /// → 报"非法接口地址"、404 或认证失败。界面点保存和导入备份都走这一处，口径保持一致。
     pub fn trim_text_fields(&mut self) {
         for field in [
+            &mut self.qwen.api_key,
             &mut self.qwen.base_url,
             &mut self.qwen.model,
+            &mut self.doubao.api_key,
+            &mut self.doubao.resource_id,
+            &mut self.tencent.api_key,
             &mut self.tencent.app_id,
             &mut self.tencent.secret_id,
             &mut self.tencent.secret_key,
             &mut self.tencent.engine_model_type,
             &mut self.tencent.base_url,
             &mut self.tencent.model,
-            &mut self.doubao.resource_id,
         ] {
             let trimmed = field.trim();
             if trimmed.len() != field.len() {
@@ -1099,16 +1086,22 @@ mod tests {
     #[test]
     fn trim_text_fields_trims_endpoints_models_and_resource_id() {
         let mut cfg = Config::default();
+        cfg.qwen.api_key = " sk-qwen-key \n".into();
         cfg.qwen.base_url = " wss://dash.example/ws \n".into();
         cfg.qwen.model = "  qwen-audio-3.1-asr-flash-message ".into();
+        cfg.doubao.api_key = " sk-doubao-key ".into();
+        cfg.tencent.api_key = " sk-tencent-legacy ".into();
         cfg.tencent.app_id = " 1259223000 ".into();
         cfg.tencent.secret_id = " AKIDtest ".into();
         cfg.tencent.secret_key = " secret-test ".into();
         cfg.tencent.engine_model_type = " 16k_zh_en ".into();
         cfg.doubao.resource_id = " vol.seedasr.sauc.duration ".into();
         let normalized = normalize_imported(cfg);
+        assert_eq!(normalized.qwen.api_key, "sk-qwen-key");
         assert_eq!(normalized.qwen.base_url, "wss://dash.example/ws");
         assert_eq!(normalized.qwen.model, "qwen-audio-3.1-asr-flash-message");
+        assert_eq!(normalized.doubao.api_key, "sk-doubao-key");
+        assert_eq!(normalized.tencent.api_key, "sk-tencent-legacy");
         assert_eq!(normalized.tencent.app_id, "1259223000");
         assert_eq!(normalized.tencent.secret_id, "AKIDtest");
         assert_eq!(normalized.tencent.secret_key, "secret-test");

@@ -48,18 +48,21 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// 给已存在但读不出来/解析失败的数据文件留一份不覆盖旧备份的副本（`.json.bad`、`.json.bad.2`…）。
 pub fn backup_bad_file(path: &Path) -> std::io::Result<PathBuf> {
     let first = path.with_extension("json.bad");
-    let mut backup = first.clone();
-    if backup.exists() {
-        for n in 2..=9999u32 {
-            let candidate = path.with_extension(format!("json.bad.{n}"));
-            if !candidate.exists() {
-                backup = candidate;
-                break;
-            }
+    if !first.exists() {
+        std::fs::copy(path, &first)?;
+        return Ok(first);
+    }
+    for n in 2..=9999u32 {
+        let candidate = path.with_extension(format!("json.bad.{n}"));
+        if !candidate.exists() {
+            std::fs::copy(path, &candidate)?;
+            return Ok(candidate);
         }
     }
-    std::fs::copy(path, &backup)?;
-    Ok(backup)
+    // 极端情况（1 万份坏文件备份都占满了）：带进程号兜底，绝不覆盖最早那份可恢复的备份
+    let fallback = path.with_extension(format!("json.bad.{}", std::process::id()));
+    std::fs::copy(path, &fallback)?;
+    Ok(fallback)
 }
 
 #[cfg(test)]

@@ -12,9 +12,7 @@
 
 use std::time::{Duration, Instant};
 
-use sha2::{Digest, Sha256};
-
-use super::protocol::{text_hash, WireProfile};
+use super::protocol::{sha256_hex, text_hash, WireProfile};
 
 /// 同一次本地复制触发的多次剪贴板通知合并窗口（与 P2P 一致）
 pub const LOCAL_BURST_WINDOW: Duration = Duration::from_millis(300);
@@ -78,16 +76,6 @@ impl LocalClip {
             }
         }
     }
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 /// 自动同步的类型开关。
