@@ -4,9 +4,9 @@
 
 BBVoxi 是一个 Windows 桌面语音输入工具：**按住快捷键说话，松开后识别结果自动输入到当前光标处**，像正常打字一样，不需要额外窗口。
 
-> **当前版本**：v1.8.2（2026-12-24）　|　**运行平台**：Windows 10 1809+ / Windows 11（x86_64）　|　**许可**：GPL-3.0-or-later（内置计时字体为 SIL OFL 1.1）
+> **当前版本**：v1.9.0（2026-12-24）　|　**运行平台**：Windows 10 1809+ / Windows 11（x86_64）　|　**许可**：GPL-3.0-or-later（内置计时字体为 SIL OFL 1.1）
 >
-> **v1.8.2 新增**：界面「清爽紫调」精修（统一主紫 / 真粗体字体分工 / 每页拆成带标题的独立卡片 / **[通用] 页签改名 [通用设置]** / 可见滚动条 / 深色标题栏 / 默认窗口 640）、设备互联 WebDAV 三按钮等宽铺满整行，以及全仓代码审查去重修复。详见 [版本简介](./docs/v1.8.2-版本简介.md)｜[发布说明](./docs/RELEASE_v1.8.2.md)。
+> **v1.9.0 新增**：独立第五页签 **「性能统计」**——服务商与模型使用时长 / 三位小数自定义单价费用估算、**日 / 周 / 月 / 全部**时间范围（两张统计卡片各自独立选择）、按服务商识别成功率与响应时间、麦克风状态诊断、最近一次识别失败；独立 `perf.json` 持久化与全仓审查修复。详见 [版本简介](./docs/v1.9.0-版本简介.md)｜[发布说明](./docs/RELEASE_v1.9.0.md)。
 
 ---
 
@@ -56,8 +56,17 @@ BBVoxi 是一个 Windows 桌面语音输入工具：**按住快捷键说话，�
 - **安全与隐私**：密码用 Windows DPAPI 加密为 `password_enc` 保存，不写明文、不进日志/Debug 输出、不进入配置备份（导入后需重新填写）；HTTPS 用 rustls 正常校验证书，不提供关闭校验开关；`http://` 地址界面给出明文风险提示；状态区显示连接状态、最近同步时间/结果/内容类型、上传/下载失败提示与测试连接结果。
 - **实测兼容处理**：Go `x/net/webdav` 风格服务器父目录不存在时 PUT 返回 403（不是 404/409）会自动逐级 MKCOL 后重试；连接后主动创建 `clipboard` 与 `blobs` 目录，让安卓官方插件（在 `blobs` 缺失时收到 403 会放弃上传）也能正常上传图片。
 
+### 性能统计（v1.9.0 新增）
+- 顶部第五个页签 **「性能统计」**，四张带标题的独立卡片：
+  - **服务商使用时长与费用估算**：服务商下拉（全部服务商 / 千问 Qwen / 豆包 Doubao / 腾讯云 Tencent，只影响本页显示）+ 右侧「日 / 周 / 月 / 全部」四个等宽选择框（默认全部）；四项汇总（当前范围时长、已设单价模型数、预估费用、未设单价模型数）；按「服务商 + 模型」五列单行表格（服务商 / 模型 / 使用时长 / 每小时价格输入框 / 预估费用）。费用 = `音频毫秒 ÷ 3,600,000 × 每小时单价`，金额统一固定 **三位小数**（如 `¥0.012`）；单价可填小数、留空 = 未设置（不当作免费）、回车或失焦自动保存并即时重算；部分模型未设价显示 `≥ ¥x.xxx`，全未设价显示 `—`。
+  - **语音识别性能**：服务商下拉默认选中当前正在使用的服务商（可切全部/其它）+ 同样的「日 / 周 / 月 / 全部」四段选择；六项指标：累计识别次数、成功识别次数、失败识别次数、识别成功率、平均首次响应、平均最终响应。响应时间只统计识别成功的任务；按服务商分别累计（旧版本无归属数据保留在全部服务商合计里）。
+  - **麦克风状态**：空闲时只读设备信息不开采集流；显示当前状态（正常 / 未选择麦克风 / 设备不可用 / 启动失败 / 采集异常）、当前麦克风、采样率/声道、人话诊断与建议；录音中显示真实输入音量条与状态字，未录音明确写「未在录音，读不到实时音量」；「刷新」重测并清除旧故障。
+  - **最近一次识别失败**：只保留最近一条（时间 / 服务商 / 模型 / 原因 / 解释建议），失败文本落盘前统一脱敏（密钥、Bearer、URL 签名/token 等）；无失败显示「暂无识别失败记录」。
+- **「日 / 周 / 月 / 全部」口径**：日 = 近 24 小时、周 = 近 7 天、月 = 近 30 天、全部 = 全部累计；历史总计服务「全部」，另按 **10 分钟一片**记录最近 31 天的时间桶服务日/周/月（空片不落盘、超期自动清理且不影响全部，边界最多多算不到 10 分钟）。两张卡片时间范围互相独立、默认全部；本版之前的旧统计无时间戳，只显示在「全部」中。
+- **记账口径**：音频按实际提交给服务商的 16kHz 单声道样本数 ÷ 16 计（不含连接与等待时间）；测试识别计入；按 Esc 取消计入已提交时长与费用但不算成功/失败；空结果算识别失败；提交音频前失败（凭据/麦克风/连接，0 毫秒）不增加使用时长、不建模型使用行。
+
 ### 界面
-- 四个顶部横向页签：**语音服务 / 识别选项 / 通用设置 / 设备互联**；每页按功能拆成带标题的独立卡片（3 / 3 / 3 / 2 张），卡片标题为 15px 真粗体 + 一行灰色短说明，卡片之间留 12px 呼吸空间。原「悬浮条」页已并入「通用设置」页的「录音悬浮条」卡片。
+- 五个顶部横向页签：**语音服务 / 识别选项 / 通用设置 / 设备互联 / 性能统计**；每页按功能拆成带标题的独立卡片（3 / 3 / 3 / 2 / 4 张），卡片标题为 15px 真粗体 + 一行灰色短说明，卡片之间留 12px 呼吸空间。原「悬浮条」页已并入「通用设置」页的「录音悬浮条」卡片。
 - **清爽紫调**：全界面统一为一个主紫（浅色 `#5B21B6` / 深色 `#7A50EE`）+ 中性灰 + 状态色；品牌名、卡片标题、行标题、选中页签、主按钮、状态胶囊全部使用真粗体（Segoe UI Bold + 微软雅黑粗体，缺字体自动回退）；右上角统计胶囊为纯文字「时长 ｜ 条数 ｜ 识别」。
 - 说明文字精简为一句短话，完整解释在鼠标悬停提示里；主内容区显示 6px 细圆角淡紫滚动条（平时淡显、悬停加深）。
 - 默认窗口宽度 **640**（最小 520，可自由拉伸）；深色主题下 Windows 原生标题栏同步变深（Win10 20H1+ / Win11）。
@@ -74,13 +83,13 @@ BBVoxi 是一个 Windows 桌面语音输入工具：**按住快捷键说话，�
 - 设置窗底部「检查更新」：查询 GitHub 最新发布 → 确认 → 下载 → 校验 SHA-256 → 备份旧版本 → 替换自身 → 重启。
 - 优先使用系统代理，失败可手动下载；下载/安装/重启期间不允许托盘退出，避免程序文件停在半成品状态。
 - 更新前旧版本备份采用临时文件完整写入后改名；新版本正常启动后自动清理备份。
-- 手动发布：改 `Cargo.toml` 版本号（同时更新 `Cargo.lock`）→ `cargo test --locked` / `cargo clippy --all-targets --locked -- -D warnings` → `cargo build --release --locked` → 将 `target\release\bbvoxi.exe` 复制为 `dist\BBVoxi-<版本>.exe` → 在 GitHub 创建 Release（Tag 为版本号，如 `v1.8.2`）并上传该 exe。
+- 手动发布：改 `Cargo.toml` 版本号（同时更新 `Cargo.lock`）→ `cargo test --locked` / `cargo clippy --all-targets --locked -- -D warnings` → `cargo build --release --locked` → 将 `target\release\bbvoxi.exe` 复制为 `dist\BBVoxi-<版本>.exe` → 在 GitHub 创建 Release（Tag 为版本号，如 `1.9.0`）并上传该 exe。
 
 ---
 
 ## 快速开始
 
-1. 从 GitHub Releases 下载 `BBVoxi-1.8.2.exe`，放到可写目录（不要放在只读的 `Program Files` 下，否则更新/配置备份可能失败）后双击运行；托盘出现图标，首次运行会弹出设置窗。
+1. 从 GitHub Releases 下载 `BBVoxi-1.9.0.exe`，放到可写目录（不要放在只读的 `Program Files` 下，否则更新/配置备份可能失败）后双击运行；托盘出现图标，首次运行会弹出设置窗。
 2. 打开「语音服务」页，选择服务商并填写凭据：千问/豆包填对应 API Key；腾讯云实时接口填 AppID、SecretID、SecretKey（旧 TokenHub API Key 不能用于实时接口）。豆包可在「识别选项」页的「延迟档位」选择 low / medium / high（默认 high）。
 3. 点「测试识别（5 秒）」并说话，确认结果只显示在设置窗底部状态行（不会向外打字）。
 4. 在「识别选项 / 通用设置」按习惯调整开关、快捷键、麦克风、提示音、主题和悬浮条显示（悬浮条设置在「通用设置」页「录音悬浮条」卡片），点右下角「保存」。
@@ -100,6 +109,7 @@ BBVoxi 将数据保存在当前用户的 `%APPDATA%\BBVoxi\` 目录，配置备�
 | 配置 | `%APPDATA%\BBVoxi\config.json` | 服务商、API Key、快捷键、选项、悬浮条与提示音、设备互联/WebDAV 设置等；配置版本 3（WebDAV 密码仅存 DPAPI 密文 `password_enc`） |
 | 使用统计 | `%APPDATA%\BBVoxi\stats.json` | 累计时长（毫秒）、识别条数、识别字数 |
 | 识别历史 | `%APPDATA%\BBVoxi\history.json` | 最多 500 条，最新在前 |
+| 性能统计 | `%APPDATA%\BBVoxi\perf.json` | v1.9.0 新增（结构版本 3）：各服务商+模型的音频时长与自填单价、识别成功率与响应累计、最近 31 天的 10 分钟时间分桶、最近一次失败（脱敏）；不存音频/正文/密钥 |
 | 日志 | `%APPDATA%\BBVoxi\logs\bbvoxi.log` | 滚动日志，排障时查看 |
 | 配置导出 | exe 同目录 `bbvoxi-backup.json` | 手动导出，含明文 API Key，请勿外传；按安全设计不包含 WebDAV 密码（导入后需重新填写） |
 | 导入前备份 | `%APPDATA%\BBVoxi\config.before-import.json` | 每次导入配置前自动保存 |
@@ -107,9 +117,9 @@ BBVoxi 将数据保存在当前用户的 `%APPDATA%\BBVoxi\` 目录，配置备�
 | 已配对设备表 | `%APPDATA%\BBVoxi\p2p\peers.json` | 已配对设备的公钥、did、名称与最近连接信息；文件损坏时拒绝覆盖 |
 
 容错与安全：
-- 配置 / 统计 / 历史均采用原子写盘（先写带进程号的临时文件、刷盘后再改名，失败清理临时文件），避免写一半损坏文件。
+- 配置 / 统计 / 历史 / 性能统计均采用原子写盘（先写带进程号的临时文件、刷盘后再改名，失败清理临时文件），避免写一半损坏文件。
 - 配置文件损坏或读不出时先另存 `.bad`（已存在则 `.bad.2`…不覆盖旧备份）并尽量抢救 API Key；连备份都做不了时拒绝启动，避免覆盖原配置。
-- 统计 / 历史文件损坏或读不出时同样先另存 `.bad`；备份失败则本次禁用写盘，不以空数据覆盖原文件。
+- 统计 / 历史 / 性能统计文件损坏或读不出时同样先另存 `.bad`；备份失败则本次禁用写盘，不以空数据覆盖原文件。
 - 写盘失败不会中断已经完成的语音输入；历史保存失败会在界面提示。
 - 所有 API Key 只保存在本机配置文件并仅发送给你选择的服务商；除点击「检查更新 / 手动下载」以及主动开启「设备互联」（局域网 P2P，不经过云服务器）或主动开启「WebDAV 云端同步」（仅上传到你自己填写的 WebDAV 服务器）外不会主动联网。
 - 设备互联 P2P 只在同一局域网内通过官方 P2P 协议通信；WebDAV 仅在用户主动开启并保存后才会监听/上传剪贴板，默认关闭；日志只记录配对 / 连接 / 同步方向与失败原因，**不记录剪贴板正文、密码、认证头、配对码、设备私钥、API Key**；设备身份与配对表不放进设置 JSON，也不会随配置备份导出；WebDAV 密码不写入日志/快照/Debug 输出与配置备份。
@@ -132,6 +142,8 @@ BBVoxi 将数据保存在当前用户的 `%APPDATA%\BBVoxi\` 目录，配置备�
 | 设备互联（局域网 P2P） | 关闭 | 在「设备互联」页开启并保存后启动；只同步纯文本 |
 | WebDAV 云端同步 | 关闭（自动同步/文字/图片默认开） | 独立于 P2P；默认地址/账号/目录为空，密码 DPAPI 保存 |
 | WebDAV 图片上限 / 拉取间隔 | 5 MB（1~20）/ 30 秒（1~600） | 同一行左右对称控件；拉取间隔与 XIME 插件 `pull_interval_seconds` 同名同范围 |
+| 性能统计时间范围 | 两张统计卡片均为「全部」 | 可选日（近 24 小时）/ 周（近 7 天）/ 月（近 30 天）/ 全部；两张卡片独立选择，只在本次运行内保留 |
+| 性能统计服务商筛选 | 使用时长默认全部服务商；识别性能默认当前服务商 | 只影响性能统计页显示，不改「语音服务」页当前服务商 |
 
 ---
 
@@ -156,6 +168,9 @@ BBVoxi 将数据保存在当前用户的 `%APPDATA%\BBVoxi\` 目录，配置备�
 | 手机端上传图片失败/电脑收不到 | 确认 BBVoxi 已连上服务器并生成 `clipboard/blobs` 目录（v1.8.1 连接后自动创建）；手机端打开一次 XIME 键盘或等待一个拉取间隔；远程目录、账号、密码需与电脑完全一致 |
 | WebDAV 拉取太慢/太频繁 | 在「设备互联」页调整「拉取间隔（秒）」（1~600，默认 30）；调太小可能触发服务器 503/429 限流（客户端自动退避最长 10 分钟），坚果云免费版每 30 分钟限 600 次请求 |
 | 改用 HTTP 局域网 WebDAV 是否行 | 可以，界面会显示明文风险警告；软件仍会正常发送 Basic Auth，但请仅在可信局域网使用；若要 HTTPS，客户端始终校验证书，不提供关闭校验的选项 |
+| 性能统计里「日 / 周 / 月」没有旧数据 | 本版之前的统计没有时间戳，只能显示在「全部」中；「日 / 周 / 月」从 v1.9.0 起按新会话累计（时间桶只保留最近 31 天，空片不落盘） |
+| 性能统计费用与自己算的不一样 | 费用 = 提交音频毫秒 ÷ 3,600,000 × 自填每小时单价（保留三位小数），不含服务商最低计费、按次收费、连接时长收费等规则；未设单价的模型显示「未设置」且不计入费用，最终以官方账单为准 |
+| 识别性能卡片平均响应显示「—」 | 平均首次/最终响应只统计识别成功的任务；所选服务商（或时间范围）内没有成功任务时显示「—」；旧版本无服务商归属的数据只保留在「全部服务商」合计里 |
 
 ---
 
@@ -165,7 +180,7 @@ BBVoxi 将数据保存在当前用户的 `%APPDATA%\BBVoxi\` 目录，配置备�
 
 ```powershell
 cargo build --release --locked   # 产物：target\release\bbvoxi.exe
-cargo test --locked              # 单元测试：499 通过 / 10 条需真机或真实剪贴板的手动用例默认忽略
+cargo test --locked              # 单元测试：548 通过 / 11 条需真机、真实剪贴板或真实麦克风的手动用例默认忽略
 cargo clippy --all-targets --locked -- -D warnings
 ```
 
@@ -179,21 +194,22 @@ cargo test --bin bbvoxi glass_backdrop_attaches_in_hidden_window -- --ignored --
 
 ```powershell
 cargo build --release --locked
-Copy-Item target\release\bbvoxi.exe dist\BBVoxi-1.8.2.exe -Force
+Copy-Item target\release\bbvoxi.exe dist\BBVoxi-1.9.0.exe -Force
 ```
 
-然后在 GitHub 新建 Release：标题 `BBVoxi 1.8.2`，上传 `dist\BBVoxi-1.8.2.exe`（只传这一个 exe；自动更新会精确匹配 `BBVoxi-<版本>.exe`）。Tag 推荐 `1.8.2`（不带 v：推送后会触发 `.github/workflows/release-windows.yml` 在 Windows runner 上自动构建并创建 / 更新 Release；用 `v1.8.2` 不会触发该工作流，需手动建 Release，两种 Tag 自动更新都认）。发布说明与版本简介可直接使用 `docs/RELEASE_v1.8.2.md`、`docs/v1.8.2-版本简介.md`，GitHub 发布正文可用 `docs/GITHUB发布文案-v1.8.2.md` / `docs/GITHUB_RELEASE_v1.8.2_EN.md`。
+然后在 GitHub 新建 Release：标题 `BBVoxi 1.9.0`，上传 `dist\BBVoxi-1.9.0.exe`（只传这一个 exe；自动更新会精确匹配 `BBVoxi-<版本>.exe`）。Tag 推荐 `1.9.0`（不带 v：推送后会触发 `.github/workflows/release-windows.yml` 在 Windows runner 上自动构建并创建 / 更新 Release；用 `v1.9.0` 不会触发该工作流，需手动建 Release，两种 Tag 自动更新都认）。发布说明与版本简介可直接使用 `docs/RELEASE_v1.9.0.md`、`docs/v1.9.0-版本简介.md`，GitHub 发布正文可用 `docs/GITHUB发布文案-v1.9.0.md` / `docs/GITHUB_RELEASE_v1.9.0_EN.md`。
 
 ---
 
 ## 项目结构
 
 ```
-src/            程序源码（含 v1.8.1 新增 webdav/ 子模块、v1.8.2 新增 clipboard_watcher.rs）
+src/            程序源码（含 v1.8.1 新增 webdav/ 子模块、v1.8.2 新增 clipboard_watcher.rs、v1.9.0 新增 perf.rs）
   main.rs       入口、托盘、窗口生命周期、悬浮条视口调度
   overlay.rs    悬浮录音条与音符竖条绘制、毛玻璃/透明/拖动/位置
-  session.rs    会话编排、推流、收尾交付、统计/历史记账
-  audio.rs      麦克风采集与 16kHz 重采样、实时音量
+  session.rs    会话编排、推流、收尾交付、统计/历史/性能统计记账
+  audio.rs      麦克风采集与 16kHz 重采样、实时音量、空闲探测与麦克风状态诊断
+  perf.rs       v1.9.0 新增：性能统计（服务商+模型时长/单价/费用估算、10 分钟时间分桶与日周月全部窗口、识别成功率/响应时间、最近失败脱敏与中文翻译、独立 perf.json 原子读写）
   asr/          千问 / 豆包 / 腾讯云识别客户端
   hotkey.rs     全局快捷键钩子、Win 键补发队列
   typer.rs      实时输入差分、纠错回退、注入失败记录
@@ -210,7 +226,7 @@ src/            程序源码（含 v1.8.1 新增 webdav/ 子模块、v1.8.2 新�
   update.rs     自动更新
   autostart.rs  开机自启
   sound.rs      提示音合成与播放
-  ui.rs         设置界面（清爽紫调 / 真粗体 / 卡片分组标题 / 可见滚动条 / WebDAV 三按钮等宽铺满与图片上限·拉取间隔同行对称控件）
+  ui.rs         设置界面（清爽紫调 / 真粗体 / 卡片分组标题 / 可见滚动条 / WebDAV 三按钮等宽铺满与图片上限·拉取间隔同行对称控件 / v1.9.0 性能统计页四张卡片与日周月全部时间范围控件）
   storage.rs    数据目录、原子写盘与坏文件 .bad 备份
   log.rs        滚动日志
 assets/         图标、字体子集与许可
@@ -225,10 +241,11 @@ THIRD_PARTY_LICENSES/   内嵌第三方字体的许可证原文
 
 ## 文档索引
 
-- [v1.8.2 发布说明](./docs/RELEASE_v1.8.2.md)｜[版本简介](./docs/v1.8.2-版本简介.md)｜[实现报告](./docs/界面精修与全仓审查实现报告-v1.8.2.md)
-- [GitHub 发布文案 v1.8.2](./docs/GITHUB发布文案-v1.8.2.md)｜[English release copy](./docs/GITHUB_RELEASE_v1.8.2_EN.md)
+- [v1.9.0 发布说明](./docs/RELEASE_v1.9.0.md)｜[版本简介](./docs/v1.9.0-版本简介.md)｜[性能统计与时间范围实现报告](./docs/性能统计与时间范围实现报告-v1.9.0.md)
+- [GitHub 发布文案 v1.9.0](./docs/GITHUB发布文案-v1.9.0.md)｜[English release copy](./docs/GITHUB_RELEASE_v1.9.0_EN.md)
 - [第三方组件与许可证声明](./THIRD_PARTY_NOTICES.md)
-- [上一版 v1.8.1 发布说明](./docs/RELEASE_v1.8.1.md)｜[v1.8.1 版本简介](./docs/v1.8.1-版本简介.md)｜[WebDAV 云端剪贴板实现报告](./docs/WebDAV云端剪贴板同步功能实现报告-v1.8.1.md)
+- [上一版 v1.8.2 发布说明](./docs/RELEASE_v1.8.2.md)｜[v1.8.2 版本简介](./docs/v1.8.2-版本简介.md)｜[界面精修与全仓审查实现报告](./docs/界面精修与全仓审查实现报告-v1.8.2.md)
+- [旧版 v1.8.1 发布说明](./docs/RELEASE_v1.8.1.md)｜[v1.8.1 版本简介](./docs/v1.8.1-版本简介.md)｜[WebDAV 云端剪贴板实现报告](./docs/WebDAV云端剪贴板同步功能实现报告-v1.8.1.md)
 - [旧版 v1.8.0 发布说明](./docs/RELEASE_v1.8.0.md)｜[v1.8.0 版本简介](./docs/v1.8.0-版本简介.md)｜[设备互联实现报告](./docs/设备互联与双向剪贴板实现报告-v1.8.0.md)
 - [旧版 v1.7.2 发布说明](./docs/RELEASE_v1.7.2.md)｜[v1.7.2 版本简介](./docs/v1.7.2-版本简介.md)｜[v1.7.2 实现报告](./docs/全量审查与悬浮条等比缩放实现报告-v1.7.2.md)｜[GitHub 发布文案 v1.7.2](./docs/GITHUB发布文案-v1.7.2.md)｜[English release copy](./docs/GITHUB_RELEASE_v1.7.2_EN.md)
 - [旧版 v1.7.1 发布说明](./docs/RELEASE_v1.7.1.md)｜[v1.7.1 版本简介](./docs/v1.7.1-版本简介.md)
@@ -242,6 +259,6 @@ THIRD_PARTY_LICENSES/   内嵌第三方字体的许可证原文
 
 - 项目代码：GNU General Public License v3.0 or later（GPL-3.0-or-later），见 [LICENSE](./LICENSE)。
 - 第三方协议库：`xime-p2p` / `xime-sync-domain`（XIME 官方 [libximep2p](https://github.com/ximeiorg/libximep2p)，Copyright © ximeiorg，GPL-3.0-or-later）；本项目固定使用提交 `db9dbc8f8d5b77d53d746524bf30cb0a8c05317b`，未修改其源码。
-- 新增直接依赖：`image 0.25.10`（MIT OR Apache-2.0，图片解码/编码，v1.8.1）、`raw-window-handle 0.6.2`（MIT OR Apache-2.0 OR Zlib，读取原生窗口句柄同步深色标题栏，v1.8.2，原已在依赖树内）；XIME 官方 `webdav-clipboard-sync` 插件（GPL-3.0，1.1.0）仅作协议参考，本项目为独立 Rust 实现，未复制其插件源码；完整依赖许可见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
+- 新增直接依赖：`image 0.25.10`（MIT OR Apache-2.0，图片解码/编码，v1.8.1）、`raw-window-handle 0.6.2`（MIT OR Apache-2.0 OR Zlib，读取原生窗口句柄同步深色标题栏，v1.8.2，原已在依赖树内）；v1.9.0 无新增或删除直接依赖；XIME 官方 `webdav-clipboard-sync` 插件（GPL-3.0，1.1.0）仅作协议参考，本项目为独立 Rust 实现，未复制其插件源码；完整依赖许可见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
 - 内置计时字体子集：M PLUS Rounded 1c ExtraBold（仅数字与冒号），SIL Open Font License 1.1，见 [assets/fonts/OFL.txt](./assets/fonts/OFL.txt)。
 - 其他第三方组件、egui 默认内嵌字体与完整依赖许可说明见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)；egui 默认字体随包许可原文保存在 [THIRD_PARTY_LICENSES/epaint_default_fonts](./THIRD_PARTY_LICENSES/epaint_default_fonts)。

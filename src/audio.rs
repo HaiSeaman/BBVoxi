@@ -115,6 +115,8 @@ fn guarded<T>(read: impl FnOnce() -> Option<T>) -> Option<T> {
 
 pub struct Capture {
     pub rx: Receiver<Vec<i16>>,
+    /// 实际打开的麦克风（显示名 / 输入采样率 / 声道数），性能统计页展示用
+    pub info: MicInfo,
     /// 采集出错时的错误文本（采集线程写、会话读）
     error: Arc<Mutex<Option<String>>>,
     /// 请求采集线程收工（会话收尾时置位）
@@ -123,6 +125,237 @@ pub struct Capture {
     tail_flushed: Arc<AtomicBool>,
     /// 实时音量（RMS，存 f32 位），悬浮条波形读取；停止/丢弃时清回 0
     level: Arc<AtomicU32>,
+}
+
+/// 一台麦克风的设备信息（只读设备与默认输入格式，不打开采集流）
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MicInfo {
+    pub label: String,
+    /// 设备原始输入采样率（Hz）
+    pub sample_rate: u32,
+    /// 声道数
+    pub channels: u16,
+}
+
+/// 空闲时探测麦克风失败的原因（不猜设备状态，按实际原因分类）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeError {
+    /// 跟随系统默认，但系统没有默认录音设备
+    NoDefaultDevice,
+    /// 设置里选中的麦克风不在（被拔掉 / 停用）
+    Missing,
+    /// 枚举麦克风列表失败
+    ListFailed(String),
+    /// 设备存在，但读不出默认输入格式（被占用 / 未授权 / 驱动异常）
+    ConfigUnreadable(String),
+}
+
+/// 空闲探测的结果（`Ok` 设备信息 / `Err` 具体原因）
+pub type MicProbe = std::result::Result<MicInfo, ProbeError>;
+
+/// 麦克风运行期故障（会话线程写进界面快照，性能统计页展示）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicFaultKind {
+    /// 麦克风启动失败（打开输入流/就绪失败）
+    StartFailed,
+    /// 录音采集中途出错（设备被拔出、被独占、驱动错误）
+    CaptureError,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicFault {
+    pub kind: MicFaultKind,
+    pub message: String,
+}
+
+/// 麦克风诊断状态（性能统计页的「当前状态」）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicState {
+    Normal,
+    NotSelected,
+    Unavailable,
+    StartFailed,
+    CaptureError,
+}
+
+impl MicState {
+    pub fn label(self) -> &'static str {
+        match self {
+            MicState::Normal => "正常",
+            MicState::NotSelected => "未选择麦克风",
+            MicState::Unavailable => "设备不可用",
+            MicState::StartFailed => "启动失败",
+            MicState::CaptureError => "采集异常",
+        }
+    }
+}
+
+/// 给界面展示的一整套麦克风诊断结果
+#[derive(Debug, Clone, PartialEq)]
+pub struct MicDiagnosis {
+    pub state: MicState,
+    pub device_name: String,
+    pub sample_rate: Option<u32>,
+    pub channels: Option<u16>,
+    /// 异常/正常时的一句说明（无法确认状态时如实写清原因）
+    pub detail: String,
+}
+
+/// 空闲探测当前设置选中的麦克风（空 = 跟随系统默认）。
+/// **只枚举设备并读取默认输入格式，绝不打开采集流**，不影响正在进行的录音。
+pub fn probe_selected(wanted: &str) -> MicProbe {
+    let host = cpal::default_host();
+    let devices: Vec<cpal::Device> = match host.input_devices() {
+        Ok(it) => it.collect(),
+        Err(e) => return Err(ProbeError::ListFailed(e.to_string())),
+    };
+    let wanted = wanted.trim();
+    let device = if wanted.is_empty() {
+        match host.default_input_device() {
+            Some(d) => d,
+            None => return Err(ProbeError::NoDefaultDevice),
+        }
+    } else {
+        let ids: Vec<String> = devices
+            .iter()
+            .map(|d| guarded(|| d.id().ok().map(|i| i.to_string())).unwrap_or_default())
+            .collect();
+        match pick(wanted, ids.iter().map(String::as_str)) {
+            Pick::Index(i) => match devices.get(i) {
+                Some(d) => d.clone(),
+                None => return Err(ProbeError::Missing),
+            },
+            Pick::Missing | Pick::Default => return Err(ProbeError::Missing),
+        }
+    };
+    let label = device_label(&device);
+    // 读默认格式同样兜住 panic（设备恰在此时被拔掉时驱动层可能 panic）
+    let supported = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        device.default_input_config()
+    }))
+    .map_err(|_| ProbeError::ConfigUnreadable("读取设备格式时驱动异常".into()))?
+    .map_err(|e| ProbeError::ConfigUnreadable(e.to_string()))?;
+    Ok(MicInfo {
+        label,
+        sample_rate: supported.sample_rate(),
+        channels: supported.channels(),
+    })
+}
+
+/// 把「空闲探测结果 + 录音期实时状态 + 最近故障」合成界面展示用的诊断结果（纯函数，便于单测）。
+///
+/// 优先级：采集中异常 > 启动失败 > 正在录音（确有采集流在跑）> 空闲探测结果。
+/// 无法确认的状态绝不显示成「正常」。
+pub fn diagnose_mic(
+    recording: bool,
+    active: Option<&MicInfo>,
+    probe: &MicProbe,
+    fault: Option<&MicFault>,
+) -> MicDiagnosis {
+    let probe_info = probe.as_ref().ok();
+    // 正在录音时以「实际打开的采集流」为准；空闲时以「当前探测结果」为准，
+    // 避免把上一场录音的陈旧设备信息当成现在的状态。
+    let info = if recording {
+        active.or(probe_info)
+    } else {
+        probe_info.or(active)
+    };
+    let device_name = info
+        .map(|i| i.label.clone())
+        .unwrap_or_else(|| match probe {
+            Ok(i) => i.label.clone(),
+            Err(ProbeError::NoDefaultDevice) => "系统默认（没有检测到麦克风）".to_string(),
+            Err(ProbeError::Missing) => "（已选的麦克风不在线）".to_string(),
+            Err(ProbeError::ListFailed(_)) | Err(ProbeError::ConfigUnreadable(_)) => {
+                "（无法确认设备）".to_string()
+            }
+        });
+    let sample_rate = info.map(|i| i.sample_rate).filter(|r| *r > 0);
+    let channels = info.map(|i| i.channels).filter(|c| *c > 0);
+
+    if let Some(f) = fault {
+        let state = match f.kind {
+            MicFaultKind::StartFailed => MicState::StartFailed,
+            MicFaultKind::CaptureError => MicState::CaptureError,
+        };
+        let detail = match f.kind {
+            MicFaultKind::StartFailed => format!(
+                "没能打开麦克风（{}）：请检查设备是否插好、是否被其他程序独占，必要时在「通用设置」里换一台。",
+                f.message
+            ),
+            MicFaultKind::CaptureError => format!(
+                "录音过程中麦克风出错（{}）：设备可能被拔出或被其他程序占用，请重新插好后再试。",
+                f.message
+            ),
+        };
+        return MicDiagnosis {
+            state,
+            device_name,
+            sample_rate,
+            channels,
+            detail,
+        };
+    }
+
+    if recording {
+        if let Some(a) = active {
+            return MicDiagnosis {
+                state: MicState::Normal,
+                device_name: a.label.clone(),
+                sample_rate,
+                channels,
+                detail: "正在录音，麦克风采集正常。".to_string(),
+            };
+        }
+        // 录音中但拿不到设备信息：不能谎称正常
+        return MicDiagnosis {
+            state: MicState::Unavailable,
+            device_name,
+            sample_rate,
+            channels,
+            detail: "正在录音，但读不到当前麦克风的设备信息，无法确认状态。".to_string(),
+        };
+    }
+
+    match probe {
+        Ok(i) => MicDiagnosis {
+            state: MicState::Normal,
+            device_name: i.label.clone(),
+            sample_rate,
+            channels,
+            detail: "麦克风设备可用（未在录音时只读设备信息，不会打开采集流）。".to_string(),
+        },
+        Err(ProbeError::NoDefaultDevice) => MicDiagnosis {
+            state: MicState::NotSelected,
+            device_name,
+            sample_rate,
+            channels,
+            detail: "没有选择麦克风，系统也没有默认录音设备：请插好麦克风后点「刷新」，或到「通用设置」里选一台。".to_string(),
+        },
+        Err(ProbeError::Missing) => MicDiagnosis {
+            state: MicState::Unavailable,
+            device_name,
+            sample_rate,
+            channels,
+            detail: "设置里选的那台麦克风不在线（已拔掉或被停用）：插好后点「刷新」；录音时会临时改用系统默认设备。".to_string(),
+        },
+        Err(ProbeError::ListFailed(e)) => MicDiagnosis {
+            state: MicState::Unavailable,
+            device_name,
+            sample_rate,
+            channels,
+            detail: format!("没能读取本机麦克风列表（{e}）：无法确认设备是否可用，请点「刷新」重试。"),
+        },
+        Err(ProbeError::ConfigUnreadable(e)) => MicDiagnosis {
+            state: MicState::Unavailable,
+            device_name,
+            sample_rate,
+            channels,
+            detail: format!(
+                "麦克风存在，但读取默认录音格式失败（{e}）：可能被其他程序独占或未授予麦克风权限。"
+            ),
+        },
+    }
 }
 
 impl Capture {
@@ -180,7 +413,7 @@ const CAPTURE_QUEUE_FRAMES: usize = 160;
 /// 开始采集。`wanted` 是设置里选中的麦克风编号（空串 = 跟随系统默认设备）。
 pub fn start(wanted: &str, level: Arc<AtomicU32>) -> Result<Capture> {
     let (tx, rx) = channel::<Vec<i16>>(CAPTURE_QUEUE_FRAMES);
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<MicInfo, String>>();
 
     // stopped / error / tail_flushed 在这里创建、由采集线程和 Capture 共享：
     // 会话要能主动叫停采集（stop）、出错时读到原因（error）、收尾时知道尾巴补完没有。
@@ -213,7 +446,7 @@ pub fn start(wanted: &str, level: Arc<AtomicU32>) -> Result<Capture> {
             // 出错回调只把原因放进共享槽（回调里不写日志），由这里轮询时写进日志
             let err_slot = handles.error.clone();
             let mut err_logged = false;
-            let stream = match build_stream(handles, &wanted) {
+            let (stream, info) = match build_stream(handles, &wanted) {
                 Ok(s) => s,
                 Err(e) => {
                     // `{e:#}` 而不是 `{e}`：anyhow 的 Display 只给最外层那句话
@@ -223,7 +456,7 @@ pub fn start(wanted: &str, level: Arc<AtomicU32>) -> Result<Capture> {
                     return;
                 }
             };
-            let _ = ready_tx.send(Ok(()));
+            let _ = ready_tx.send(Ok(info));
             // 停止条件有两个来源：会话主动 stop，或流自身出错时由回调置位。
             // 接收端被丢弃后回调也会置位 stopped，此时结束采集。
             // 循环里顺带把回调记下的两件"只能由这里来说"的事写进日志（见
@@ -251,8 +484,9 @@ pub fn start(wanted: &str, level: Arc<AtomicU32>) -> Result<Capture> {
         .context("启动音频线程失败")?;
 
     match ready_rx.recv_timeout(DEVICE_READY_TIMEOUT) {
-        Ok(Ok(())) => Ok(Capture {
+        Ok(Ok(info)) => Ok(Capture {
             rx,
+            info,
             error,
             stopped,
             tail_flushed,
@@ -328,7 +562,28 @@ fn log_mic_error_once(error: &Mutex<Option<String>>, logged: &mut bool) {
     }
 }
 
-fn build_stream(handles: CaptureHandles, wanted: &str) -> Result<cpal::Stream> {
+/// 实时音量（原始 RMS 0~1）→ 0~100 的显示百分比。
+/// 人耳对音量是对数感受：复用悬浮条同一套 -50dB~-10dB 映射（`overlay::normalize_level`），
+/// 避免小声几乎看不见、大声全顶满。静音 / 未录音为 0。
+pub fn mic_level_percent(rms: f32) -> u8 {
+    let n = crate::overlay::normalize_level(rms);
+    (n * 100.0).round().clamp(0.0, 100.0) as u8
+}
+
+/// 输入音量状态的人话描述（性能统计页「输入音量」旁的状态字）
+pub fn level_phrase(percent: u8) -> &'static str {
+    if percent == 0 {
+        "几乎无声"
+    } else if percent < 20 {
+        "声音偏小"
+    } else if percent < 70 {
+        "音量适中"
+    } else {
+        "音量充足"
+    }
+}
+
+fn build_stream(handles: CaptureHandles, wanted: &str) -> Result<(cpal::Stream, MicInfo)> {
     let host = cpal::default_host();
     let device = pick_input_device(&host, wanted)?;
     let label = device_label(&device);
@@ -344,6 +599,11 @@ fn build_stream(handles: CaptureHandles, wanted: &str) -> Result<cpal::Stream> {
     if in_rate == 0 || channels == 0 {
         bail!("麦克风参数异常：{in_rate}Hz / {channels}ch");
     }
+    let info = MicInfo {
+        label: label.clone(),
+        sample_rate: in_rate,
+        channels: channels as u16,
+    };
 
     // 出错时只写日志是不够的：`stopped` 只在 channel 关闭时才置位，
     // 拔掉麦克风后界面会一直显示"录音中"、会话永远收不到结束信号。
@@ -386,7 +646,7 @@ fn build_stream(handles: CaptureHandles, wanted: &str) -> Result<cpal::Stream> {
     crate::log::log(format!(
         "麦克风已启动：{label} {in_rate}Hz / {channels}ch / {format:?} → {how}到 {TARGET_RATE}Hz"
     ));
-    Ok(stream)
+    Ok((stream, info))
 }
 
 /// 这次录音到底开哪台麦克风。
@@ -1360,5 +1620,149 @@ mod tests {
             "收尾要把没闭合的最后一个箱吐出来"
         );
         assert_eq!(dec.pop(), None, "收干净之后不应再冒出来样本");
+    }
+
+    // —— v1.9.0 麦克风诊断（纯函数，不打开采集流）——
+
+    fn ok_info(label: &str) -> MicInfo {
+        MicInfo {
+            label: label.into(),
+            sample_rate: 48_000,
+            channels: 2,
+        }
+    }
+
+    /// 空闲探测成功 → 正常；录音中读取实际打开的采集流 → 正常并显示实际设备。
+    #[test]
+    fn mic_diagnosis_normal_when_probe_succeeds_or_capture_active() {
+        let probe: MicProbe = Ok(ok_info("麦克风 (BY-CM1)"));
+        let idle = diagnose_mic(false, None, &probe, None);
+        assert_eq!(idle.state, MicState::Normal);
+        assert_eq!(idle.device_name, "麦克风 (BY-CM1)");
+        assert_eq!(idle.sample_rate, Some(48_000));
+        assert_eq!(idle.channels, Some(2));
+        assert!(!idle.detail.is_empty());
+
+        // 录音中：以实际采集到的设备信息为准（即使空闲探测结果是别的）
+        let active = ok_info("耳机麦克风");
+        let other: MicProbe = Ok(ok_info("麦克风 (BY-CM1)"));
+        let rec = diagnose_mic(true, Some(&active), &other, None);
+        assert_eq!(rec.state, MicState::Normal);
+        assert_eq!(rec.device_name, "耳机麦克风", "录音中要显示实际打开的那台");
+    }
+
+    /// 空闲时任何异常都如实展示，不能显示成「正常」。
+    #[test]
+    fn mic_diagnosis_never_reports_unknown_as_normal() {
+        // 没有默认设备：未选择麦克风
+        let none_probe: MicProbe = Err(ProbeError::NoDefaultDevice);
+        let d = diagnose_mic(false, None, &none_probe, None);
+        assert_eq!(d.state, MicState::NotSelected);
+        assert_eq!(d.device_name, "系统默认（没有检测到麦克风）");
+        assert_eq!(d.sample_rate, None);
+        assert!(d.detail.contains("没有选择麦克风"));
+
+        // 选中的设备被拔出：设备不可用
+        let missing: MicProbe = Err(ProbeError::Missing);
+        let d = diagnose_mic(false, None, &missing, None);
+        assert_eq!(d.state, MicState::Unavailable);
+        assert!(d.detail.contains("不在线"));
+
+        // 枚举失败：设备不可用，不冒充已拔出
+        let list_failed: MicProbe = Err(ProbeError::ListFailed("驱动异常".into()));
+        let d = diagnose_mic(false, None, &list_failed, None);
+        assert_eq!(d.state, MicState::Unavailable);
+        assert!(d.detail.contains("刷新"));
+        assert!(d.detail.contains("驱动异常"));
+
+        // 读不到默认格式（被独占/未授权）：设备不可用
+        let unreadable: MicProbe = Err(ProbeError::ConfigUnreadable("设备被占用".into()));
+        let d = diagnose_mic(false, None, &unreadable, None);
+        assert_eq!(d.state, MicState::Unavailable);
+        assert!(d.detail.contains("设备被占用"));
+    }
+
+    /// 录音期故障：启动失败 / 采集中异常，即使空闲探测是正常的也要报故障。
+    #[test]
+    fn mic_diagnosis_reports_faults_from_real_capture() {
+        let probe: MicProbe = Ok(ok_info("麦克风 (BY-CM1)"));
+        let start_failed = MicFault {
+            kind: MicFaultKind::StartFailed,
+            message: "设备被独占".into(),
+        };
+        let d = diagnose_mic(false, None, &probe, Some(&start_failed));
+        assert_eq!(d.state, MicState::StartFailed);
+        assert!(d.detail.contains("设备被独占"));
+
+        let capture_failed = MicFault {
+            kind: MicFaultKind::CaptureError,
+            message: "设备已断开".into(),
+        };
+        let d = diagnose_mic(false, None, &probe, Some(&capture_failed));
+        assert_eq!(d.state, MicState::CaptureError);
+        assert!(d.detail.contains("设备已断开"));
+    }
+
+    /// 录音中却拿不到实际设备信息：不能谎称正常或显示成别台设备。
+    #[test]
+    fn mic_diagnosis_recording_without_active_info_is_not_normal() {
+        let probe: MicProbe = Ok(ok_info("麦克风 (BY-CM1)"));
+        let d = diagnose_mic(true, None, &probe, None);
+        assert_eq!(d.state, MicState::Unavailable);
+        assert!(d.detail.contains("无法确认"));
+    }
+
+    /// 麦克风状态标签都是中文，且每种状态区分清楚。
+    #[test]
+    fn mic_state_labels_are_distinct_chinese() {
+        let labels: Vec<&str> = [
+            MicState::Normal,
+            MicState::NotSelected,
+            MicState::Unavailable,
+            MicState::StartFailed,
+            MicState::CaptureError,
+        ]
+        .iter()
+        .map(|s| s.label())
+        .collect();
+        assert_eq!(
+            labels,
+            vec!["正常", "未选择麦克风", "设备不可用", "启动失败", "采集异常"]
+        );
+    }
+
+    /// 实时音量百分比：静音 0、最大 100、落在中间时随音量单调增大；
+    /// 对应的状态文字四档齐全。
+    #[test]
+    fn mic_level_percent_and_phrase_cover_silence_to_loud() {
+        assert_eq!(mic_level_percent(0.0), 0);
+        assert_eq!(mic_level_percent(-1.0), 0);
+        assert_eq!(mic_level_percent(1.0), 100);
+        let low = mic_level_percent(0.01);
+        let mid = mic_level_percent(0.08);
+        let loud = mic_level_percent(0.5);
+        assert!(low > 0 && low < mid, "小声音应小于正常音量：{low} vs {mid}");
+        assert!(mid < loud, "正常音量应小于大音量：{mid} vs {loud}");
+        assert_eq!(level_phrase(0), "几乎无声");
+        assert_eq!(level_phrase(10), "声音偏小");
+        assert_eq!(level_phrase(40), "音量适中");
+        assert_eq!(level_phrase(90), "音量充足");
+    }
+
+    /// 空闲探测真机（默认不跑）：成功时返回设备名 + 合法采样率/声道，
+    /// 选一台不存在的设备必须报 Missing（不会打开采集流）。
+    #[test]
+    #[ignore = "需要真实麦克风；手动跑：cargo test -- --ignored --nocapture"]
+    fn real_microphone_probe_reads_info_without_opening_stream() {
+        match probe_selected("") {
+            Ok(info) => {
+                assert!(!info.label.is_empty());
+                assert!(info.sample_rate > 0);
+                assert!(info.channels > 0);
+            }
+            Err(e) => panic!("本机默认麦克风探测失败：{e:?}"),
+        }
+        let ghost = "wasapi:{0.0.0.00000000}.{00000000-0000-0000-0000-000000000000}";
+        assert_eq!(probe_selected(ghost), Err(ProbeError::Missing));
     }
 }

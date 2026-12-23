@@ -99,7 +99,9 @@ pub fn valid_endpoint(raw: &str, schemes: &[&str]) -> bool {
     !host.is_empty() && !s.chars().any(char::is_whitespace)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
     #[default]
@@ -196,6 +198,64 @@ impl Provider {
             Provider::Doubao => "豆包（火山引擎）",
             Provider::Tencent => "腾讯云",
         }
+    }
+
+    /// 性能统计页里的短名称（下拉栏与表格用）
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Provider::Qwen => "千问 Qwen",
+            Provider::Doubao => "豆包 Doubao",
+            Provider::Tencent => "腾讯云 Tencent",
+        }
+    }
+
+    /// 当前配置下实际会用于识别的模型 ID（性能统计按它记录，绝不按服务商合并）。
+    pub fn active_model(&self, cfg: &Config) -> String {
+        match self {
+            Provider::Qwen => {
+                let m = cfg.qwen.model.trim();
+                if m.is_empty() {
+                    QWEN_MODEL.to_string()
+                } else {
+                    m.to_string()
+                }
+            }
+            // 豆包新版实时接口的模型名写死在协议里（seed-asr-realtime-2.0）。
+            Provider::Doubao => DOUBAO_MODEL.to_string(),
+            Provider::Tencent => {
+                let m = cfg.tencent.engine_model_type.trim();
+                let normalized = if m.is_empty() {
+                    TENCENT_ENGINE
+                } else {
+                    canonical_tencent_engine(m)
+                };
+                normalized.to_string()
+            }
+        }
+    }
+
+    /// 本次会话里可能泄露进错误文本的敏感值（脱敏用，不用于展示）。
+    pub fn secrets(&self, cfg: &Config) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push = |s: &str| {
+            let t = s.trim();
+            if !t.is_empty() {
+                out.push(t.to_string());
+            }
+        };
+        match self {
+            Provider::Qwen => {
+                push(&cfg.qwen.api_key);
+                push(&cfg.qwen.base_url);
+            }
+            Provider::Doubao => push(&cfg.doubao.api_key),
+            Provider::Tencent => {
+                push(&cfg.tencent.secret_key);
+                push(&cfg.tencent.secret_id);
+                push(&cfg.tencent.api_key);
+            }
+        }
+        out
     }
 }
 

@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::asr::AsrClient;
-use crate::config::Config;
+use crate::config::{Config, Provider};
 use crate::history::{self, History};
+use crate::perf::{self, Outcome};
 use crate::stats::Stats;
 use crate::{audio, clipboard, log, typer};
 
@@ -68,6 +69,10 @@ pub struct Snapshot {
     pub started: Option<Instant>,
     /// 这是设置页的「测试识别」而不是正常录音：悬浮条不显示，结果也不外打
     pub test_mode: bool,
+    /// 正在录音时实际打开的麦克风信息（性能统计页的麦克风诊断读它）
+    pub mic_active: Option<audio::MicInfo>,
+    /// 最近一次麦克风启动失败 / 采集中异常（诊断显示用，下次成功开录或手动刷新时清掉）
+    pub mic_fault: Option<audio::MicFault>,
 }
 
 pub struct Shared {
@@ -85,17 +90,29 @@ pub struct Shared {
     stats: Stats,
     /// 识别历史记录（时间/耗时/文字），正式识别成功时由会话线程追加
     history: History,
+    /// 性能统计（按服务商+模型的使用时长/单价费用、识别成功率、响应时间、最近失败）
+    perf: crate::perf::Perf,
 }
 
 impl Shared {
-    /// 只带内存统计/历史的实例（单测用：不读也不写主人真实的 stats.json、history.json）
+    /// 只带内存统计/历史的实例（单测用：不读也不写主人真实的 stats.json、history.json、perf.json）
     #[cfg(test)]
     pub fn new(ctx: egui::Context) -> Self {
-        Self::with_storage(ctx, Stats::memory(), History::memory())
+        Self::with_storage(
+            ctx,
+            Stats::memory(),
+            History::memory(),
+            crate::perf::Perf::memory(),
+        )
     }
 
-    /// 正式运行用的实例：统计与历史各自从配置目录加载并持久化
-    pub fn with_storage(ctx: egui::Context, stats: Stats, history: History) -> Self {
+    /// 正式运行用的实例：统计、历史与性能统计各自从配置目录加载并持久化
+    pub fn with_storage(
+        ctx: egui::Context,
+        stats: Stats,
+        history: History,
+        perf: crate::perf::Perf,
+    ) -> Self {
         Self {
             inner: Mutex::new(Snapshot::default()),
             ctx,
@@ -104,6 +121,7 @@ impl Shared {
             cancelled: AtomicBool::new(false),
             stats,
             history,
+            perf,
         }
     }
 
@@ -115,6 +133,24 @@ impl Shared {
     /// 识别历史（设置页「历史记录」列表读它，识别成功时会话线程往里写）
     pub fn history(&self) -> &History {
         &self.history
+    }
+
+    /// 性能统计（v1.9.0：性能统计页读它；会话线程记账、界面改单价都走它）
+    pub fn perf(&self) -> &crate::perf::Perf {
+        &self.perf
+    }
+
+    /// 清掉最近一次麦克风故障标记（性能统计页点「刷新」或成功开录时调用）
+    pub fn clear_mic_fault(&self) {
+        if self.snapshot().mic_fault.is_some() {
+            self.update(|s| s.mic_fault = None);
+        }
+    }
+
+    /// 测试专用：直接写入实时音量，验证性能统计页的输入音量显示
+    #[cfg(test)]
+    pub fn set_level_for_test(&self, rms: f32) {
+        self.level.store(rms.to_bits(), Ordering::Relaxed);
     }
 
     /// 右上角要显示的三项数字：(累计毫秒, 条数, 字数)
@@ -231,6 +267,7 @@ impl Shared {
             s.test_result = None;
             s.started = None;
             s.test_mode = false;
+            s.mic_active = None;
         });
     }
 
@@ -240,6 +277,7 @@ impl Shared {
         self.update(|s| {
             s.recording = false;
             s.recognizing = false;
+            s.mic_active = None;
             // 测试识别在开麦克风/连服务那一步就失败时走的就是这里：
             // 不复位的话快照会长期停在"测试模式"，之后按它判断的代码都会走偏。
             s.test_mode = false;
@@ -362,6 +400,14 @@ async fn run_session(
     shared.update(|s| s.test_result = None);
 
     if !cfg.credentials_ready() {
+        record_perf_session(
+            shared,
+            &cfg,
+            0,
+            failure_outcome(&cfg, "请先在设置中填写完整的服务商凭据"),
+            None,
+            None,
+        );
         shared.fail("请先在设置中填写完整的服务商凭据");
         // 启动失败前主人可能已经又按了开始/停止：不收掉的话 worker 会拿旧指令
         // 立刻再开一次"幽灵会话"，把这次失败提示顶掉。
@@ -400,13 +446,27 @@ async fn run_session(
     let mut capture = match audio::start(&cfg.options.mic_device, shared.level_arc()) {
         Ok(c) => c,
         Err(e) => {
+            let detail = format!("{e:#}");
+            // 记录麦克风启动失败（性能统计页的诊断状态要用），下次成功开录时清掉
+            shared.update(|s| {
+                s.mic_fault = Some(audio::MicFault {
+                    kind: audio::MicFaultKind::StartFailed,
+                    message: detail.clone(),
+                })
+            });
+            record_perf_session(shared, &cfg, 0, failure_outcome(&cfg, &detail), None, None);
             // `{e:#}` 打出整条因果链：麦克风起不来时真正的原因（被独占、被拔掉、
             // 格式不支持）都在链里，只打最外层那句"打开麦克风输入流失败"等于没说
-            shared.fail(format!("{e:#}"));
+            shared.fail(detail);
             discard_tail_commands(rx, shared);
             return;
         }
     };
+    // 麦克风已经真的打开了：把实际设备信息写进快照供性能统计页展示，并清掉旧故障
+    shared.update(|s| {
+        s.mic_active = Some(capture.info.clone());
+        s.mic_fault = None;
+    });
 
     // 千问「上下文提示词」的原料：最近 5 条已确认输入文本（最新在前，取 5 足够，
     // 实际用几条由设置里的 N 决定）。其他服务商忽略这份列表。
@@ -420,7 +480,10 @@ async fn run_session(
     let mut client = match AsrClient::connect(&cfg, &recent_texts).await {
         Ok(c) => c,
         Err(e) => {
-            shared.fail(format!("{e:#}"));
+            let detail = format!("{e:#}");
+            // 连接失败发生在提交任何音频之前：只计失败次数与最近失败原因，不增加使用时长
+            record_perf_session(shared, &cfg, 0, failure_outcome(&cfg, &detail), None, None);
+            shared.fail(detail);
             discard_tail_commands(rx, shared);
             return;
         }
@@ -460,6 +523,13 @@ async fn run_session(
     let mut link_broken = false;
     // 用户按 Esc / 点悬浮条取消：丢弃这次结果，并撤销已实时打进去的预览文字
     let mut cancelled = false;
+    // 性能统计用：只累计**真正成功发给服务商**的 16kHz 单声道 PCM 样本数。
+    // 等待连接、等待最终结果的时间都不算音频使用时长。
+    let mut sent_samples: u64 = 0;
+    // 首次有效结果响应时间：从本次识别开始到第一个有效识别结果返回
+    let mut first_response: Option<Duration> = None;
+    // 最终结果响应时间：从发结束指令到服务端明确收尾
+    let mut final_response: Option<Duration> = None;
 
     loop {
         tokio::select! {
@@ -488,7 +558,7 @@ async fn run_session(
                     // 于是 Cmd::Stop 再也收不到，会话与麦克风一起卡死 ——
                     // 之后所有热键都失效。超时就按失败收场。
                     match tokio::time::timeout(Duration::from_secs(5), client.send_audio(&f)).await {
-                        Ok(Ok(())) => {}
+                        Ok(Ok(())) => sent_samples = sent_samples.saturating_add(f.len() as u64),
                         Ok(Err(e)) => {
                             failure = Some(format!("{e:#}"));
                             link_broken = true;
@@ -508,7 +578,13 @@ async fn run_session(
             },
             msg = client.recv() => match msg {
                 Some(m) => {
-                    if let Some((_, text)) = client.handle(m) {
+                    let handled = client.handle(m);
+                    if let Some((_, text)) = &handled {
+                        if first_response.is_none() && !text.trim().is_empty() {
+                            first_response = Some(recording_start.elapsed());
+                        }
+                    }
+                    if let Some((_, text)) = handled {
                         // 当前窗口是必填参数：typer 自己会核对"主人有没有切走"
                         sync_live(&mut typer, shared, &text);
                     }
@@ -561,7 +637,7 @@ async fn run_session(
     if cancelled {
         capture.stop();
         drop(capture);
-        return finish_cancelled(shared, rx, &mut typer, client);
+        return finish_cancelled(shared, rx, &mut typer, client, &cfg, sent_samples);
     }
 
     // 收尾：先把麦克风停掉，再收干残留音频，最后发结束指令。
@@ -610,7 +686,7 @@ async fn run_session(
     }
     if cancelled {
         drop(capture);
-        return finish_cancelled(shared, rx, &mut typer, client);
+        return finish_cancelled(shared, rx, &mut typer, client, &cfg, sent_samples);
     }
 
     // 采集**出过错**就把「麦克风异常」记成失败原因。
@@ -623,6 +699,13 @@ async fn run_session(
     // 就该如实报出来。加了门之后，只要别的分支在同一轮 select 里先赢一次，
     // 错误原因就被永远丢掉，最后照样报一句"请靠近麦克风再说一次"。
     if let Some(msg) = capture.error() {
+        // 录音采集中途出过错：记进快照给性能统计页的麦克风诊断看
+        shared.update(|s| {
+            s.mic_fault = Some(audio::MicFault {
+                kind: audio::MicFaultKind::CaptureError,
+                message: msg.clone(),
+            })
+        });
         failure.get_or_insert_with(|| format!("麦克风异常：{msg}"));
     }
 
@@ -669,7 +752,9 @@ async fn run_session(
                 tokio::select! {
                     sent = &mut send_once => {
                         match sent {
-                            Ok(Ok(())) => {}
+                            Ok(Ok(())) => {
+                                sent_samples = sent_samples.saturating_add(frame.len() as u64)
+                            }
                             Ok(Err(e)) => {
                                 log::log(format!("收尾发送残留音频失败：{e:#}"));
                                 failure.get_or_insert_with(|| {
@@ -724,7 +809,7 @@ async fn run_session(
     drop(capture); // 释放麦克风与接收端
 
     if cancelled {
-        return finish_cancelled(shared, rx, &mut typer, client);
+        return finish_cancelled(shared, rx, &mut typer, client, &cfg, sent_samples);
     }
 
     // 麦克风已经释放，接下来发结束指令并等最终识别结果（网络慢时可能要几秒）：状态从「录音中」
@@ -738,6 +823,8 @@ async fn run_session(
     // 发了它才会把最终结果吐出来。有两种情况跳过：推流那一步明确失败（链路不可信），
     // 或者服务端已经明确结束（`state.done`，例如它先发来了最后一包或关闭帧）——
     // 往已经收场的任务/连接上再发结束指令只会白等一个 5 秒超时、刷一条失败日志。
+    // 最终响应时间：从通知 ASR 结束这一刻开始量，到服务端明确收尾（done / 收尾包）为止。
+    let final_wait_started = Instant::now();
     if !link_broken && !client.state.done {
         if let Err(e) = client.finish().await {
             log::log(format!("发送结束指令失败：{e:#}"));
@@ -751,13 +838,16 @@ async fn run_session(
             }
         }
     }
+    if client.state.done {
+        final_response = Some(final_wait_started.elapsed());
+    }
 
     // `finish()` 发送结束指令期间主人又按下的快捷键 / 测试指令还排在命令队列里，
     // 必须按和等待最终结果相同的规矩消化掉 —— 否则会话结束后 worker 会把那条 Start
     // 当成一次新会话启动，录到 0 音频再报「没有识别到内容」，还会把刚拿到的结果顶掉。
     // 这段等待里也可能压着之前按下的 Esc：先收下再取消交付。
     if drain_pending_commands(rx, shared) {
-        return finish_cancelled(shared, rx, &mut typer, client);
+        return finish_cancelled(shared, rx, &mut typer, client, &cfg, sent_samples);
     }
 
     let deadline = tokio::time::Instant::now() + final_wait(link_broken);
@@ -791,13 +881,22 @@ async fn run_session(
             },
             msg = tokio::time::timeout_at(deadline, client.recv()) => match msg {
                 Ok(Some(m)) => {
-                    if let Some((_, text)) = client.handle(m) {
+                    let handled = client.handle(m);
+                    if let Some((_, text)) = &handled {
+                        if first_response.is_none() && !text.trim().is_empty() {
+                            first_response = Some(recording_start.elapsed());
+                        }
+                    }
+                    if let Some((_, text)) = handled {
                         // 松手后等最终结果的这段时间，主人同样可能切走窗口，
                         // 所以这里也要过一遍：漏掉它，迟到的结果就会打进别的程序。
                         sync_live(&mut typer, shared, &text);
                     }
                     if let Err(e) = client.flush_outgoing().await {
                         log::log(format!("发送千问上下文更新失败（不影响最终结果）：{e:#}"));
+                    }
+                    if client.state.done {
+                        final_response = Some(final_wait_started.elapsed());
                     }
                 }
                 // 读线程关闭 = 连接没了。**必须和主循环里那条路同一定性**
@@ -829,14 +928,14 @@ async fn run_session(
     }
 
     if cancelled {
-        return finish_cancelled(shared, rx, &mut typer, client);
+        return finish_cancelled(shared, rx, &mut typer, client, &cfg, sent_samples);
     }
 
     let text = client.take_result();
     // 发结束帧/等最终结果期间主人按下的取消，必须在交付文字之前再确认一次：
     // 不能等到交付完才看，否则取消后字仍然被打了出去。
     if drain_pending_commands(rx, shared) {
-        return finish_cancelled(shared, rx, &mut typer, client);
+        return finish_cancelled(shared, rx, &mut typer, client, &cfg, sent_samples);
     }
     // 识别出文字了：「叮」一声告诉主人结果出来了（没识别到内容、测试模式都不出声；
     // 开关关闭或音量为 0 时 sound 自己会静音）
@@ -857,7 +956,7 @@ async fn run_session(
     // 发关闭帧期间（最多 5 秒）界面还停在「识别中」，这段里按的 Esc 必须算数：
     // 不能等关闭帧发完就照常把结果打进光标。
     if drain_pending_commands(rx, shared) {
-        return finish_cancelled(shared, rx, &mut typer, client);
+        return finish_cancelled(shared, rx, &mut typer, client, &cfg, sent_samples);
     }
     drop(client);
 
@@ -886,6 +985,15 @@ async fn run_session(
             Some(e) if !reason.contains(e.as_str()) => format!("{reason}；服务端提示：{e}"),
             _ => reason,
         };
+        // 性能统计：失败任务保留已经提交的音频时长；不计成功次数与响应时间
+        record_perf_session(
+            shared,
+            &cfg,
+            samples_to_ms(sent_samples),
+            failure_outcome(&cfg, &reason),
+            first_response,
+            final_response,
+        );
         // 先清收尾期间排队的旧按键，再交付结果；deliver_after_failure 最后才把状态
         // 切到空闲/失败，这样主人看到空闲后立刻按的新开始指令不会被当成旧指令丢掉。
         discard_tail_commands(rx, shared);
@@ -896,14 +1004,34 @@ async fn run_session(
     if text.is_empty() {
         discard_tail_commands(rx, shared);
         // 服务端有明确错误就显示它，否则提示没识别到内容
-        match asr_error {
-            Some(e) => shared.fail(e),
-            None => shared.fail("没有识别到内容，请靠近麦克风再说一次"),
-        }
+        let reason = match asr_error {
+            Some(e) => e,
+            None => "没有识别到内容，请靠近麦克风再说一次".into(),
+        };
+        // 性能统计：空结果按主人确认的口径算一次识别失败
+        record_perf_session(
+            shared,
+            &cfg,
+            samples_to_ms(sent_samples),
+            failure_outcome(&cfg, &reason),
+            first_response,
+            final_response,
+        );
+        shared.fail(reason);
         return;
     }
     let char_count = text.chars().count();
     log::log(format!("识别完成（{char_count} 字）"));
+
+    // 性能统计：成功识别（测试识别也计入；正式识别另记右上角统计与历史）
+    record_perf_session(
+        shared,
+        &cfg,
+        samples_to_ms(sent_samples),
+        Outcome::Success,
+        first_response,
+        final_response,
+    );
 
     if test {
         // 测试模式：结果只回显在设置窗底部的状态行里。既不能注入（会打进设置窗
@@ -916,6 +1044,7 @@ async fn run_session(
             s.recording = false;
             s.recognizing = false;
             s.test_mode = false;
+            s.mic_active = None;
         });
         return;
     }
@@ -966,6 +1095,7 @@ async fn run_session(
         s.recording = false;
         s.recognizing = false;
         s.test_mode = false;
+        s.mic_active = None;
     });
 }
 
@@ -1008,15 +1138,28 @@ fn drain_pending_commands(rx: &mut UnboundedReceiver<Cmd>, shared: &Shared) -> b
 
 /// 取消本次录音的收尾：撤销已实时打进去的预览文字、释放连接、清空界面状态，
 /// 并丢掉此刻已经排进队列的按键（主人是按着 Esc 取消的，那一下 Esc 自己也在队列里）。
+///
+/// 性能统计：取消**不算成功也不算失败**（不更新失败记录），但已经提交给服务商的
+/// 音频时长照实累计进使用时长与费用（主人确认的口径）。
 fn finish_cancelled(
     shared: &Shared,
     rx: &mut UnboundedReceiver<Cmd>,
     typer: &mut typer::LiveTyper,
     client: AsrClient,
+    cfg: &Config,
+    sent_samples: u64,
 ) {
     shared.mark_cancelled();
     typer.cancel(foreground_window());
     drop(client);
+    record_perf_session(
+        shared,
+        cfg,
+        samples_to_ms(sent_samples),
+        Outcome::Cancelled,
+        None,
+        None,
+    );
     // 先清掉收尾期间排队的旧指令，最后才把界面切回空闲：顺序反了的话，
     // 界面刚显示空闲、主人立刻按下的新开始指令会被当成旧指令丢掉。
     discard_tail_commands(rx, shared);
@@ -1026,8 +1169,58 @@ fn finish_cancelled(
         s.error = None;
         s.test_result = None;
         s.test_mode = false;
+        s.mic_active = None;
     });
     log::log("已取消本次录音（音频与结果已丢弃，连接直接释放）");
+}
+
+/// 本次会话开始的配置快照里取出「服务商 + 实际模型」并交给性能统计记账。
+///
+/// 为什么把服务商/模型从会话开头的 `cfg` 里取：会话中途主人可能改了设置并保存，
+/// 若收尾时重新读配置，这次录音会被记到新模型名下。`cfg` 是会话开头克隆的那份。
+fn record_perf_session(
+    shared: &Shared,
+    cfg: &Config,
+    audio_ms: u64,
+    outcome: Outcome,
+    first_response: Option<Duration>,
+    final_response: Option<Duration>,
+) {
+    let provider: Provider = cfg.provider;
+    let model = provider.active_model(cfg);
+    shared.perf().record_session(
+        provider,
+        &model,
+        audio_ms,
+        outcome,
+        first_response.map(duration_ms),
+        final_response.map(duration_ms),
+    );
+}
+
+/// 把底层错误文本按当前服务商的密钥脱敏并翻译成主人能看懂的两组字
+fn failure_outcome(cfg: &Config, raw: &str) -> Outcome {
+    let secrets = cfg.provider.secrets(cfg);
+    let (reason, explanation) = perf::describe_failure(raw, &secrets);
+    Outcome::Failure {
+        reason,
+        explanation,
+    }
+}
+
+/// 测试专用：暴露 failure_outcome 以便界面测试构造脱敏后的失败记录
+#[cfg(test)]
+pub(crate) fn test_failure_outcome(cfg: &Config, raw: &str) -> Outcome {
+    failure_outcome(cfg, raw)
+}
+
+/// 已成功提交的 16kHz 单声道样本数 → 毫秒（16 样本 = 1 毫秒）
+fn samples_to_ms(samples: u64) -> u64 {
+    samples.saturating_mul(1000) / crate::audio::TARGET_RATE as u64
+}
+
+fn duration_ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// 放弃自动输入时给主人看的那句话（含"到底复制成功了没有"）。
@@ -1619,5 +1812,189 @@ mod tests {
             !drain_pending_commands(&mut rx, &shared),
             "取消被消费后，后续普通按键不能再次触发取消"
         );
+    }
+
+    // —— v1.9.0 性能统计：会话记账口径 ——
+
+    /// 样本数换算：16kHz 单声道每 16 个样本 = 1 毫秒；与录音相关等待时间无关。
+    #[test]
+    fn audio_samples_convert_to_exact_audio_milliseconds() {
+        assert_eq!(samples_to_ms(0), 0);
+        assert_eq!(samples_to_ms(16), 1);
+        assert_eq!(samples_to_ms(16_000), 1_000);
+        assert_eq!(samples_to_ms(1_600), 100);
+        // 一帧 1600 样本 = 100ms，发送 10 帧 = 1 秒
+        assert_eq!(samples_to_ms(1600 * 10), 1000);
+    }
+
+    /// 同一场会话只记一次：成功一次只加一条时长、一次成功次数，不因多个回调重复累加。
+    #[test]
+    fn one_session_records_usage_exactly_once() {
+        let shared = Shared::new(egui::Context::default());
+        let mut cfg = Config::default();
+        cfg.qwen.model = "qwen-audio-3.1-asr-flash-streaming".into();
+        record_perf_session(
+            &shared,
+            &cfg,
+            samples_to_ms(1600 * 7),
+            Outcome::Success,
+            Some(Duration::from_millis(350)),
+            Some(Duration::from_millis(520)),
+        );
+        let snap = shared.perf().snapshot();
+        assert_eq!(snap.models.len(), 1);
+        assert_eq!(snap.models[0].audio_ms, 700, "7 帧 100ms = 700ms");
+        assert_eq!(snap.successes, 1, "只记一次成功");
+        assert_eq!(snap.failures, 0);
+    }
+
+    /// 会话中途主人换了服务商/模型：本次会话仍按「会话开头的 cfg」归属，
+    /// 不会串到新模型头上；之后再跑新模型时两个模型各自累计。
+    #[test]
+    fn changing_model_midway_does_not_misattribute_usage() {
+        let shared = Shared::new(egui::Context::default());
+        let mut cfg_a = Config::default();
+        cfg_a.qwen.model = "model-a".into();
+        // 会话 A 开始后、结束前，主人把配置改成 model-b
+        let mut cfg_b = cfg_a.clone();
+        cfg_b.qwen.model = "model-b".into();
+        // 会话 A 用的是会话开头克隆的那份 cfg_a 记账
+        record_perf_session(&shared, &cfg_a, 2_000, Outcome::Success, None, None);
+        // 新会话用 cfg_b
+        record_perf_session(&shared, &cfg_b, 5_000, Outcome::Success, None, None);
+        let snap = shared.perf().snapshot();
+        let a = snap.models.iter().find(|m| m.model == "model-a").unwrap();
+        let b = snap.models.iter().find(|m| m.model == "model-b").unwrap();
+        assert_eq!(a.audio_ms, 2_000, "旧模型数据不能被新模型覆盖");
+        assert_eq!(b.audio_ms, 5_000, "新模型独立累计");
+        assert_eq!(snap.successes, 2);
+    }
+
+    /// 三家服务商的模型 ID 从配置/注册信息读取：同服务商不同模型、不同服务商互不影响。
+    #[test]
+    fn provider_active_model_comes_from_config_and_records_are_separate() {
+        let shared = Shared::new(egui::Context::default());
+        let mut qwen = Config::default();
+        qwen.qwen.model = "qwen-custom-a".into();
+        assert_eq!(Provider::Qwen.active_model(&qwen), "qwen-custom-a");
+        let doubao = Config {
+            provider: Provider::Doubao,
+            ..Config::default()
+        };
+        assert_eq!(
+            Provider::Doubao.active_model(&doubao),
+            crate::config::DOUBAO_MODEL
+        );
+        let tencent = Config {
+            provider: Provider::Tencent,
+            ..Config::default()
+        };
+        assert_eq!(
+            Provider::Tencent.active_model(&tencent),
+            crate::config::TENCENT_ENGINE
+        );
+
+        record_perf_session(&shared, &qwen, 1_000, Outcome::Success, None, None);
+        record_perf_session(&shared, &doubao, 2_000, Outcome::Success, None, None);
+        record_perf_session(&shared, &tencent, 3_000, Outcome::Success, None, None);
+        let snap = shared.perf().snapshot();
+        assert_eq!(snap.models.len(), 3);
+        let get = |p: Provider| {
+            snap.models
+                .iter()
+                .find(|m| m.provider == p)
+                .map(|m| m.audio_ms)
+                .unwrap()
+        };
+        assert_eq!(get(Provider::Qwen), 1_000);
+        assert_eq!(get(Provider::Doubao), 2_000);
+        assert_eq!(get(Provider::Tencent), 3_000);
+    }
+
+    /// 失败任务按实际提交的音频时长累计；失败不算成功次数，失败原因写进最近失败记录；
+    /// 失败原因里的密钥不会泄露。
+    #[test]
+    fn failed_session_keeps_submitted_audio_and_records_sanitized_reason() {
+        let shared = Shared::new(egui::Context::default());
+        let mut cfg = Config::default();
+        cfg.qwen.api_key = "sk-leak-me-not-12345".into();
+        record_perf_session(
+            &shared,
+            &cfg,
+            samples_to_ms(1600 * 3),
+            failure_outcome(&cfg, "发送音频失败 sk-leak-me-not-12345"),
+            Some(Duration::from_millis(200)),
+            None,
+        );
+        let snap = shared.perf().snapshot();
+        assert_eq!(snap.models.len(), 1);
+        assert_eq!(snap.models[0].audio_ms, 300, "失败前已提交的 300ms 要保留");
+        assert_eq!(snap.successes, 0);
+        assert_eq!(snap.failures, 1);
+        let f = snap.last_failure.expect("失败应写入最近一次识别失败");
+        assert!(
+            !f.reason.contains("sk-leak-me-not-12345"),
+            "失败原因泄露密钥：{}",
+            f.reason
+        );
+        assert!(
+            !f.explanation.contains("sk-leak-me-not-12345"),
+            "说明泄露密钥：{}",
+            f.explanation
+        );
+        assert!(
+            f.at.len() >= 19,
+            "失败时间应是 YYYY-MM-DD HH:MM:SS：{}",
+            f.at
+        );
+        assert_eq!(f.model, Provider::Qwen.active_model(&cfg));
+    }
+
+    /// 取消：只累计已提交音频时长，不算成功也不算失败，也不更新失败记录。
+    #[test]
+    fn cancelled_session_counts_usage_but_not_success_or_failure() {
+        let shared = Shared::new(egui::Context::default());
+        let cfg = Config::default();
+        record_perf_session(
+            &shared,
+            &cfg,
+            samples_to_ms(1600 * 4),
+            Outcome::Cancelled,
+            None,
+            None,
+        );
+        let snap = shared.perf().snapshot();
+        assert_eq!(snap.models.len(), 1);
+        assert_eq!(snap.models[0].audio_ms, 400);
+        assert_eq!(snap.successes, 0);
+        assert_eq!(snap.failures, 0);
+        assert!(snap.last_failure.is_none(), "取消不能写进最近识别失败");
+        assert!(
+            snap.stats_for(None).success_rate().is_none(),
+            "无有效任务时成功率应为空"
+        );
+        assert!(
+            snap.stats_for(Some(Provider::Qwen)).effective_tasks() == 0,
+            "取消不计入任何服务商的有效任务"
+        );
+    }
+
+    /// 连接失败发生在提交音频之前：只记失败，不产生使用时长记录。
+    #[test]
+    fn connect_failure_before_audio_adds_no_usage_time() {
+        let shared = Shared::new(egui::Context::default());
+        let cfg = Config::default();
+        record_perf_session(
+            &shared,
+            &cfg,
+            0,
+            failure_outcome(&cfg, "连接 ASR 服务超时（5 秒）"),
+            None,
+            None,
+        );
+        let snap = shared.perf().snapshot();
+        assert!(snap.models.is_empty(), "未提交音频不能凭空增加使用时长");
+        assert_eq!(snap.failures, 1);
+        assert_eq!(snap.last_failure.unwrap().reason, "连接超时");
     }
 }

@@ -3,7 +3,7 @@
 //! 设计基调「统一清爽紫调」：全界面只留一个主紫（浅色 #5B21B6）+ 中性灰 + 状态色
 //! （成功/警告/危险），彩色只留在 Logo 与悬浮条；标题/行标题/选中页签/主按钮用真粗体
 //! （微软雅黑粗体 + Segoe UI Bold，见 `BOLD_FAMILY`），不再用只会改颜色的 `.strong()`。
-//! 顶部品牌栏 + 四页签分区 + 卡片行布局 + 底部固定操作条；所有颜色来自
+//! 顶部品牌栏 + 五页签分区 + 卡片行布局 + 底部固定操作条；所有颜色来自
 //! `Palette`，支持「跟随系统 / 浅色 / 深色」三选一（见 `ThemeMode`）。
 
 use crate::audio;
@@ -20,6 +20,7 @@ use crate::config::{
 use crate::history;
 use crate::hotkey::{self, Hotkey};
 use crate::overlay;
+use crate::perf::{self, PriceInput, TimeRange};
 use crate::session::{Cmd, Shared, Snapshot};
 use crate::tag_input::DictionaryTagInput;
 use crate::update::{self, Release};
@@ -394,7 +395,7 @@ fn pill_state(
     }
 }
 
-/// 设置窗口的四个页签（悬浮条已并入「通用」页顶部；设备互联独立一页）。
+/// 设置窗口的五个页签（悬浮条已并入「通用」页顶部；设备互联、性能统计各自独立一页）。
 ///
 /// 为什么用顶部页签而不是侧边栏：设置的分组只有 3 个，
 /// 窄窗口（580px）里侧边栏要吃掉三分之一宽度；顶部页签让每个分组
@@ -409,16 +410,25 @@ enum Tab {
     General,
     /// XIME 设备互联：P2P 配对（局域网）与 WebDAV 云端同步（跨网络），默认关闭
     P2P,
+    /// v1.9.0 性能统计：服务商模型使用时长与费用估算、识别性能、麦克风状态与最近失败
+    Perf,
 }
 
 impl Tab {
-    const ALL: [Tab; 4] = [Tab::Service, Tab::Options, Tab::General, Tab::P2P];
+    const ALL: [Tab; 5] = [
+        Tab::Service,
+        Tab::Options,
+        Tab::General,
+        Tab::P2P,
+        Tab::Perf,
+    ];
     fn label(self) -> &'static str {
         match self {
             Tab::Service => "语音服务",
             Tab::Options => "识别选项",
             Tab::General => "通用设置",
             Tab::P2P => "设备互联",
+            Tab::Perf => "性能统计",
         }
     }
 
@@ -429,6 +439,7 @@ impl Tab {
             Tab::Options => "共用识别开关与当前服务商的专属设置",
             Tab::General => "录音悬浮条、快捷键、麦克风、提示音、开机自启、界面主题",
             Tab::P2P => "与手机 XIME 局域网配对，或通过 WebDAV 云端同步文字与图片（默认关闭）",
+            Tab::Perf => "服务商模型使用时长与费用估算、识别性能、麦克风状态与最近一次识别失败",
         }
     }
 }
@@ -516,6 +527,21 @@ pub struct SettingsApp {
     p2p_error: Option<String>,
     /// 等待二次确认解除配对的设备 did
     p2p_remove_confirm: Option<String>,
+    /// 性能统计页「服务商使用时长」卡片的服务商筛选：`None` = 全部服务商
+    perf_provider: Option<Provider>,
+    /// 性能统计页「服务商使用时长」卡片的时间范围（日/周/月/全部）
+    perf_range: TimeRange,
+    /// 性能统计页「语音识别性能」卡片的服务商筛选：外层 `None` = 还没初始化（首次进入时
+    /// 默认选中当前正在使用的服务商），内层 `None` = 全部服务商
+    perf_recog_provider: Option<Option<Provider>>,
+    /// 性能统计页「语音识别性能」卡片的时间范围（日/周/月/全部）
+    perf_recog_range: TimeRange,
+    /// 性能统计页每行单价输入框的当前文字（key = (服务商, 模型)）
+    perf_price_inputs: std::collections::HashMap<(Provider, String), String>,
+    /// 性能统计页麦克风的空闲探测结果（只读设备信息，不打开采集流）
+    perf_mic_probe: Option<audio::MicProbe>,
+    /// 上一次探测时用的麦克风选择：选择变了要重新探测（如换了一台设备）
+    perf_mic_probed_for: Option<String>,
 }
 
 impl SettingsApp {
@@ -566,6 +592,13 @@ impl SettingsApp {
             p2p_code_input: String::new(),
             p2p_error: None,
             p2p_remove_confirm: None,
+            perf_provider: None,
+            perf_range: TimeRange::All,
+            perf_recog_provider: None,
+            perf_recog_range: TimeRange::All,
+            perf_price_inputs: std::collections::HashMap::new(),
+            perf_mic_probe: None,
+            perf_mic_probed_for: None,
         };
         // 一开始就把麦克风列出来：主人打开「通用」页时下拉栏里就该有东西可选，
         // 而不是要他自己先想起来点一下「刷新」。
@@ -576,6 +609,8 @@ impl SettingsApp {
     /// 重新列一遍本机的麦克风（`new` 里一次，之后每次打开设置窗 `main::show_settings`
     /// 会再列一次，插拔设备后还有通用页的「刷新」按钮）。
     pub fn refresh_mics(&mut self) {
+        // 麦克风列表变了（插拔设备 / 手动刷新）：性能统计页的空闲探测结果也要重测
+        self.perf_mic_probed_for = None;
         match audio::list_input_devices() {
             Ok(list) => {
                 self.mics = list;
@@ -939,6 +974,11 @@ impl SettingsApp {
         // 先把后台线程的消息收掉：更新进度／结果都在这一帧反映出来
         self.poll_update();
         self.handle_capture(ui.ctx());
+        // 性能统计页：单价输入框按最新统计同步（新模型首次出现时填上已保存单价），
+        // 只在停在该页时才做，避免每帧白干
+        if self.tab == Tab::Perf {
+            self.sync_perf_price_inputs();
+        }
         let p = Palette::of(ui.visuals().dark_mode);
         apply_widget_style(ui, &p);
 
@@ -1035,6 +1075,7 @@ impl SettingsApp {
                                     Tab::Options => self.options_page(ui, &p),
                                     Tab::General => self.general_page(ui, &p),
                                     Tab::P2P => self.p2p_page(ui, &p),
+                                    Tab::Perf => self.perf_page(ui, &p),
                                 });
                                 ui.add_space(6.0);
                             });
@@ -1105,7 +1146,7 @@ impl SettingsApp {
 
     // —— 页签栏 ——
 
-    /// 四个页签做成一条「导航轨」：底轨是浅凹槽，选中项浮起成白卡片 + 字色 accent，
+    /// 五个页签做成一条「导航轨」：底轨是浅凹槽，选中项浮起成白卡片 + 字色 accent，
     /// 底下压一小段 accent 线；未选中项无底色，悬停才出现很淡的 accent 底。
     /// 比原来"四个大按钮平铺"安静得多，也不会和卡片的操作按钮抢视线。
     fn tabs_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1184,7 +1225,7 @@ impl SettingsApp {
         self.tab = tab;
     }
 
-    // —— 四个页签的内容 ——
+    // —— 五个页签的内容 ——
 
     /// 语音服务页：三张独立卡片——「语音服务」「个人词典」「历史记录」。
     /// 词典放这页而不是「识别选项」：它是"教当前服务商认词"——三家实时接口都生效。
@@ -1382,6 +1423,9 @@ impl SettingsApp {
         }
         apply_theme(ctx, self.saved.theme);
         self.sync_to_shared();
+        // 导入的配置可能改了麦克风设备：性能统计页下次进入时按新生效的选择重新探测
+        self.perf_mic_probe = None;
+        self.perf_mic_probed_for = None;
         // 导入的配置可能改了设备互联开关：和点保存一致，立刻按新值启停后台服务
         self.clipboard_sync
             .set_enabled(self.saved.clipboard_sync.enabled);
@@ -1806,6 +1850,424 @@ impl SettingsApp {
             self.autostart_row(ui, p);
             sep(ui, p);
             self.theme_row(ui, p);
+        });
+    }
+
+    /// 性能统计页（v1.9.0）：四张卡片——「服务商使用时长与费用」「识别性能」「麦克风状态」「最近一次识别失败」。
+    fn perf_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        // 只在停在本页时才做空闲麦克风探测（只读设备信息，不打开采集流），
+        // 当前生效的麦克风选择变了就重测一次（拔出/换设备能及时反映）。
+        // 用「已保存生效」的共享配置来判断：诊断的是实际录音会用的那台设备。
+        let selected_mic = self
+            .shared_cfg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .options
+            .mic_device
+            .trim()
+            .to_string();
+        if self.perf_mic_probe.is_none()
+            || self.perf_mic_probed_for.as_deref() != Some(selected_mic.as_str())
+        {
+            self.perf_mic_probe = Some(audio::probe_selected(&selected_mic));
+            self.perf_mic_probed_for = Some(selected_mic);
+        }
+
+        // 识别性能卡片默认停在「当前正在使用的服务商」（主人确认的口径）
+        if self.perf_recog_provider.is_none() {
+            let current = self
+                .shared_cfg
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .provider;
+            self.perf_recog_provider = Some(Some(current));
+        }
+
+        // 两张卡片各自按所选时间范围取数（「全部」直接读历史总计）
+        let usage_stats = self.shared.perf().window(self.perf_range);
+        let recog_stats = self.shared.perf().window(self.perf_recog_range);
+        // 「最近一次识别失败」与时间范围无关，仍取全部快照
+        let snap = self.shared.perf().snapshot();
+
+        self.perf_usage_card(ui, p, &usage_stats);
+        ui.add_space(CARD_GAP);
+        self.perf_recognize_card(ui, p, &recog_stats);
+        ui.add_space(CARD_GAP);
+        self.perf_mic_card(ui, p);
+        ui.add_space(CARD_GAP);
+        self.perf_failure_card(ui, p, &snap);
+    }
+
+    /// 把磁盘里已保存的单价同步进输入框：
+    /// - 新出现的模型：填上已保存的单价（没有就是空）
+    /// - 已被统计移除的模型：清掉草稿
+    /// - 已有草稿的模型：不覆盖（用户正在输入）
+    fn sync_perf_price_inputs(&mut self) {
+        let snap = self.shared.perf().snapshot();
+        let known: std::collections::HashSet<(Provider, String)> = snap
+            .models
+            .iter()
+            .map(|m| (m.provider, m.model.clone()))
+            .collect();
+        self.perf_price_inputs.retain(|k, _| known.contains(k));
+        for m in &snap.models {
+            let key = (m.provider, m.model.clone());
+            self.perf_price_inputs.entry(key).or_insert_with(|| {
+                m.price_per_hour
+                    .map(perf::format_price_value)
+                    .unwrap_or_default()
+            });
+        }
+    }
+
+    /// 保存某一行单价输入框的文字到性能统计文件，并同步界面状态。
+    fn commit_perf_price(&mut self, provider: Provider, model: &str, text: &str) {
+        match perf::parse_price(text) {
+            PriceInput::Unset => match self.shared.perf().set_price(provider, model, None) {
+                Ok(()) => self.set_status(true, "已清除该模型单价（按未设置处理）"),
+                Err(e) => self.set_status(false, format!("保存单价失败：{e}")),
+            },
+            PriceInput::Valid(price) => {
+                match self.shared.perf().set_price(provider, model, Some(price)) {
+                    Ok(()) => self.set_status(true, "单价已保存，预估费用已重新计算"),
+                    Err(e) => self.set_status(false, format!("保存单价失败：{e}")),
+                }
+            }
+            PriceInput::Invalid => {
+                // 非法输入不落盘：写回磁盘里的旧值，并提示原因
+                let saved = self
+                    .shared
+                    .perf()
+                    .snapshot()
+                    .models
+                    .iter()
+                    .find(|m| m.provider == provider && m.model == model)
+                    .and_then(|m| m.price_per_hour)
+                    .map(perf::format_price_value)
+                    .unwrap_or_default();
+                self.perf_price_inputs
+                    .insert((provider, model.to_string()), saved);
+                self.set_status(false, "单价必须是不小于 0 的数字（例如 2.5），已恢复原值");
+            }
+        }
+        self.shared.repaint();
+    }
+
+    // —— 性能统计页：卡片一：服务商使用时长与费用 ——
+
+    fn perf_usage_card(&mut self, ui: &mut egui::Ui, p: &Palette, stats: &perf::WindowStats) {
+        // 本帧操作先攒下来，渲染完再统一处理，避免在闭包里同时借用 self
+        let mut provider_changed: Option<Option<Provider>> = None;
+        let mut range_changed: Option<TimeRange> = None;
+        let mut price_commits: Vec<(Provider, String, String)> = Vec::new();
+        let filtered = perf::filter_models(&stats.models, self.perf_provider);
+        let summary = perf::summarize(&filtered);
+        let range = self.perf_range;
+
+        card(p, ui, |ui, p| {
+            card_header(
+                ui,
+                p,
+                "服务商使用时长与费用估算",
+                "按「服务商 + 模型」统计提交给语音服务的音频时长",
+            );
+
+            // 「服务商」下拉 + 时间范围四选一（日/周/月/全部），同一行排布
+            let mut current = self.perf_provider;
+            let mut range_now = range;
+            perf_scope_row(ui, p, "perf_provider", &mut current, &mut range_now);
+            if current != self.perf_provider {
+                provider_changed = Some(current);
+            }
+            if range_now != range {
+                range_changed = Some(range_now);
+            }
+            ui.add_space(8.0);
+
+            // 汇总信息：四项（时长 / 已设价模型 / 预估费用 / 未设价模型）
+            perf_summary_row(ui, p, range, &summary);
+            ui.add_space(6.0);
+
+            if filtered.is_empty() {
+                wrap_label(
+                    ui,
+                    small(format!(
+                        "{}内还没有模型使用记录。按住快捷键说一句话（或点「测试识别」）后，这里会按实际使用的服务商和模型自动累计。",
+                        range.hint()
+                    ))
+                    .color(p.muted),
+                );
+            } else {
+                perf_model_table(
+                    ui,
+                    p,
+                    &filtered,
+                    &mut self.perf_price_inputs,
+                    &mut price_commits,
+                );
+            }
+
+            ui.add_space(6.0);
+            wrap_label(
+                ui,
+                small("说明：时长按实际提交给语音服务的音频计（不含连接与等待时间），结果以服务商官方账单为准；此处只是按你填写的单价做的预估估算，不包含最低计费时长、按次收费、连接时长收费等规则。")
+                    .color(p.muted),
+            );
+        });
+
+        // 卡片外统一处理本帧操作
+        if let Some(next) = provider_changed {
+            self.perf_provider = next;
+        }
+        if let Some(next) = range_changed {
+            self.perf_range = next;
+        }
+        for (provider, model, text) in price_commits {
+            self.commit_perf_price(provider, &model, &text);
+        }
+    }
+
+    // —— 性能统计页：卡片二：识别性能 ——
+
+    fn perf_recognize_card(&mut self, ui: &mut egui::Ui, p: &Palette, stats: &perf::WindowStats) {
+        // 卡内操作先攒下来，渲染完再处理（避免闭包里借用 self）
+        let mut provider_changed: Option<Option<Provider>> = None;
+        let mut range_changed: Option<TimeRange> = None;
+        let selected = self.perf_recog_provider.flatten();
+        let range = self.perf_recog_range;
+        let st = stats.stats_for(selected);
+        let effective = st.effective_tasks();
+        let rate = match st.success_rate() {
+            Some(r) => format!("{:.1}%", r * 100.0),
+            None => "—".to_string(),
+        };
+        let first_avg = match st.first_response_avg_ms {
+            Some(ms) => format!("{:.0} 毫秒", ms),
+            None => "—".to_string(),
+        };
+        let final_avg = match st.final_response_avg_ms {
+            Some(ms) => format!("{:.0} 毫秒", ms),
+            None => "—".to_string(),
+        };
+        let scope_hint = match selected {
+            None => format!("{}：快捷键与测试识别都计入；按 Esc 取消不计", range.hint()),
+            Some(pr) => format!(
+                "{} · 只统计{}；响应时间只算识别成功的任务",
+                range.hint(),
+                pr.short_label()
+            ),
+        };
+
+        card(p, ui, |ui, p| {
+            card_header(ui, p, "语音识别性能", &scope_hint);
+            let mut current = selected;
+            let mut range_now = range;
+            perf_scope_row(ui, p, "perf_recog_provider", &mut current, &mut range_now);
+            if current != selected {
+                provider_changed = Some(current);
+            }
+            if range_now != range {
+                range_changed = Some(range_now);
+            }
+            ui.add_space(8.0);
+            per_metric_grid(
+                ui,
+                p,
+                &[
+                    (
+                        "累计识别次数",
+                        effective.to_string(),
+                        "成功 + 失败（取消不计）",
+                    ),
+                    ("成功识别次数", st.successes.to_string(), "返回了有效文字"),
+                    (
+                        "失败识别次数",
+                        st.failures.to_string(),
+                        "含空结果与连接失败",
+                    ),
+                    ("识别成功率", rate, "成功率 = 成功 ÷ 有效任务"),
+                    ("平均首次响应", first_avg, "只算成功任务：开始 → 首个结果"),
+                    ("平均最终响应", final_avg, "只算成功任务：结束 → 最终结果"),
+                ],
+            );
+        });
+
+        if let Some(next) = provider_changed {
+            self.perf_recog_provider = Some(next);
+        }
+        if let Some(next) = range_changed {
+            self.perf_recog_range = next;
+        }
+    }
+
+    // —— 性能统计页：卡片三：麦克风状态 ——
+
+    fn perf_mic_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let snap = self.shared.snapshot();
+        let probe = self
+            .perf_mic_probe
+            .clone()
+            .unwrap_or(Err(audio::ProbeError::ConfigUnreadable("尚未探测".into())));
+        let diagnosis = audio::diagnose_mic(
+            snap.recording,
+            snap.mic_active.as_ref(),
+            &probe,
+            snap.mic_fault.as_ref(),
+        );
+        let level_now = if snap.recording {
+            self.shared.level_now()
+        } else {
+            0.0
+        };
+        let mut refresh_clicked = false;
+
+        card(p, ui, |ui, p| {
+            card_header(
+                ui,
+                p,
+                "麦克风状态",
+                "未在录音时只读取设备信息，不会打开第二个采集流",
+            );
+            let state_color = match diagnosis.state {
+                audio::MicState::Normal => p.ok,
+                audio::MicState::NotSelected | audio::MicState::Unavailable => p.warn,
+                audio::MicState::StartFailed | audio::MicState::CaptureError => p.danger,
+            };
+            // 状态行：标签与值对齐到其它 kv 行同一列；右侧「刷新」按钮
+            let total = ui.available_width().max(120.0);
+            let (row_rect, _) =
+                ui.allocate_exact_size(egui::vec2(total, 30.0), egui::Sense::hover());
+            let painter = ui.painter().clone();
+            let font = egui::FontId::proportional(13.0);
+            let label_g = painter.layout_no_wrap("当前状态".to_owned(), font.clone(), p.muted);
+            let value_g = painter.layout_no_wrap(
+                diagnosis.state.label().to_owned(),
+                bold_font(13.0),
+                state_color,
+            );
+            let cy = row_rect.center().y;
+            painter.galley(
+                egui::pos2(row_rect.left(), cy - label_g.size().y / 2.0),
+                label_g,
+                p.muted,
+            );
+            painter.galley(
+                egui::pos2(
+                    row_rect.left() + PERF_KV_LABEL_W + PERF_KV_GAP,
+                    cy - value_g.size().y / 2.0,
+                ),
+                value_g,
+                state_color,
+            );
+            // 刷新按钮贴右边缘，与状态行垂直居中
+            let btn_w = 68.0;
+            let btn_rect = egui::Rect::from_min_size(
+                egui::pos2(row_rect.right() - btn_w, cy - FORM_CTRL_H / 2.0),
+                egui::vec2(btn_w, FORM_CTRL_H),
+            );
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(btn_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            if secondary_button(&mut child, p, "刷新", btn_w, FORM_CTRL_H).clicked() {
+                refresh_clicked = true;
+            }
+            ui.add_space(2.0);
+            per_kv_row(ui, p, "当前麦克风", &diagnosis.device_name);
+            let rate_text = match (diagnosis.sample_rate, diagnosis.channels) {
+                (Some(rate), Some(ch)) => format!("{rate} Hz · {ch} 声道"),
+                _ => "—".to_string(),
+            };
+            per_kv_row(ui, p, "采样率 / 声道", &rate_text);
+            ui.add_space(2.0);
+            // 诊断说明：与 kv 行的值对齐到同一列
+            perf_note(ui, p, &diagnosis.detail);
+            ui.add_space(6.0);
+
+            // 输入音量：标签 / 音量条 / 状态文字都对齐到 kv 行同一列
+            let total = ui.available_width().max(120.0);
+            let (row_rect, _) =
+                ui.allocate_exact_size(egui::vec2(total, 20.0), egui::Sense::hover());
+            let painter = ui.painter().clone();
+            let label_g = painter.layout_no_wrap("输入音量".to_owned(), font.clone(), p.muted);
+            let cy = row_rect.center().y;
+            painter.galley(
+                egui::pos2(row_rect.left(), cy - label_g.size().y / 2.0),
+                label_g,
+                p.muted,
+            );
+            let bar_x = row_rect.left() + PERF_KV_LABEL_W + PERF_KV_GAP;
+            let bar_w = 160.0;
+            let track =
+                egui::Rect::from_min_size(egui::pos2(bar_x, cy - 4.0), egui::vec2(bar_w, 8.0));
+            painter.rect_filled(track, CornerRadius::same(4), p.field);
+            let (percent, phrase, phrase_color) = if snap.recording {
+                let level = audio::mic_level_percent(level_now);
+                (level, audio::level_phrase(level), state_color)
+            } else {
+                (0, "未在录音，读不到实时音量", p.muted)
+            };
+            let frac = (percent as f32 / 100.0).clamp(0.0, 1.0);
+            if frac > 0.0 {
+                let mut fill = track;
+                fill.set_width(track.width() * frac);
+                painter.rect_filled(fill, CornerRadius::same(4), phrase_color);
+            }
+            painter.rect_stroke(
+                track,
+                CornerRadius::same(4),
+                Stroke::new(1.0, p.border),
+                egui::StrokeKind::Inside,
+            );
+            let phrase_g = painter.layout_no_wrap(phrase.to_owned(), font.clone(), phrase_color);
+            painter.galley(
+                egui::pos2(bar_x + bar_w + 10.0, cy - phrase_g.size().y / 2.0),
+                phrase_g,
+                phrase_color,
+            );
+        });
+
+        if refresh_clicked {
+            self.refresh_mics();
+            let selected_mic = self
+                .shared_cfg
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .options
+                .mic_device
+                .trim()
+                .to_string();
+            self.perf_mic_probe = Some(audio::probe_selected(&selected_mic));
+            self.perf_mic_probed_for = Some(selected_mic);
+            self.shared.clear_mic_fault();
+            self.set_status(true, "麦克风状态已刷新");
+        }
+    }
+
+    // —— 性能统计页：卡片四：最近一次识别失败 ——
+
+    fn perf_failure_card(&mut self, ui: &mut egui::Ui, p: &Palette, snap: &perf::PerfSnapshot) {
+        card(p, ui, |ui, p| {
+            card_header(
+                ui,
+                p,
+                "最近一次识别失败",
+                "只保留最近一条真正发生的失败，新错误覆盖旧错误；敏感凭据已脱敏",
+            );
+            match &snap.last_failure {
+                None => {
+                    ui.label(small("暂无识别失败记录").color(p.muted));
+                }
+                Some(f) => {
+                    per_kv_row(ui, p, "失败时间", &f.at);
+                    per_kv_row(ui, p, "服务商", f.provider.short_label());
+                    per_kv_row(ui, p, "模型", &f.model);
+                    per_kv_row(ui, p, "失败原因", &f.reason);
+                    ui.add_space(4.0);
+                    perf_note(ui, p, &format!("这通常意味着：{}", f.explanation));
+                }
+            }
         });
     }
 
@@ -3463,6 +3925,9 @@ impl SettingsApp {
                 self.sync_to_shared();
                 // 记下"这一份已经落盘了"：关窗前"有没有没保存的改动"就靠它
                 self.saved = self.edit.clone();
+                // 保存可能换了麦克风选择：性能统计页下次进入时重新探测新设备
+                self.perf_mic_probe = None;
+                self.perf_mic_probed_for = None;
                 // 设备互联总开关以落盘配置为准：保存成功后立即启动或停止后台服务
                 self.clipboard_sync
                     .set_enabled(self.edit.clipboard_sync.enabled);
@@ -5024,6 +5489,518 @@ fn segmented<T: Copy + PartialEq>(
     picked
 }
 
+// —— 性能统计页（v1.9.0）的排版常量与小部件 ——
+//
+// 信息卡片（汇总四格、识别性能六格）、模型行、麦克风/失败详情行统一用「固定坐标手绘」：
+// 每格宽高提前算死、文字按同一基线摆放，同行上下完全水平对齐，不会因内容长短互相挤歪。
+
+/// 性能统计页「标签 | 值」行的标签列宽度
+const PERF_KV_LABEL_W: f32 = 90.0;
+/// 标签与值之间的间距
+const PERF_KV_GAP: f32 = 8.0;
+/// 模型表格列宽：服务商 / 时长 / 单价输入框 / 预估费用固定，「模型」列占剩余宽度
+const PERF_COL_PROVIDER_W: f32 = 96.0;
+const PERF_COL_DURATION_W: f32 = 84.0;
+const PERF_COL_PRICE_W: f32 = 72.0;
+const PERF_COL_COST_W: f32 = 64.0;
+/// 模型表格列间距
+const PERF_COL_GAP: f32 = 6.0;
+/// 单价输入框高度（与表单控件齐平）
+const PERF_PRICE_H: f32 = 30.0;
+
+/// 单行文字按最大宽度截断（超出显示 …）；返回排版好的 galley
+fn perf_elide(
+    painter: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    max_w: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(8.0));
+    painter.layout_job(job)
+}
+
+/// 一张信息卡片格子的内容：标题 / 数值 / 底部说明（汇总卡无说明）、数值颜色
+struct PerfInfoCell<'a> {
+    title: &'a str,
+    value: &'a str,
+    hint: &'a str,
+    value_color: Color32,
+}
+
+/// 等宽等高的信息卡片网格：固定坐标手绘，同行每格顶边、底边、文字基线完全一致。
+/// `salt` 用来区分不同卡片组的悬停提示 id。
+fn perf_info_grid(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    salt: &str,
+    cols: usize,
+    cell_h: f32,
+    items: &[PerfInfoCell<'_>],
+) {
+    let total = ui.available_width().max(40.0);
+    let gap = 8.0_f32;
+    let cols_f = cols as f32;
+    let w = ((total - gap * (cols_f - 1.0)) / cols_f).max(40.0);
+    let rows = items.len().div_ceil(cols);
+    let title_font = egui::FontId::proportional(11.5);
+    let value_font = bold_font(15.0);
+    let hint_font = egui::FontId::proportional(11.5);
+    // 三行卡片的垂直排版：标题顶 8、数值顶 25、说明顶 47（cell_h 至少 62 时画说明）
+    let show_hint = cell_h >= 62.0;
+    for r in 0..rows {
+        let (row_rect, _) = ui.allocate_exact_size(egui::vec2(total, cell_h), egui::Sense::hover());
+        let painter = ui.painter().clone();
+        for c in 0..cols {
+            let Some(item) = items.get(r * cols + c) else {
+                continue;
+            };
+            let x = row_rect.left() + c as f32 * (w + gap);
+            let rect =
+                egui::Rect::from_min_size(egui::pos2(x, row_rect.top()), egui::vec2(w, cell_h));
+            painter.rect_filled(rect, CornerRadius::same(10), p.field);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(10),
+                Stroke::new(1.0, p.border),
+                egui::StrokeKind::Inside,
+            );
+            let inner = (w - 20.0).max(20.0);
+            let g_title = perf_elide(&painter, item.title, title_font.clone(), p.muted, inner);
+            let g_value = perf_elide(
+                &painter,
+                item.value,
+                value_font.clone(),
+                item.value_color,
+                inner,
+            );
+            let mut elided = false;
+            painter.galley(
+                egui::pos2(rect.left() + 10.0, rect.top() + 8.0),
+                g_title.clone(),
+                p.muted,
+            );
+            elided |= g_title.elided;
+            painter.galley(
+                egui::pos2(rect.left() + 10.0, rect.top() + 25.0),
+                g_value.clone(),
+                item.value_color,
+            );
+            elided |= g_value.elided;
+            if show_hint {
+                let g_hint = perf_elide(&painter, item.hint, hint_font.clone(), p.muted, inner);
+                elided |= g_hint.elided;
+                painter.galley(
+                    egui::pos2(rect.left() + 10.0, rect.top() + 47.0),
+                    g_hint,
+                    p.muted,
+                );
+            }
+            if elided {
+                let tip = format!("{}：{}（{}）", item.title, item.value, item.hint);
+                ui.interact(rect, ui.id().with((salt, r, c)), egui::Sense::hover())
+                    .on_hover_text(tip);
+            }
+        }
+        if r + 1 < rows {
+            ui.add_space(gap);
+        }
+    }
+}
+
+/// 服务商统计区顶部的四项汇总：总时长 / 已设价模型数 / 预估费用 / 未设价模型数。
+/// 第一格标题跟着所选时间范围变（近 24 小时 / 近 7 天 / 近 30 天 / 总累计）。
+fn perf_summary_row(ui: &mut egui::Ui, p: &Palette, range: TimeRange, s: &perf::UsageSummary) {
+    let cost_text = if !s.has_models() || s.no_price_at_all() {
+        // 没有模型 / 一个单价都没设：不能拿 ¥0.00 冒充免费或零成本
+        "—".to_string()
+    } else if s.partial() {
+        format!("≥ {}", perf::format_cost(s.estimated_cost))
+    } else {
+        perf::format_cost(s.estimated_cost)
+    };
+    let cost_color = if !s.has_models() || s.no_price_at_all() {
+        p.muted
+    } else {
+        p.accent
+    };
+    let items = [
+        PerfInfoCell {
+            title: range.total_label(),
+            value: &perf::format_audio_duration(s.total_audio_ms),
+            hint: "",
+            value_color: p.text,
+        },
+        PerfInfoCell {
+            title: "已设单价模型",
+            value: &format!("{} 个", s.priced_models),
+            hint: "",
+            value_color: p.text,
+        },
+        PerfInfoCell {
+            title: if s.partial() {
+                "部分预估费用"
+            } else if range == TimeRange::All {
+                "累计预估费用"
+            } else {
+                "预估费用"
+            },
+            value: &cost_text,
+            hint: "",
+            value_color: cost_color,
+        },
+        PerfInfoCell {
+            title: "未设单价模型",
+            value: &format!("{} 个", s.unpriced_models),
+            hint: "",
+            value_color: if s.unpriced_models > 0 {
+                p.warn
+            } else {
+                p.muted
+            },
+        },
+    ];
+    perf_info_grid(ui, p, "perf_summary", 4, 54.0, &items);
+}
+
+/// 模型统计表：单行排布 `服务商 | 模型 | 累计使用时长 | 每小时价格[输入框] | 预估费用`。
+///
+/// 五列从左到右铺满整个卡片内容宽度（左侧贴左边缘、右侧贴右边缘），所有行共用同一套
+/// 列边界，保证上下严格对齐。每行都有独立单价输入框（输入完按回车或点别处保存）；
+/// 没设单价的输入框提示「未设置」、费用列显示「未设置」而不是「¥0.00」。
+fn perf_model_table(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    models: &[perf::ModelStats],
+    price_inputs: &mut std::collections::HashMap<(Provider, String), String>,
+    commits: &mut Vec<(Provider, String, String)>,
+) {
+    let total = ui.available_width().max(120.0);
+    let gap = PERF_COL_GAP;
+    let fixed =
+        PERF_COL_PROVIDER_W + PERF_COL_DURATION_W + PERF_COL_PRICE_W + PERF_COL_COST_W + gap * 4.0;
+    let model_w = (total - fixed).max(48.0);
+    // 五列相对行左边缘的 x 坐标（预估费用的右边缘正好贴到内容右边缘）
+    let x_provider = 0.0;
+    let x_model = x_provider + PERF_COL_PROVIDER_W + gap;
+    let x_duration = x_model + model_w + gap;
+    let x_price = x_duration + PERF_COL_DURATION_W + gap;
+    let x_cost = total - PERF_COL_COST_W;
+
+    let small_font = egui::FontId::proportional(11.5);
+    let bold_small_font = bold_font(11.5);
+
+    // 表头：与数据行共用同一套列坐标
+    let (hrect, _) = ui.allocate_exact_size(egui::vec2(total, 18.0), egui::Sense::hover());
+    {
+        let painter = ui.painter().clone();
+        let left = hrect.left();
+        let cy = hrect.center().y;
+        for (x, w, text) in [
+            (x_provider, PERF_COL_PROVIDER_W, "服务商"),
+            (x_model, model_w, "模型"),
+            (x_duration, PERF_COL_DURATION_W, "使用时长"),
+            (x_price, PERF_COL_PRICE_W, "每小时价格"),
+            (x_cost, PERF_COL_COST_W, "预估费用"),
+        ] {
+            let g = perf_elide(&painter, text, small_font.clone(), p.muted, w);
+            painter.galley(egui::pos2(left + x, cy - g.size().y / 2.0), g, p.muted);
+        }
+    }
+    sep_tight(ui, p);
+
+    for (row_idx, m) in models.iter().enumerate() {
+        let key = (m.provider, m.model.clone());
+        let input_text = price_inputs.entry(key.clone()).or_default();
+        let row_h = 34.0;
+        let (row_rect, _) = ui.allocate_exact_size(egui::vec2(total, row_h), egui::Sense::hover());
+        let left = row_rect.left();
+        let cy = row_rect.center().y;
+        let painter = ui.painter().clone();
+
+        // 列 1：服务商短名（如「豆包 Doubao」）
+        let g_provider = perf_elide(
+            &painter,
+            m.provider.short_label(),
+            small_font.clone(),
+            p.muted,
+            PERF_COL_PROVIDER_W,
+        );
+        painter.galley(
+            egui::pos2(left + x_provider, cy - g_provider.size().y / 2.0),
+            g_provider.clone(),
+            p.muted,
+        );
+        if g_provider.elided {
+            let r = egui::Rect::from_min_size(
+                egui::pos2(left + x_provider, row_rect.top()),
+                egui::vec2(PERF_COL_PROVIDER_W, row_h),
+            );
+            ui.interact(
+                r,
+                ui.id().with(("perf_row", row_idx, "provider")),
+                egui::Sense::hover(),
+            )
+            .on_hover_text(m.provider.short_label());
+        }
+
+        // 列 2：模型 ID（粗体，过长截断并悬停看全）
+        let g_model = perf_elide(&painter, &m.model, bold_small_font.clone(), p.text, model_w);
+        painter.galley(
+            egui::pos2(left + x_model, cy - g_model.size().y / 2.0),
+            g_model.clone(),
+            p.text,
+        );
+        if g_model.elided {
+            let r = egui::Rect::from_min_size(
+                egui::pos2(left + x_model, row_rect.top()),
+                egui::vec2(model_w, row_h),
+            );
+            ui.interact(
+                r,
+                ui.id().with(("perf_row", row_idx, "model")),
+                egui::Sense::hover(),
+            )
+            .on_hover_text(&m.model);
+        }
+
+        // 列 3：累计使用时长（悬停显示精确秒数）
+        let dur = perf::format_audio_duration(m.audio_ms);
+        let g_dur = perf_elide(
+            &painter,
+            &dur,
+            small_font.clone(),
+            p.text,
+            PERF_COL_DURATION_W,
+        );
+        painter.galley(
+            egui::pos2(left + x_duration, cy - g_dur.size().y / 2.0),
+            g_dur,
+            p.text,
+        );
+        let dur_rect = egui::Rect::from_min_size(
+            egui::pos2(left + x_duration, row_rect.top()),
+            egui::vec2(PERF_COL_DURATION_W, row_h),
+        );
+        ui.interact(
+            dur_rect,
+            ui.id().with(("perf_row", row_idx, "duration")),
+            egui::Sense::hover(),
+        )
+        .on_hover_text(format!(
+            "累计音频使用时长：{}（按实际提交给服务商的音频估算）",
+            perf::format_audio_duration_exact(m.audio_ms)
+        ));
+
+        // 列 4：每小时单价输入框（人民币 ¥/小时）
+        let field_w = PERF_COL_PRICE_W - 4.0;
+        let input_rect = egui::Rect::from_min_size(
+            egui::pos2(left + x_price, cy - PERF_PRICE_H / 2.0),
+            egui::vec2(field_w, PERF_PRICE_H),
+        );
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(input_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        {
+            apply_soft_visuals(child.visuals_mut(), p, p.field, p.border, p.text);
+            child.visuals_mut().extreme_bg_color = p.field;
+            child.visuals_mut().selection.bg_fill = p.accent.gamma_multiply(0.35);
+            child.visuals_mut().selection.stroke = Stroke::new(1.0, p.accent);
+            let resp = child.add(
+                egui::TextEdit::singleline(input_text)
+                    .id(egui::Id::new(("perf_price", m.provider, m.model.clone())))
+                    .hint_text("未设置")
+                    .desired_width(field_w)
+                    .min_size(egui::vec2(field_w, PERF_PRICE_H))
+                    .margin(Margin::symmetric(8, 6))
+                    .char_limit(16),
+            );
+            // 输入结束（回车或点走）：内容确实变了才保存到文件
+            if resp.lost_focus() {
+                let unchanged = match perf::parse_price(input_text) {
+                    PriceInput::Unset => m.price_per_hour.is_none(),
+                    PriceInput::Valid(v) => m.price_per_hour.is_some_and(|p| (p - v).abs() < 1e-12),
+                    PriceInput::Invalid => false,
+                };
+                if !unchanged {
+                    commits.push((m.provider, m.model.clone(), input_text.clone()));
+                }
+            }
+            resp.on_hover_text("每小时单价（元/小时，人民币 ¥）；留空 = 未设置");
+        }
+
+        // 列 5：预估费用（只统计已设置单价的模型）
+        let (cost_text, cost_color) = match m.price_per_hour {
+            Some(price) if price.is_finite() && price >= 0.0 => (
+                perf::format_cost(perf::estimate_cost(m.audio_ms, price)),
+                p.text,
+            ),
+            _ => ("未设置".to_string(), p.muted),
+        };
+        let g_cost = perf_elide(
+            &painter,
+            &cost_text,
+            bold_small_font.clone(),
+            cost_color,
+            PERF_COL_COST_W,
+        );
+        painter.galley(
+            egui::pos2(left + x_cost, cy - g_cost.size().y / 2.0),
+            g_cost,
+            cost_color,
+        );
+        sep_tight(ui, p);
+    }
+    // 统一在表下补一句单位与保存说明
+    wrap_label(
+        ui,
+        small("单价单位：元/小时（人民币 ¥），可以填小数，例如 2.5；留空 = 未设置，不按免费计算。按回车或点别处自动保存，填写后立刻重算费用。")
+            .color(p.muted),
+    );
+}
+
+/// 识别性能区的 3 列 × 2 行指标网格（每格：小标题 + 大数值 + 小说明）。
+fn per_metric_grid(ui: &mut egui::Ui, p: &Palette, items: &[(&str, String, &str); 6]) {
+    let cells: Vec<PerfInfoCell<'_>> = items
+        .iter()
+        .map(|(title, value, hint)| PerfInfoCell {
+            title,
+            value: value.as_str(),
+            hint,
+            value_color: p.text,
+        })
+        .collect();
+    perf_info_grid(ui, p, "perf_metric", 3, 66.0, &cells);
+}
+
+/// 性能统计页卡内共用的「服务商下拉 + 时间范围（日/周/月/全部）」同一行排布。
+///
+/// 左边是「服务商」下拉（全部服务商 + `Provider::ALL`，与实际服务商同源，只影响本页显示），
+/// 右边是四选一分段控件铺满剩余宽度、右边缘贴卡片内容区右边，与下拉栏同高（FORM_CTRL_H）。
+fn perf_scope_row(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    id_salt: &str,
+    provider: &mut Option<Provider>,
+    range: &mut TimeRange,
+) {
+    let total = ui.available_width().max(120.0);
+    let (row_rect, _) =
+        ui.allocate_exact_size(egui::vec2(total, FORM_CTRL_H), egui::Sense::hover());
+    let left = row_rect.left();
+    let cy = row_rect.center().y;
+    let gap = 8.0_f32;
+
+    // 标签固定坐标手绘，与下拉栏垂直中线对齐
+    let label_g = ui.painter().layout_no_wrap(
+        "服务商".to_owned(),
+        egui::FontId::proportional(13.0),
+        p.muted,
+    );
+    let label_w = label_g.size().x;
+    ui.painter().galley(
+        egui::pos2(left, cy - label_g.size().y / 2.0),
+        label_g,
+        p.muted,
+    );
+
+    // 右侧四段各至少留够两字（「全部」）的宽度：窗口窄时先压缩服务商下拉，
+    // 保证四段不会被挤出卡片、右边缘始终贴齐卡片内容区右边。
+    let seg_gap = 6.0 + ui.style().spacing.item_spacing.x;
+    let seg_min = 4.0 * 52.0 + 3.0 * seg_gap;
+    let combo_w = (total - label_w - gap * 2.0 - seg_min).clamp(110.0, 200.0);
+    let combo_rect = egui::Rect::from_min_size(
+        egui::pos2(left + label_w + gap, cy - FORM_CTRL_H / 2.0),
+        egui::vec2(combo_w, FORM_CTRL_H),
+    );
+    let mut combo_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(combo_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    let combo = egui::ComboBox::from_id_salt(id_salt)
+        .width(combo_w)
+        .truncate()
+        .selected_text(body(match *provider {
+            None => "全部服务商".to_string(),
+            Some(pr) => pr.short_label().to_string(),
+        }))
+        .show_ui(&mut combo_ui, |ui| {
+            ui.selectable_value(provider, None, "全部服务商");
+            for pr in Provider::ALL {
+                ui.selectable_value(provider, Some(pr), pr.short_label());
+            }
+        });
+    combo
+        .response
+        .on_hover_text("只影响本页显示范围，不会改动「语音服务」页的当前服务商");
+
+    let seg_x = combo_rect.right() + gap;
+    let seg_w = (row_rect.right() - seg_x).max(seg_min);
+    let seg_rect = egui::Rect::from_min_size(
+        egui::pos2(seg_x, cy - FORM_CTRL_H / 2.0),
+        egui::vec2(seg_w, FORM_CTRL_H),
+    );
+    let mut seg_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(seg_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    let _ = segmented(
+        &mut seg_ui,
+        p,
+        p.card,
+        range,
+        &TimeRange::ALL,
+        |r| r.label(),
+        true,
+    );
+}
+
+/// 一行「标签 | 值」：固定坐标手绘，标签与值同一字体同一垂直中线，严格水平对齐。
+/// 值过长时自动换行（与标签左对齐到同一列）。
+fn per_kv_row(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str) {
+    let total = ui.available_width().max(120.0);
+    let font = egui::FontId::proportional(13.0);
+    let label_g = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), p.muted);
+    let value_w = (total - PERF_KV_LABEL_W - PERF_KV_GAP).max(60.0);
+    let value_g = ui.painter().layout(value.to_owned(), font, p.text, value_w);
+    let h = label_g.size().y.max(value_g.size().y);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(total, h), egui::Sense::hover());
+    let painter = ui.painter().clone();
+    painter.galley(
+        egui::pos2(rect.left(), rect.top() + (h - label_g.size().y) / 2.0),
+        label_g.clone(),
+        p.muted,
+    );
+    painter.galley(
+        egui::pos2(
+            rect.left() + PERF_KV_LABEL_W + PERF_KV_GAP,
+            rect.top() + (h - value_g.size().y) / 2.0,
+        ),
+        value_g,
+        p.text,
+    );
+}
+
+/// 缩进到「值」那一列的换行说明文字（与 kv 行的值左边缘对齐）
+fn perf_note(ui: &mut egui::Ui, p: &Palette, text: &str) {
+    let total = ui.available_width().max(120.0);
+    let font = egui::FontId::proportional(11.5);
+    let x_off = PERF_KV_LABEL_W + PERF_KV_GAP;
+    let max_w = (total - x_off).max(60.0);
+    let g = ui.painter().layout(text.to_owned(), font, p.muted, max_w);
+    let h = g.size().y;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(total, h), egui::Sense::hover());
+    ui.painter()
+        .galley(egui::pos2(rect.left() + x_off, rect.top()), g, p.muted);
+}
+
 /// 服务商下拉栏：点开列出三家，选中哪家就显示哪家的模型与 API Key 填写内容。
 /// `width` 由表单行传入固定列宽，和其它输入框右边缘保持一致。
 fn provider_selector(ui: &mut egui::Ui, current: &mut Provider, width: f32) {
@@ -6212,6 +7189,9 @@ mod layout {
     /// 内容比旧的三页多；页面可滚动，预算按实测留出余量（第二步加卡片标题/间距后放宽），
     /// 只防布局异常撑高。
     const P2P_MAX_H: f32 = 1900.0;
+    /// 性能统计页（v1.9.0）：使用时长与费用、识别性能、麦克风状态、最近失败四张卡片；
+    /// 模型行数随使用历史增加，页面可滚动，预算只防布局异常撑高。
+    const PERF_MAX_H: f32 = 1500.0;
 
     impl Snapshot {
         fn sizes(&self) -> impl Iterator<Item = (f32, f32)> + '_ {
@@ -6678,6 +7658,7 @@ mod layout {
                 Tab::General => GENERAL_MAX_H,
                 Tab::Options => OPTIONS_MAX_H,
                 Tab::P2P => P2P_MAX_H,
+                Tab::Perf => PERF_MAX_H,
                 Tab::Service => 700.0,
             };
             assert!(
@@ -6714,6 +7695,8 @@ mod layout {
                 OPTIONS_MAX_H
             } else if tab == Tab::P2P {
                 P2P_MAX_H
+            } else if tab == Tab::Perf {
+                PERF_MAX_H
             } else {
                 700.0
             };
@@ -6722,9 +7705,10 @@ mod layout {
                 "{:?} 页内容总高 {h}px，超了（预算 {budget}px）",
                 tab
             );
-            // 第二步：每页按功能分组拆卡——语音服务/识别选项/通用设置各 3 张，设备互联 2 张
+            // 每页按功能分组拆卡——语音服务/识别选项/通用设置各 3 张，设备互联 2 张，性能统计 4 张
             let expected_cards = match tab {
                 Tab::P2P => 2,
+                Tab::Perf => 4,
                 _ => 3,
             };
             assert_eq!(
@@ -6888,13 +7872,17 @@ mod layout {
     fn provider_specific_settings_live_in_options_page_not_general() {
         assert_eq!(
             Tab::ALL.len(),
-            4,
-            "页签应为语音服务/识别选项/通用设置/设备互联四个"
+            5,
+            "页签应为语音服务/识别选项/通用设置/设备互联/性能统计五个"
         );
         assert_eq!(
             Tab::General.label(),
             "通用设置",
             "主人要求第三页签显示为「通用设置」"
+        );
+        assert!(
+            Tab::ALL.contains(&Tab::Perf),
+            "性能统计必须是独立页签（v1.9.0）"
         );
         assert!(Tab::ALL.contains(&Tab::P2P), "设备互联必须是独立页签");
         assert!(
@@ -8596,5 +9584,1277 @@ mod layout {
             modifiers: egui::Modifiers::default(),
         }]);
         assert!(show, "点击输入框内的「显示」按钮后应切换成显示明文");
+    }
+
+    // —— v1.9.0 性能统计页：UI 测试 ——
+
+    /// 性能统计页的基础结构：四张卡片标题齐全、空状态合理、没有失败记录时写「暂无识别失败记录」。
+    #[test]
+    fn perf_page_layout_and_empty_states() {
+        let snap = probe_tab(Config::default(), 580.0, 1800.0, |_| {}, Tab::Perf);
+        for title in [
+            "服务商使用时长与费用估算",
+            "语音识别性能",
+            "麦克风状态",
+            "最近一次识别失败",
+        ] {
+            assert!(
+                snap.text_y(title).is_some(),
+                "性能统计页缺少卡片标题「{title}」"
+            );
+        }
+        // 卡片顺序：使用时长 → 识别性能 → 麦克风状态 → 最近失败
+        let ys: Vec<f32> = [
+            "服务商使用时长与费用估算",
+            "语音识别性能",
+            "麦克风状态",
+            "最近一次识别失败",
+        ]
+        .iter()
+        .map(|t| snap.text_y(t).unwrap())
+        .collect();
+        assert!(
+            ys.windows(2).all(|w| w[0] < w[1]),
+            "四张卡片顺序不对：{ys:?}"
+        );
+
+        // 空状态：没有模型记录时有引导文字
+        assert!(
+            snap.texts
+                .iter()
+                .any(|t| t.s.contains("还没有模型使用记录")),
+            "无模型数据时应显示合理空状态"
+        );
+        // 无错误记录时显示「暂无识别失败记录」
+        assert!(
+            snap.texts.iter().any(|t| t.s == "暂无识别失败记录"),
+            "没有失败记录时应显示「暂无识别失败记录」"
+        );
+        // 空数据时识别成功率显示 —，不能编造 100% 或 0%
+        assert!(
+            snap.texts.iter().any(|t| t.s == "—"),
+            "无数据时成功率/响应时间应显示 —"
+        );
+        // 服务商下拉默认显示「全部服务商」
+        assert!(
+            snap.texts.iter().any(|t| t.s.contains("全部服务商")),
+            "服务商下拉应默认显示全部服务商"
+        );
+    }
+
+    /// 页面刷新后数据正确：模型行、时长、单价、费用都按统计内容渲染；
+    /// 切换服务商筛选只显示对应模型；未设单价显示「未设置」而不是 ¥0.000。
+    #[test]
+    fn perf_page_shows_model_rows_and_provider_filter() {
+        let snap = probe_tab(
+            Config::default(),
+            580.0,
+            1800.0,
+            |shared| {
+                shared.perf().record_session(
+                    Provider::Qwen,
+                    "qwen-audio-3.1-asr-flash-streaming",
+                    7_200_000,
+                    perf::Outcome::Success,
+                    Some(400),
+                    Some(600),
+                );
+                shared.perf().record_session(
+                    Provider::Qwen,
+                    "qwen-audio-3.1-asr-flash-message",
+                    1_800_000,
+                    perf::Outcome::Success,
+                    None,
+                    None,
+                );
+                shared
+                    .perf()
+                    .set_price(
+                        Provider::Qwen,
+                        "qwen-audio-3.1-asr-flash-streaming",
+                        Some(2.0),
+                    )
+                    .unwrap();
+                shared.perf().record_session(
+                    Provider::Doubao,
+                    "seed-asr-realtime-2.0",
+                    3_600_000,
+                    perf::Outcome::Success,
+                    None,
+                    None,
+                );
+            },
+            Tab::Perf,
+        );
+        // 模型 ID 必须出现在表格里（按模型独立展示）
+        assert!(
+            snap.texts
+                .iter()
+                .any(|t| t.s == "qwen-audio-3.1-asr-flash-streaming"),
+            "模型 ID 未显示"
+        );
+        assert!(
+            snap.texts.iter().any(|t| t.s == "seed-asr-realtime-2.0"),
+            "豆包模型未显示"
+        );
+        // 2 小时 × ¥2 = ¥4.000（三位小数，能看出小额花销差别）
+        assert!(
+            snap.texts.iter().any(|t| t.s == "¥4.000"),
+            "7200 秒 × ¥2/小时 应显示 ¥4.000"
+        );
+        // 未设单价的模型：费用列显示「未设置」
+        assert!(
+            snap.texts.iter().any(|t| t.s == "未设置"),
+            "未设单价应显示「未设置」"
+        );
+        // 汇总：总时长 = 7200+1800+3600 = 12600 秒 = 3 小时 30 分
+        assert!(
+            snap.texts.iter().any(|t| t.s == "3 小时 30 分"),
+            "总累计语音时长应为 3 小时 30 分"
+        );
+        // 已设置单价的模型 1 个、未设置 2 个：部分预估费用显示 ≥ ¥4.000
+        assert!(
+            snap.texts.iter().any(|t| t.s == "1 个"),
+            "已设置单价的模型数应为 1 个"
+        );
+        assert!(
+            snap.texts.iter().any(|t| t.s == "2 个"),
+            "未设置单价的模型数应为 2 个"
+        );
+        assert!(
+            snap.texts.iter().any(|t| t.s == "≥ ¥4.000"),
+            "部分模型无单价时应显示 ≥ ¥4.000 并标明部分预估"
+        );
+        // 识别性能：成功 3 次、成功率 100.0%
+        assert!(
+            snap.texts.iter().any(|t| t.s == "100.0%"),
+            "三次成功应显示成功率 100.0%"
+        );
+
+        // 切到只看 Qwen：只显示 Qwen 的两个模型，豆包模型消失
+        let snap_qwen = probe_with(
+            Config::default(),
+            580.0,
+            1800.0,
+            |shared| {
+                shared.perf().record_session(
+                    Provider::Qwen,
+                    "qwen-model-x",
+                    3_600_000,
+                    perf::Outcome::Success,
+                    None,
+                    None,
+                );
+                shared.perf().record_session(
+                    Provider::Doubao,
+                    "seed-asr-realtime-2.0",
+                    3_600_000,
+                    perf::Outcome::Success,
+                    None,
+                    None,
+                );
+            },
+            Tab::Perf,
+            |app| app.perf_provider = Some(Provider::Qwen),
+        );
+        assert!(
+            snap_qwen.texts.iter().any(|t| t.s == "qwen-model-x"),
+            "选中千问后应显示千问的模型"
+        );
+        assert!(
+            !snap_qwen
+                .texts
+                .iter()
+                .any(|t| t.s == "seed-asr-realtime-2.0"),
+            "选中千问后不应显示豆包的模型"
+        );
+    }
+
+    /// 没有失败记录 → 「暂无识别失败记录」；有失败记录 → 展示时间/服务商/模型/原因，
+    /// 且底层错误里带密钥时不能原样泄露到界面上。
+    #[test]
+    fn perf_page_shows_last_failure_and_never_leaks_secrets() {
+        // 1) 有失败记录：通过 session 记账路径写入（脱敏后的原因）
+        let snap = probe_tab(
+            Config::default(),
+            580.0,
+            1800.0,
+            |shared| {
+                let mut cfg = Config::default();
+                cfg.qwen.api_key = "sk-very-secret-key-999".into();
+                let outcome = crate::session::test_failure_outcome(
+                    &cfg,
+                    "连接 ASR 服务超时（5 秒） sk-very-secret-key-999",
+                );
+                shared.perf().record_session(
+                    Provider::Qwen,
+                    "qwen-audio-3.1-asr-flash-streaming",
+                    0,
+                    outcome,
+                    None,
+                    None,
+                );
+            },
+            Tab::Perf,
+        );
+        assert!(
+            !snap.texts.iter().any(|t| t.s == "暂无识别失败记录"),
+            "有失败记录时不应显示「暂无识别失败记录」"
+        );
+        assert!(
+            snap.texts.iter().any(|t| t.s == "连接超时"),
+            "失败原因应显示脱敏后的中文原因"
+        );
+        assert!(
+            snap.texts
+                .iter()
+                .any(|t| t.s.contains("qwen-audio-3.1-asr-flash-streaming")),
+            "失败记录应展示所用模型"
+        );
+        assert!(
+            snap.texts.iter().any(|t| t.s.contains("千问 Qwen")),
+            "失败记录应展示服务商"
+        );
+        for t in &snap.texts {
+            assert!(
+                !t.s.contains("sk-very-secret-key-999"),
+                "界面泄露了 API Key：{:?}",
+                t.s
+            );
+        }
+    }
+
+    /// 性能统计页在 580 与最窄 520 窗宽下都不能把面板撑宽，文字不能超出窗口。
+    #[test]
+    fn perf_page_never_overflows_narrow_window() {
+        let cfg = Config::default();
+        let probe_shared = |shared: &Shared| {
+            shared.perf().record_session(
+                Provider::Qwen,
+                "qwen-audio-3.1-asr-flash-streaming",
+                12_345_678,
+                perf::Outcome::Success,
+                Some(1234),
+                Some(2345),
+            );
+            shared.perf().record_session(
+                Provider::Tencent,
+                "Hy-ASR",
+                987_654,
+                perf::Outcome::Success,
+                Some(800),
+                None,
+            );
+            shared
+                .perf()
+                .set_price(Provider::Tencent, "Hy-ASR", Some(12.345))
+                .unwrap();
+            shared.perf().record_session(
+                Provider::Doubao,
+                "seed-asr-realtime-2.0",
+                5_000,
+                perf::Outcome::Failure {
+                    reason: "连接中断".into(),
+                    explanation: "与语音服务的连接中断：".to_string()
+                        + &"很长很长的错误说明".repeat(8),
+                },
+                None,
+                None,
+            );
+        };
+        for w in [580.0, 520.0] {
+            let snap = probe_tab(cfg.clone(), w, 1800.0, probe_shared, Tab::Perf);
+            let widest = snap.rects.iter().map(|r| r.w).fold(0.0f32, f32::max);
+            assert!(
+                widest <= w + 0.5,
+                "{w} 宽下性能统计页有 {widest:.1} 宽的控件撑破面板"
+            );
+            for t in &snap.texts {
+                assert!(
+                    t.x >= 0.0 && t.x + t.w <= w - 4.0,
+                    "{w} 宽下有文字超出窗口：{:?} x={:.1} right={:.1}",
+                    t.s,
+                    t.x,
+                    t.x + t.w
+                );
+            }
+        }
+    }
+
+    /// 麦克风状态：状态文字出现；未录音时明确写出「未在录音」，不能假装有实时音量。
+    #[test]
+    fn perf_page_mic_card_reports_state_honestly() {
+        let snap = probe_tab(Config::default(), 580.0, 1800.0, |_| {}, Tab::Perf);
+        assert!(
+            snap.text_y("当前状态").is_some(),
+            "麦克风卡片应有「当前状态」行"
+        );
+        assert!(
+            snap.text_y("当前麦克风").is_some(),
+            "麦克风卡片应显示当前麦克风"
+        );
+        assert!(
+            snap.text_y("采样率 / 声道").is_some(),
+            "麦克风卡片应显示采样率/声道"
+        );
+        assert!(
+            snap.texts.iter().any(|t| t.s.contains("未在录音")),
+            "空闲时应如实写明未在录音、读不到实时音量"
+        );
+        // 录音中：由快照的 mic_active + level 反映真实状态
+        let snap_rec = probe_tab(
+            Config::default(),
+            580.0,
+            1800.0,
+            |shared| {
+                shared.update(|s| {
+                    s.recording = true;
+                    s.mic_active = Some(audio::MicInfo {
+                        label: "麦克风 (BY-CM1)".into(),
+                        sample_rate: 48_000,
+                        channels: 2,
+                    });
+                });
+                shared.set_level_for_test(0.08);
+            },
+            Tab::Perf,
+        );
+        assert!(
+            snap_rec
+                .texts
+                .iter()
+                .any(|t| t.s.contains("麦克风 (BY-CM1)")),
+            "录音中应显示实际设备名"
+        );
+        assert!(
+            snap_rec.texts.iter().any(|t| t.s == "48000 Hz · 2 声道"),
+            "应显示采样率与声道数"
+        );
+        assert!(
+            snap_rec.texts.iter().any(|t| t.s == "正常"),
+            "录音中且无故障时应显示正常"
+        );
+
+        // 麦克风被拔出 / 启动失败：快照里记了故障时，页面必须如实反映异常状态
+        // （不依赖本机真实麦克风，纯界面渲染验证）
+        let snap_fault = probe_tab(
+            Config::default(),
+            580.0,
+            1800.0,
+            |shared| {
+                shared.update(|s| {
+                    s.mic_fault = Some(audio::MicFault {
+                        kind: audio::MicFaultKind::CaptureError,
+                        message: "设备已断开".into(),
+                    });
+                });
+            },
+            Tab::Perf,
+        );
+        assert!(
+            snap_fault.texts.iter().any(|t| t.s == "采集异常"),
+            "麦克风采集中断时应显示「采集异常」"
+        );
+        assert!(
+            snap_fault.texts.iter().any(|t| t.s.contains("设备已断开")),
+            "要写出具体故障原因"
+        );
+
+        let snap_start_fail = probe_tab(
+            Config::default(),
+            580.0,
+            1800.0,
+            |shared| {
+                shared.update(|s| {
+                    s.mic_fault = Some(audio::MicFault {
+                        kind: audio::MicFaultKind::StartFailed,
+                        message: "设备被别的程序独占".into(),
+                    });
+                });
+            },
+            Tab::Perf,
+        );
+        assert!(
+            snap_start_fail.texts.iter().any(|t| t.s == "启动失败"),
+            "麦克风启动失败时应显示「启动失败」"
+        );
+    }
+
+    /// 单价输入框可以编辑并保存：输入文字 -> 失焦提交 -> 统计里价格写入且费用立刻重算。
+    #[test]
+    fn perf_price_input_edits_and_saves() {
+        let ctx = egui::Context::default();
+        crate::setup_cjk_font(&ctx);
+        setup_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        let mut app = test_util::app(Config::default(), |shared| {
+            shared.perf().record_session(
+                Provider::Qwen,
+                "model-a",
+                3_600_000,
+                perf::Outcome::Success,
+                None,
+                None,
+            );
+        });
+        app.tab = Tab::Perf;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(580.0, 1600.0));
+        let mut frame = |events: Vec<egui::Event>, time: f64| -> egui::FullOutput {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.ui(ui);
+                },
+            )
+        };
+        // 第一帧：找到 "model-a" 这段文字的左上角（用来推算同行的单价输入框位置）
+        let first = frame(vec![], 0.0);
+        let mut model_left: Option<Pos2> = None;
+        fn walk(shape: &egui::Shape, out: &mut Option<Pos2>) {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::Shape::Text(t) if t.galley.text() == "model-a" => {
+                    // 记录文字左边缘 + 垂直中线
+                    *out = Some(Pos2::new(t.pos.x, t.pos.y + t.galley.size().y / 2.0));
+                }
+                _ => {}
+            }
+        }
+        for cs in &first.shapes {
+            walk(&cs.shape, &mut model_left);
+        }
+        let model_left = model_left.expect("表格里应画出 model-a");
+        // 单价输入框的位置按列宽公式算（与 perf_model_table 共用同一套常量）：
+        // 窗口 580 − 中央面板左右内边距 16×2 − 卡片左右内边距 18×2 = 卡片内容宽 512
+        let table_w = 580.0 - 16.0 * 2.0 - 18.0 * 2.0;
+        let model_w = (table_w
+            - (PERF_COL_PROVIDER_W
+                + PERF_COL_DURATION_W
+                + PERF_COL_PRICE_W
+                + PERF_COL_COST_W
+                + PERF_COL_GAP * 4.0))
+            .max(48.0);
+        let model_col_left = model_left.x - 1.0; // 文字左边即模型列左边缘（标签无额外缩进）
+        let x_price = model_col_left + model_w + PERF_COL_GAP + PERF_COL_DURATION_W + PERF_COL_GAP;
+        let field_w = PERF_COL_PRICE_W - 4.0;
+        let input_center = Pos2::new(x_price + field_w / 2.0, model_left.y);
+        // 先点一下聚焦
+        let _ = frame(vec![egui::Event::PointerMoved(input_center)], 0.1);
+        let _ = frame(
+            vec![
+                egui::Event::PointerButton {
+                    pos: input_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+                egui::Event::PointerButton {
+                    pos: input_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            0.2,
+        );
+        // 输入 "2.5"
+        let _ = frame(vec![egui::Event::Text("2.5".into())], 0.3);
+        // 点空白处失焦 -> 保存
+        let _ = frame(vec![egui::Event::PointerMoved(Pos2::new(10.0, 10.0))], 0.4);
+        let _ = frame(
+            vec![egui::Event::PointerButton {
+                pos: Pos2::new(10.0, 10.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+            0.5,
+        );
+        let _ = frame(
+            vec![egui::Event::PointerButton {
+                pos: Pos2::new(10.0, 10.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            0.6,
+        );
+        let saved = app
+            .shared
+            .perf()
+            .snapshot()
+            .models
+            .iter()
+            .find(|m| m.model == "model-a")
+            .and_then(|m| m.price_per_hour);
+        assert_eq!(saved, Some(2.5), "输入 2.5 失焦后应保存单价");
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|s| s.ok && s.text.contains("单价已保存")),
+            "保存成功要在状态栏提示：{:?}",
+            app.status.as_ref().map(|s| &s.text)
+        );
+    }
+
+    /// 服务商下拉栏真的能用鼠标切换：点开下拉 → 点「千问 Qwen」→ 只显示千问模型。
+    #[test]
+    fn perf_provider_dropdown_switches_with_mouse() {
+        let ctx = egui::Context::default();
+        crate::setup_cjk_font(&ctx);
+        setup_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        let mut app = test_util::app(Config::default(), |shared| {
+            shared.perf().record_session(
+                Provider::Qwen,
+                "qwen-model-x",
+                3_600_000,
+                perf::Outcome::Success,
+                None,
+                None,
+            );
+            shared.perf().record_session(
+                Provider::Doubao,
+                "seed-asr-realtime-2.0",
+                3_600_000,
+                perf::Outcome::Success,
+                None,
+                None,
+            );
+        });
+        app.tab = Tab::Perf;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(580.0, 1600.0));
+        let ctx2 = ctx.clone();
+        let run_frame =
+            |app: &mut SettingsApp, events: Vec<egui::Event>, time: f64| -> egui::FullOutput {
+                ctx2.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.ui(ui),
+                )
+            };
+        fn find_text(shapes: &[egui::epaint::ClippedShape], target: &str) -> Option<Pos2> {
+            fn walk(shape: &egui::Shape, target: &str, out: &mut Option<Pos2>) {
+                match shape {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, target, out)),
+                    egui::Shape::Text(t) if t.galley.text() == target => {
+                        *out = Some(t.pos + t.galley.size() / 2.0);
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = None;
+            for cs in shapes {
+                walk(&cs.shape, target, &mut out);
+            }
+            out
+        }
+        let click = |pos: Pos2| -> Vec<egui::Event> {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ]
+        };
+        let first = run_frame(&mut app, vec![], 0.0);
+        assert!(
+            app.shared
+                .perf()
+                .snapshot()
+                .models
+                .iter()
+                .any(|m| m.model == "seed-asr-realtime-2.0"),
+            "初始应能查到豆包模型"
+        );
+        let combo_pos = find_text(&first.shapes, "全部服务商").expect("应画出服务商下拉当前值");
+        let _ = run_frame(&mut app, click(combo_pos), 0.1);
+        // 打开下拉后再跑两帧让弹窗稳定
+        let _ = run_frame(&mut app, vec![], 0.2);
+        let last = run_frame(&mut app, vec![], 0.3);
+        let qwen_opt = find_text(&last.shapes, "千问 Qwen").expect("下拉弹窗里应有「千问 Qwen」");
+        let _ = run_frame(&mut app, click(qwen_opt), 0.4);
+        let _ = run_frame(&mut app, vec![], 0.5);
+        assert_eq!(app.perf_provider, Some(Provider::Qwen), "点选后应切到千问");
+        let shown = run_frame(&mut app, vec![], 0.6);
+        assert!(
+            find_text(&shown.shapes, "qwen-model-x").is_some(),
+            "切到千问后应显示千问的模型"
+        );
+        assert!(
+            find_text(&shown.shapes, "seed-asr-realtime-2.0").is_none(),
+            "切到千问后不应显示豆包的模型"
+        );
+    }
+
+    /// 选中的麦克风被拔出（空闲探测报 Missing）：麦克风卡片要显示「设备不可用」。
+    #[test]
+    fn perf_mic_card_shows_unavailable_when_selected_mic_missing() {
+        let snap = probe_with(
+            Config::default(),
+            580.0,
+            1800.0,
+            |_| {},
+            Tab::Perf,
+            |app| {
+                app.perf_mic_probe = Some(Err(audio::ProbeError::Missing));
+                app.perf_mic_probed_for = Some(String::new());
+            },
+        );
+        assert!(
+            snap.texts.iter().any(|t| t.s == "设备不可用"),
+            "选中的麦克风被拔出后应显示「设备不可用」"
+        );
+        assert!(
+            snap.texts.iter().any(|t| t.s.contains("不在线")),
+            "要说明设备不在线（已拔掉或被停用）"
+        );
+    }
+
+    /// 信息卡片对称性：汇总四格 / 识别性能六格必须左右铺满、等宽等高、上下对齐。
+    #[test]
+    fn perf_info_cards_are_symmetric_and_aligned() {
+        let p = Palette::of(false);
+        let field_fill = p.field.to_array();
+        let snap = probe_tab(
+            Config::default(),
+            580.0,
+            1800.0,
+            |shared| {
+                shared.perf().record_session(
+                    Provider::Qwen,
+                    "model-a",
+                    3_600_000,
+                    perf::Outcome::Success,
+                    Some(400),
+                    Some(600),
+                );
+                shared
+                    .perf()
+                    .set_price(Provider::Qwen, "model-a", Some(2.0))
+                    .unwrap();
+            },
+            Tab::Perf,
+        );
+        // 找出所有信息卡片格子（p.field 底色、宽度在 90..210 之间、高度 50..80）
+        let mut cells: Vec<&RectI> = snap
+            .rects
+            .iter()
+            .filter(|r| {
+                r.fill == field_fill
+                    && (90.0..=210.0).contains(&r.w)
+                    && (50.0..=80.0).contains(&r.h)
+            })
+            .collect();
+        assert!(
+            cells.len() >= 10,
+            "应画出汇总 4 格 + 识别性能 6 格，实际 {}",
+            cells.len()
+        );
+        // 按行分组（y 相同 ±1），每行应等宽、左右对称、间隔相等
+        cells.sort_by(|a, b| {
+            a.y.partial_cmp(&b.y)
+                .unwrap()
+                .then(a.x.partial_cmp(&b.x).unwrap())
+        });
+        let mut rows: Vec<Vec<&RectI>> = Vec::new();
+        for c in cells {
+            if let Some(last) = rows.last_mut() {
+                if (last[0].y - c.y).abs() < 1.0 {
+                    last.push(c);
+                    continue;
+                }
+            }
+            rows.push(vec![c]);
+        }
+        for row in &rows {
+            let w0 = row[0].w;
+            let h0 = row[0].h;
+            for c in row {
+                assert!(
+                    (c.w - w0).abs() < 0.75,
+                    "同一行格子宽度不一致：{} vs {}（{:?}）",
+                    c.w,
+                    w0,
+                    row
+                );
+                assert!((c.h - h0).abs() < 0.75, "同一行格子高度不一致");
+                assert!((c.y - row[0].y).abs() < 0.75, "同一行格子顶边没对齐");
+            }
+            // 间距一致（相邻格子左边缘之差相等）
+            if row.len() >= 2 {
+                let step = row[1].x - row[0].x;
+                for pair in row.windows(2) {
+                    assert!(
+                        ((pair[1].x - pair[0].x) - step).abs() < 0.75,
+                        "同行格子间距不一致：{:?}",
+                        row
+                    );
+                }
+            }
+        }
+        // 4 格汇总行：左右边界应分别贴卡片内容区左右边缘
+        let card = snap
+            .rects
+            .iter()
+            .find(|r| r.fill == p.card.to_array() && r.w > 500.0 && r.w < 560.0 && r.h > 200.0)
+            .expect("应画出性能统计卡片");
+        let content_left = card.x + 18.0;
+        let content_right = card.x + card.w - 18.0;
+        let summary_row = rows.iter().find(|r| r.len() == 4).expect("应有 4 格汇总行");
+        assert!(
+            (summary_row[0].x - content_left).abs() < 1.5,
+            "汇总第一格左边缘 {} 没贴齐内容区 {}",
+            summary_row[0].x,
+            content_left
+        );
+        let last = summary_row.last().unwrap();
+        assert!(
+            ((last.x + last.w) - content_right).abs() < 2.0,
+            "汇总最后一格右边缘 {} 没贴齐内容区 {}",
+            last.x + last.w,
+            content_right
+        );
+    }
+
+    /// 模型行是单行五列（服务商 | 模型 | 累计使用时长 | 每小时价格 | 预估费用），
+    /// 同行内容在同一水平线上、列左对齐到同一套 x 坐标，右侧贴齐内容区右边。
+    #[test]
+    fn perf_model_row_is_single_line_and_aligned() {
+        let p = Palette::of(false);
+        let snap = probe_tab(
+            Config::default(),
+            580.0,
+            1800.0,
+            |shared| {
+                shared.perf().record_session(
+                    Provider::Doubao,
+                    "seed-asr-realtime-2.0",
+                    44_000,
+                    perf::Outcome::Success,
+                    None,
+                    None,
+                );
+                shared
+                    .perf()
+                    .set_price(Provider::Doubao, "seed-asr-realtime-2.0", Some(1.0))
+                    .unwrap();
+            },
+            Tab::Perf,
+        );
+        let provider = snap
+            .texts
+            .iter()
+            .find(|t| t.s == "豆包 Doubao")
+            .expect("模型行应有服务商短名");
+        let model = snap
+            .texts
+            .iter()
+            .find(|t| t.s == "seed-asr-realtime-2.0")
+            .expect("模型行应有模型 ID");
+        let dur = snap
+            .texts
+            .iter()
+            .find(|t| t.s == "44 秒" && (t.y - provider.y).abs() < 40.0)
+            .expect("模型行应有累计时长");
+        let cost = snap
+            .texts
+            .iter()
+            .find(|t| t.s.starts_with("¥0.01") && (t.y - provider.y).abs() < 40.0)
+            .expect("模型行应有预估费用");
+        // 同一水平中线（不同字号高度略有差异，中心对齐允许 3px）
+        let center = |t: &Text| t.y + t.h / 2.0;
+        let c0 = center(provider);
+        for (name, t) in [("模型", model), ("时长", dur), ("费用", cost)] {
+            assert!(
+                (center(t) - c0).abs() <= 3.0,
+                "{name} 与服务商不在同一水平线：{} vs {}",
+                center(t),
+                c0
+            );
+        }
+        // 从左到右顺序：服务商 < 模型 < 时长 < 费用
+        assert!(
+            provider.x < model.x && model.x < dur.x && dur.x < cost.x,
+            "列顺序不对"
+        );
+        // 模型列与服务商列在同一行：模型列左边缘 = 服务商左边缘 + 服务商列宽 + 列距
+        assert!(
+            ((model.x - provider.x) - (PERF_COL_PROVIDER_W + PERF_COL_GAP)).abs() < 1.5,
+            "模型列没有紧跟在服务商列后：{} vs {}",
+            model.x,
+            provider.x
+        );
+        // 右侧：预估费用那列应贴近卡片内容区右边（右边缘不超过内容区右边界）
+        let card = snap
+            .rects
+            .iter()
+            .find(|r| r.fill == p.card.to_array() && r.w > 500.0 && r.w < 560.0 && r.h > 200.0)
+            .expect("应画出性能统计卡片");
+        let content_right = card.x + card.w - 18.0;
+        assert!(
+            cost.x + cost.w <= content_right + 1.0,
+            "预估费用超出内容区右边：{} vs {}",
+            cost.x + cost.w,
+            content_right
+        );
+        // 输入框（p.field 底色的小矩形）应落在「时长」与「费用」之间
+        let input = snap
+            .rects
+            .iter()
+            .find(|r| {
+                r.fill == p.field.to_array()
+                    && (65.0..=85.0).contains(&r.w)
+                    && (28.0..=34.0).contains(&r.h)
+                    && r.x > 200.0
+            })
+            .expect("模型行应有单价输入框");
+        assert!(
+            dur.x < input.x && input.x < cost.x,
+            "单价输入框应在时长与费用之间：dur={} input={} cost={}",
+            dur.x,
+            input.x,
+            cost.x
+        );
+        // 输入框右边缘与费用列靠近（只隔一个列距）
+        assert!(
+            ((cost.x - (input.x + input.w)) - PERF_COL_GAP).abs() < 8.0,
+            "费用列应紧跟单价输入框：{} vs {}",
+            cost.x,
+            input.x + input.w
+        );
+        // 汇总四项在同行也等宽：由 perf_info_cards_are_symmetric_and_aligned 覆盖
+    }
+
+    /// 两张统计卡片里都有「日 / 周 / 月 / 全部」四段选择框：等宽等高、右边缘贴卡片内容区右边，
+    /// 两张卡片位置完全一致、上下对称，默认选中「全部」，最窄 520 宽也不会被挤出卡片。
+    #[test]
+    fn perf_scope_row_has_four_time_ranges_and_is_symmetric() {
+        let p = Palette::of(false);
+        let card_fill = p.card.to_array();
+        let field_fill = p.field.to_array();
+        let accent_fill = tint_over(p.card, p.accent).to_array();
+        let labels = ["日", "周", "月", "全部"];
+        for w in [640.0_f32, 580.0, 520.0] {
+            let snap = probe_tab(
+                Config::default(),
+                w,
+                1800.0,
+                |shared| {
+                    shared.perf().record_session(
+                        Provider::Qwen,
+                        "qwen-a",
+                        3_600_000,
+                        perf::Outcome::Success,
+                        Some(100),
+                        Some(200),
+                    );
+                },
+                Tab::Perf,
+            );
+            let mut cards: Vec<&RectI> = snap
+                .rects
+                .iter()
+                .filter(|r| r.fill == card_fill && r.w > 400.0 && r.h > 200.0)
+                .collect();
+            cards.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap());
+            assert!(
+                cards.len() >= 2,
+                "{w} 宽下应至少有两张统计卡片，实际 {}",
+                cards.len()
+            );
+            let mut rows_x: Vec<Vec<f32>> = Vec::new();
+            for card in &cards[..2] {
+                let content_right = card.x + card.w - 18.0;
+                let mut segs: Vec<&RectI> = snap
+                    .rects
+                    .iter()
+                    .filter(|r| {
+                        (r.fill == field_fill || r.fill == accent_fill)
+                            && (45.0..=70.0).contains(&r.w)
+                            && (28.0..=34.0).contains(&r.h)
+                            && r.x >= card.x
+                            && r.x + r.w <= card.x + card.w
+                            && r.y >= card.y
+                            && r.y <= card.y + 160.0
+                    })
+                    .collect();
+                segs.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap());
+                assert_eq!(
+                    segs.len(),
+                    4,
+                    "{w} 宽卡片 y={} 应有日/周/月/全部 4 个选择框，实际 {:?}",
+                    card.y,
+                    segs.iter().map(|r| (r.x, r.w)).collect::<Vec<_>>()
+                );
+                // 等宽、同高、同一水平线
+                let w0 = segs[0].w;
+                let h0 = segs[0].h;
+                let gap0 = segs[1].x - (segs[0].x + segs[0].w);
+                for (i, r) in segs.iter().enumerate() {
+                    assert!(
+                        (r.w - w0).abs() < 0.75,
+                        "{w} 宽下四段不等宽：{} vs {}",
+                        r.w,
+                        w0
+                    );
+                    assert!((r.h - h0).abs() < 0.75, "{w} 宽下四段不等高");
+                    assert!((r.y - segs[0].y).abs() < 1.0, "{w} 宽下四段不在同一行");
+                    if i > 0 {
+                        let gap = r.x - (segs[i - 1].x + segs[i - 1].w);
+                        assert!(
+                            (gap - gap0).abs() < 1.0,
+                            "{w} 宽下四段间距不一致：{gap} vs {gap0}"
+                        );
+                    }
+                }
+                // 右边缘贴齐卡片内容区右边（与下方汇总格右边缘同一列）
+                let right = segs[3].x + segs[3].w;
+                assert!(
+                    (right - content_right).abs() <= 1.5,
+                    "{w} 宽下时间范围控件右边缘 {right:.1} 没贴齐内容区右边 {content_right:.1}"
+                );
+                // 默认选中「全部」（最后一段高亮），其余为普通底色
+                assert_eq!(segs[3].fill, accent_fill, "{w} 宽下「全部」应默认选中");
+                assert!(
+                    segs[..3].iter().all(|r| r.fill == field_fill),
+                    "{w} 宽下日/周/月不应高亮"
+                );
+                // 每段文字都落在自己的框里
+                for (i, label) in labels.iter().enumerate() {
+                    let seg = segs[i];
+                    let cx = seg.x + seg.w / 2.0;
+                    let cy = seg.y + seg.h / 2.0;
+                    let hit = snap.texts.iter().any(|t| {
+                        t.s == *label
+                            && (t.x + t.w / 2.0 - cx).abs() <= 2.0
+                            && (t.y + t.h / 2.0 - cy).abs() <= 3.0
+                    });
+                    assert!(hit, "{w} 宽下「{label}」文字不在第 {} 个选择框里", i + 1);
+                }
+                rows_x.push(segs.iter().map(|r| r.x).collect());
+            }
+            // 两张卡片的四段控件横坐标完全一致（上下对称）
+            for i in 0..4 {
+                assert!(
+                    (rows_x[0][i] - rows_x[1][i]).abs() <= 0.75,
+                    "{w} 宽下两张卡片第 {} 段没对齐：{} vs {}",
+                    i + 1,
+                    rows_x[0][i],
+                    rows_x[1][i]
+                );
+            }
+        }
+    }
+
+    /// 汇总第一格标题与识别性能说明跟着所选时间范围变，口径一眼看清。
+    #[test]
+    fn perf_summary_title_follows_selected_time_range() {
+        for (range, title) in [
+            (TimeRange::Day, "近 24 小时时长"),
+            (TimeRange::Week, "近 7 天时长"),
+            (TimeRange::Month, "近 30 天时长"),
+            (TimeRange::All, "总累计语音时长"),
+        ] {
+            let snap = probe_with(
+                Config::default(),
+                580.0,
+                1800.0,
+                |_| {},
+                Tab::Perf,
+                |app| {
+                    app.perf_range = range;
+                    app.perf_recog_range = range;
+                },
+            );
+            assert!(
+                snap.texts.iter().any(|t| t.s == title),
+                "选中「{}」时汇总标题应为「{title}」",
+                range.label()
+            );
+            assert!(
+                snap.texts.iter().any(|t| t.s.contains(range.hint())),
+                "选中「{}」时应写出范围说明「{}」",
+                range.label(),
+                range.hint()
+            );
+        }
+    }
+
+    /// 用鼠标点时间范围：两张卡片互不影响，「日」与「月」都能切换并刷新文案。
+    #[test]
+    fn perf_time_range_switches_with_mouse_independently() {
+        let ctx = egui::Context::default();
+        crate::setup_cjk_font(&ctx);
+        setup_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        let mut app = test_util::app(Config::default(), |shared| {
+            shared.perf().record_session(
+                Provider::Qwen,
+                "qwen-model-x",
+                3_600_000,
+                perf::Outcome::Success,
+                Some(100),
+                Some(200),
+            );
+        });
+        app.tab = Tab::Perf;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(580.0, 1800.0));
+        let ctx2 = ctx.clone();
+        let run_frame =
+            |app: &mut SettingsApp, events: Vec<egui::Event>, time: f64| -> egui::FullOutput {
+                ctx2.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.ui(ui),
+                )
+            };
+        fn find_all(shapes: &[egui::epaint::ClippedShape], target: &str) -> Vec<Pos2> {
+            fn walk(shape: &egui::Shape, target: &str, out: &mut Vec<Pos2>) {
+                match shape {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, target, out)),
+                    egui::Shape::Text(t) if t.galley.text() == target => {
+                        out.push(t.pos + t.galley.size() / 2.0);
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, target, &mut out);
+            }
+            out
+        }
+        let click = |pos: Pos2| -> Vec<egui::Event> {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ]
+        };
+        let first = run_frame(&mut app, vec![], 0.0);
+        assert_eq!(app.perf_range, TimeRange::All);
+        assert_eq!(app.perf_recog_range, TimeRange::All);
+        // 最上面的「日」属于「服务商使用时长与费用」卡片
+        let mut days = find_all(&first.shapes, "日");
+        days.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap());
+        assert!(days.len() >= 2, "两张卡片都应有「日」选择框");
+        let _ = run_frame(&mut app, click(days[0]), 0.1);
+        let second = run_frame(&mut app, vec![], 0.2);
+        assert_eq!(
+            app.perf_range,
+            TimeRange::Day,
+            "点第一张卡片的「日」应切换使用时长范围"
+        );
+        assert_eq!(
+            app.perf_recog_range,
+            TimeRange::All,
+            "第一张卡片的时间范围不能影响识别性能卡片"
+        );
+        assert!(
+            find_all(&second.shapes, "近 24 小时时长").len() == 1,
+            "切到「日」后汇总第一格标题应为「近 24 小时时长」"
+        );
+        // 下面那个「月」属于「语音识别性能」卡片
+        let mut months = find_all(&second.shapes, "月");
+        months.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap());
+        assert!(months.len() >= 2, "两张卡片都应有「月」选择框");
+        let _ = run_frame(&mut app, click(months[months.len() - 1]), 0.3);
+        let third = run_frame(&mut app, vec![], 0.4);
+        assert_eq!(
+            app.perf_recog_range,
+            TimeRange::Month,
+            "点第二张卡片的「月」应切换识别性能范围"
+        );
+        assert_eq!(
+            app.perf_range,
+            TimeRange::Day,
+            "识别性能卡片的时间范围不能影响使用时长卡片"
+        );
+        assert!(
+            find_all(&third.shapes, "近 24 小时时长").len() == 1,
+            "使用时长卡片仍应保持「日」"
+        );
+        fn any_text_contains(shapes: &[egui::epaint::ClippedShape], needle: &str) -> bool {
+            fn walk(shape: &egui::Shape, needle: &str) -> bool {
+                match shape {
+                    egui::Shape::Vec(v) => v.iter().any(|s| walk(s, needle)),
+                    egui::Shape::Text(t) => t.galley.text().contains(needle),
+                    _ => false,
+                }
+            }
+            shapes.iter().any(|cs| walk(&cs.shape, needle))
+        }
+        assert!(
+            any_text_contains(&third.shapes, "近 30 天的数据"),
+            "识别性能卡片切到「月」后，说明文字应写「近 30 天的数据」"
+        );
+    }
+
+    /// 识别性能卡片自带服务商下拉，默认选中当前正在使用的服务商，切换后数据随之变化。
+    #[test]
+    fn perf_recognize_card_has_provider_selector() {
+        let cfg = Config {
+            provider: Provider::Qwen,
+            ..Config::default()
+        };
+        let snap = probe_with(
+            cfg,
+            580.0,
+            1800.0,
+            |shared| {
+                // Qwen：2 次成功 1 次失败；Doubao：1 次成功 0 次失败
+                shared.perf().record_session(
+                    Provider::Qwen,
+                    "qwen-a",
+                    1000,
+                    perf::Outcome::Success,
+                    Some(100),
+                    Some(200),
+                );
+                shared.perf().record_session(
+                    Provider::Qwen,
+                    "qwen-a",
+                    1000,
+                    perf::Outcome::Success,
+                    Some(300),
+                    Some(400),
+                );
+                shared.perf().record_session(
+                    Provider::Qwen,
+                    "qwen-a",
+                    1000,
+                    perf::Outcome::Failure {
+                        reason: "r".into(),
+                        explanation: "e".into(),
+                    },
+                    None,
+                    None,
+                );
+                shared.perf().record_session(
+                    Provider::Doubao,
+                    "seed-asr-realtime-2.0",
+                    1000,
+                    perf::Outcome::Success,
+                    Some(500),
+                    Some(600),
+                );
+            },
+            Tab::Perf,
+            |_| {},
+        );
+        // 识别性能卡片里的下拉默认显示当前服务商（千问 Qwen）
+        let qwen_labels = snap.texts.iter().filter(|t| t.s == "千问 Qwen").count();
+        assert!(
+            qwen_labels >= 1,
+            "识别性能卡片应显示当前服务商「千问 Qwen」下拉"
+        );
+        // 当前服务商（Qwen）的数据：66.7% 成功率、200ms 首次、300ms 最终
+        assert!(
+            snap.texts.iter().any(|t| t.s == "66.7%"),
+            "千问 2 成功 1 失败 → 成功率 66.7%"
+        );
+        assert!(
+            snap.texts.iter().any(|t| t.s == "200 毫秒"),
+            "千问成功任务平均首次响应 = (100+300)/2 = 200 毫秒"
+        );
+        assert!(
+            snap.texts.iter().any(|t| t.s == "300 毫秒"),
+            "千问成功任务平均最终响应 = (200+400)/2 = 300 毫秒"
+        );
+        // 不显示豆包的数据（500 毫秒）
+        assert!(
+            !snap.texts.iter().any(|t| t.s == "500 毫秒"),
+            "选中千问时不应把豆包数据混进来"
+        );
+
+        // 切到全部服务商：合计 3 成功 1 失败 = 75.0%，平均首次 = (100+300+500)/3 = 300 毫秒
+        let snap_all = probe_with(
+            Config {
+                provider: Provider::Qwen,
+                ..Config::default()
+            },
+            580.0,
+            1800.0,
+            |shared| {
+                shared.perf().record_session(
+                    Provider::Qwen,
+                    "qwen-a",
+                    1000,
+                    perf::Outcome::Success,
+                    Some(100),
+                    Some(200),
+                );
+                shared.perf().record_session(
+                    Provider::Qwen,
+                    "qwen-a",
+                    1000,
+                    perf::Outcome::Success,
+                    Some(300),
+                    Some(400),
+                );
+                shared.perf().record_session(
+                    Provider::Qwen,
+                    "qwen-a",
+                    1000,
+                    perf::Outcome::Failure {
+                        reason: "r".into(),
+                        explanation: "e".into(),
+                    },
+                    None,
+                    None,
+                );
+                shared.perf().record_session(
+                    Provider::Doubao,
+                    "seed-asr-realtime-2.0",
+                    1000,
+                    perf::Outcome::Success,
+                    Some(500),
+                    Some(600),
+                );
+            },
+            Tab::Perf,
+            |app| app.perf_recog_provider = Some(None),
+        );
+        assert!(
+            snap_all.texts.iter().any(|t| t.s == "75.0%"),
+            "全部服务商成功率应为 75.0%"
+        );
+        assert!(
+            snap_all.texts.iter().any(|t| t.s == "300 毫秒"),
+            "全部服务商平均首次响应应为 300 毫秒"
+        );
     }
 }

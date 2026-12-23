@@ -13,6 +13,7 @@ mod hotkey;
 mod injector;
 mod log;
 mod overlay;
+mod perf;
 mod session;
 mod sound;
 mod stats;
@@ -505,6 +506,7 @@ impl App {
             cc.egui_ctx.clone(),
             stats::Stats::load_default(),
             history::History::load_default(),
+            perf::Perf::load_default(),
         ));
         let cfg_shared = Arc::new(Mutex::new(cfg.clone()));
         let cmd_tx = session::spawn(cfg_shared.clone(), shared.clone());
