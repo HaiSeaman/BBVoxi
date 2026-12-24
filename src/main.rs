@@ -14,6 +14,7 @@ mod injector;
 mod log;
 mod overlay;
 mod perf;
+mod plugins;
 mod session;
 mod sound;
 mod storage;
