@@ -12,8 +12,6 @@
 //! 后续阶段再接入主程序钩子与管理界面；接入完成前，先准备好、尚未被主程序调用的
 //! 公开接口统一临时放行 `dead_code`。
 
-#![allow(dead_code)]
-
 pub mod config;
 pub mod manager;
 pub mod manifest;
@@ -22,7 +20,9 @@ pub mod protocol;
 pub mod runtime;
 pub mod transport;
 
-pub use manager::PluginManager;
+pub use manager::{PluginManager, PluginState};
 
+#[cfg(test)]
+pub mod perf_probe;
 #[cfg(test)]
 pub mod test_support;

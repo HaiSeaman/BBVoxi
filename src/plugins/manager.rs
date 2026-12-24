@@ -1,6 +1,10 @@
 //! 插件管理器：发现、注册、状态机、权限、按需启动、空闲退出、事件分发、
 //! 安装/卸载/更新回退与状态持久化。
 //!
+//! 对外能力：发现/刷新、启用禁用、按需启动与停止、空闲调度、事件分发、文本处理钩子、
+//! 安装/更新/卸载、配置读写与状态持久化。部分接口（主动调用/配置读写/更新入口）
+//! 属于框架对外能力，主界面当前只用到其中一部分，统一在下方标注。
+//!
 //! 轻量化要点：
 //! - 构造时只扫描一次插件目录（不执行任何插件）；没有任何插件被启动时不创建
 //!   任何后台线程、定时器或进程；
@@ -21,8 +25,7 @@ use super::manifest::{
     check_api_compatible, load_manifest, PluginManifest, MANIFEST_FILE, RUN_MODE_ON_DEMAND,
 };
 use super::protocol::{
-    validate_text_limit, EVENT_APP_EXIT, EVENT_APP_START, EVENT_ASR_RESULT, EVENT_CONFIG_CHANGED,
-    EVENT_USER_INVOKE, PERM_READ_INPUT_TEXT, PERM_RECEIVE_EVENTS, PERM_RETURN_TEXT,
+    validate_text_limit, PERM_READ_INPUT_TEXT, PERM_RECEIVE_EVENTS, PERM_RETURN_TEXT,
     TEXT_TASK_TIMEOUT,
 };
 use super::runtime::{RunningPlugin, TaskError};
@@ -37,7 +40,8 @@ const REAPER_MAX_SLEEP: Duration = Duration::from_secs(1);
 /// 插件状态。与界面展示/文档一一对应。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PluginState {
-    /// 已发现（刚扫描、还没有被启用或禁用）
+    /// 已发现（刚扫描、还没有被启用或禁用；状态规范保留项，扫描后未启用直接落为 已禁用）
+    #[allow(dead_code)]
     Discovered,
     /// 已禁用（用户关闭或默认不启用）
     Disabled,
@@ -98,8 +102,6 @@ pub struct PluginInfo {
     pub pid: Option<u32>,
     pub in_flight: u64,
     pub idle_timeout_secs: u64,
-    pub dir: PathBuf,
-    pub config_file: PathBuf,
 }
 
 /// 持久化的单个插件状态。
@@ -144,10 +146,6 @@ struct Entry {
 }
 
 impl Entry {
-    fn manifest(&self) -> Option<&PluginManifest> {
-        self.manifest.as_ref()
-    }
-
     fn name(&self) -> String {
         self.manifest
             .as_ref()
@@ -161,11 +159,6 @@ impl Entry {
         let pid = running.as_ref().map(|r| r.pid());
         let in_flight = running.as_ref().map(|r| r.in_flight()).unwrap_or(0);
         let idle_timeout_secs = m.map(|m| m.idle_timeout_secs).unwrap_or(0);
-        let config_file = self
-            .store
-            .as_ref()
-            .map(|s| s.file().to_path_buf())
-            .unwrap_or_default();
         PluginInfo {
             id: self.id.clone(),
             name: self.name(),
@@ -184,8 +177,6 @@ impl Entry {
             pid,
             in_flight,
             idle_timeout_secs,
-            dir: self.dir.clone(),
-            config_file,
         }
     }
 }
@@ -258,14 +249,6 @@ impl PluginManager {
         Self::new(root.join("program"), Some(root.join("data")))
     }
 
-    pub fn program_root(&self) -> &Path {
-        &self.inner.program_root
-    }
-
-    pub fn data_root(&self) -> Option<&Path> {
-        self.inner.data_root.as_deref()
-    }
-
     /// 列出全部插件（按 ID 排序），不启动任何进程。
     pub fn list(&self) -> Vec<PluginInfo> {
         let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -299,6 +282,12 @@ impl PluginManager {
     /// 重新扫描插件目录（用户主动刷新 / 安装卸载后调用；不做后台自动扫描）。
     ///
     /// 仍然存在且清单未变、处于运行中的插件保持运行；被删除/清单变化的插件会先停止。
+    /// 插件程序根目录（仅测试与诊断用）。
+    #[cfg(test)]
+    pub fn program_root(&self) -> &Path {
+        &self.inner.program_root
+    }
+
     pub fn refresh(&self) {
         let _op = self.inner.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.refresh_locked();
@@ -647,6 +636,9 @@ impl PluginManager {
     }
 
     /// 用户主动调用插件的通用能力（按需启动；带超时；失败有明确分类）。
+    ///
+    /// 框架对外能力（供后续插件/脚本/测试调用；当前界面只走 start/stop/health/transform）。
+    #[allow(dead_code)]
     pub fn invoke(
         &self,
         id: &str,
@@ -1069,13 +1061,11 @@ impl PluginManager {
     /// 更新插件：与安装同一套流程（保留用户配置，失败回退旧版本）。
     ///
     /// 仅当新版本号与已安装版本不同才允许；版本相同但内容不同也按更新处理。
+    /// 框架对外能力（当前界面安装与更新共用 `install_from_dir`，此入口供独立更新流程调用）。
+    #[allow(dead_code)]
     pub fn update_from_dir(&self, source: &Path) -> Result<PluginInfo, String> {
-        let manifest = load_manifest(source)?;
-        if let Some(existing) = self.get(&manifest.id) {
-            if existing.api_version.is_none() {
-                // 现有目录损坏：允许用合法新版本直接覆盖修复
-            }
-        }
+        // 先确认来源清单合法（更新不允许多余的绕过路径）
+        let _ = load_manifest(source)?;
         self.install_from_dir(source)
     }
 
@@ -1135,7 +1125,8 @@ impl PluginManager {
             .and_then(|s| s.dir().map(|p| p.to_path_buf()))
     }
 
-    /// 读取某个插件的配置（界面展示/测试用）。
+    /// 读取某个插件的配置（框架对外能力：界面展示/测试/宿主预填配置用）。
+    #[allow(dead_code)]
     pub fn read_config(&self, id: &str) -> Value {
         let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries
@@ -1146,7 +1137,8 @@ impl PluginManager {
             .unwrap_or(Value::Null)
     }
 
-    /// 写入某个插件的配置（界面/宿主更新用；插件自身用协议 config_set）。
+    /// 写入某个插件的配置（框架对外能力：宿主预填配置用；插件自身用协议 config_set）。
+    #[allow(dead_code)]
     pub fn write_config(&self, id: &str, value: &Value) -> Result<(), String> {
         let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
         let store = entries
@@ -1176,30 +1168,6 @@ impl Drop for Inner {
             }
         }
     }
-}
-
-/// 事件 APP_START：只对已启用且订阅的插件异步派发。
-pub fn app_start_event() -> (&'static str, Value) {
-    (EVENT_APP_START, serde_json::json!({}))
-}
-
-pub fn app_exit_event() -> (&'static str, Value) {
-    (EVENT_APP_EXIT, serde_json::json!({}))
-}
-
-pub fn asr_result_event(text: &str) -> (&'static str, Value) {
-    (EVENT_ASR_RESULT, serde_json::json!({"text": text}))
-}
-
-pub fn config_changed_event(id: &str) -> (&'static str, Value) {
-    (EVENT_CONFIG_CHANGED, serde_json::json!({"plugin_id": id}))
-}
-
-pub fn user_invoke_event(capability: &str) -> (&'static str, Value) {
-    (
-        EVENT_USER_INVOKE,
-        serde_json::json!({"capability": capability}),
-    )
 }
 
 // ——— 内部辅助 ———
@@ -1563,7 +1531,7 @@ mod tests {
 
     /// 把最小测试插件直接放进管理器程序目录并刷新列表（模拟"已安装好"的插件）。
     fn install_into(mgr: &PluginManager, id: &str) -> PathBuf {
-        let dir = install_example_plugin(mgr.program_root(), id);
+        let dir = install_example_plugin(&mgr.inner.program_root, id);
         mgr.refresh();
         dir
     }

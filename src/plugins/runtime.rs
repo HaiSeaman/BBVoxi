@@ -25,14 +25,15 @@ use super::manifest::PluginManifest;
 use super::process::PluginProcess;
 use super::protocol::{
     encode_line, parse_inbound, valid_request_id, CancelData, HelloData, HelloResponseData,
-    Inbound, Request, Response, ResponseStatus, TextTransformOutput, CAP_ECHO, CAP_TEXT_TRANSFORM,
-    ERR_BUSY, ERR_CANCELLED, ERR_CONFIG_INVALID, ERR_CONFIG_TOO_LARGE, ERR_PERMISSION_DENIED,
-    ERR_PROTOCOL_ERROR, ERR_TIMEOUT, ERR_UNAVAILABLE, ERR_UNSUPPORTED_KIND, HANDSHAKE_TIMEOUT,
-    HEALTH_TIMEOUT, KIND_CANCEL, KIND_CONFIG_GET, KIND_CONFIG_SET, KIND_EVENT, KIND_HEALTH,
-    KIND_HELLO, KIND_SHUTDOWN, KIND_TASK, MAX_CONCURRENT_TASKS, MAX_MESSAGE_BYTES, PERM_OWN_CONFIG,
-    PERM_READ_INPUT_TEXT, PERM_RETURN_TEXT, PLUGIN_API_VERSION, SHUTDOWN_TIMEOUT,
-    TEXT_TASK_TIMEOUT,
+    Inbound, Request, Response, ResponseStatus, TextTransformOutput, CAP_TEXT_TRANSFORM, ERR_BUSY,
+    ERR_CONFIG_INVALID, ERR_CONFIG_TOO_LARGE, ERR_PERMISSION_DENIED, ERR_PROTOCOL_ERROR,
+    ERR_UNSUPPORTED_KIND, HANDSHAKE_TIMEOUT, HEALTH_TIMEOUT, KIND_CANCEL, KIND_CONFIG_GET,
+    KIND_CONFIG_SET, KIND_EVENT, KIND_HEALTH, KIND_HELLO, KIND_SHUTDOWN, KIND_TASK,
+    MAX_CONCURRENT_TASKS, MAX_MESSAGE_BYTES, PERM_OWN_CONFIG, PERM_READ_INPUT_TEXT,
+    PERM_RETURN_TEXT, PLUGIN_API_VERSION, SHUTDOWN_TIMEOUT, TEXT_TASK_TIMEOUT,
 };
+#[cfg(test)]
+use super::protocol::{CAP_ECHO, ERR_CANCELLED, ERR_TIMEOUT, ERR_UNAVAILABLE};
 
 /// 一次调用失败的明确分类（对应协议里的 7 种响应状态中被宿主侧识别的部分）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +58,7 @@ impl TaskError {
         }
     }
 
+    #[cfg(test)]
     pub fn code(&self) -> String {
         match self {
             Self::Failed { code, .. } => code.clone(),
@@ -295,6 +297,7 @@ impl RunningPlugin {
             .clone()
     }
 
+    #[cfg(test)]
     pub fn negotiated_capabilities(&self) -> Vec<String> {
         self.shared
             .caps
@@ -440,6 +443,7 @@ impl RunningPlugin {
     }
 
     /// 简单回声能力（最小测试插件/框架自检用）。
+    #[cfg(test)]
     pub fn echo(&self, payload: Value) -> Result<Value, TaskError> {
         self.call_capability(
             CAP_ECHO,
@@ -459,6 +463,7 @@ impl RunningPlugin {
     }
 
     /// 文本处理：校验权限、输入长度与输出格式；超时 1.5 秒，失败由调用方决定是否保留原文。
+    #[cfg(test)]
     pub fn transform_text(&self, text: &str, mode: &str) -> Result<String, TaskError> {
         self.transform_text_with_timeout(text, mode, TEXT_TASK_TIMEOUT)
     }

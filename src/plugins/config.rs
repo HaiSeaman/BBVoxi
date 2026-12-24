@@ -15,11 +15,6 @@ pub fn plugins_data_root() -> Option<PathBuf> {
     crate::storage::data_dir().map(|d| d.join("plugins"))
 }
 
-/// 某个插件的用户配置目录：`%APPDATA%\BBVoxi\plugins\<id>`。
-pub fn plugin_data_dir(plugin_id: &str) -> Option<PathBuf> {
-    plugins_data_root().map(|root| root.join(plugin_id))
-}
-
 /// 插件自身配置文件的读写句柄。
 #[derive(Debug, Clone)]
 pub struct PluginConfigStore {
@@ -28,13 +23,7 @@ pub struct PluginConfigStore {
 }
 
 impl PluginConfigStore {
-    /// 按系统数据目录创建（正式运行用）。
-    pub fn for_plugin(plugin_id: &str, config_file: &str) -> Result<Self, String> {
-        let dir = plugin_data_dir(plugin_id).ok_or_else(|| "无法定位系统配置目录".to_string())?;
-        Ok(Self::at(plugin_id, dir.join(config_file)))
-    }
-
-    /// 指定完整路径创建（测试与特殊场景用）。
+    /// 指定完整路径创建（管理器按 `plugins_data_root()/<id>/<config_file>` 拼好后传入）。
     pub fn at(plugin_id: &str, file: PathBuf) -> Self {
         Self {
             plugin_id: plugin_id.to_string(),
@@ -42,10 +31,12 @@ impl PluginConfigStore {
         }
     }
 
+    #[cfg(test)]
     pub fn plugin_id(&self) -> &str {
         &self.plugin_id
     }
 
+    #[cfg(test)]
     pub fn file(&self) -> &Path {
         &self.file
     }
@@ -115,14 +106,6 @@ impl PluginConfigStore {
         }
         crate::storage::atomic_write(&self.file, &bytes)
             .map_err(|e| format!("写入插件配置失败：{e}"))
-    }
-
-    /// 确保配置目录存在（首次保存前/打开目录时用）。
-    pub fn ensure_dir(&self) -> std::io::Result<()> {
-        if let Some(dir) = self.dir() {
-            std::fs::create_dir_all(dir)?;
-        }
-        Ok(())
     }
 }
 
@@ -216,11 +199,11 @@ mod tests {
     }
 
     #[test]
-    fn ensure_dir_creates_parent() {
+    fn save_creates_parent_directory() {
         let dir = temp_dir("ensure");
         let store = PluginConfigStore::at("demo", dir.join("deep").join("config.json"));
-        store.ensure_dir().unwrap();
-        assert!(dir.join("deep").is_dir());
+        store.save(&serde_json::json!({"ok": true})).unwrap();
+        assert!(dir.join("deep").join("config.json").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

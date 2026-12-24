@@ -4,7 +4,9 @@
 //! 立即报错，不继续往内存里攒数据 —— 损坏或恶意插件不能靠一行超长 JSON 把主程序撑爆。
 //! 读取用 `BufRead::fill_buf` 手工扫描换行，而不是 `read_line`（后者没有上限）。
 
-use std::io::{self, BufRead, Write};
+#[cfg(test)]
+use std::io::Write;
+use std::io::{self, BufRead};
 
 /// 读一帧时可能出现的错误。
 #[derive(Debug)]
@@ -62,7 +64,9 @@ pub fn read_frame<R: BufRead>(reader: &mut R, max: usize) -> Result<Option<Vec<u
     }
 }
 
-/// 写一帧（自动补 `\n` 并 flush），并检查大小上限。
+/// 写一帧（自动补换行并 flush），并检查大小上限。
+/// 目前生产路径直接走 `Shared::write_line`（一次加锁写完），这是对应的测试/工具版本。
+#[cfg(test)]
 pub fn write_frame<W: Write>(writer: &mut W, payload: &[u8], max: usize) -> io::Result<()> {
     if payload.len() + 1 > max {
         return Err(io::Error::new(

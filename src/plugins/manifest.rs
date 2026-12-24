@@ -80,6 +80,7 @@ impl PluginManifest {
         path
     }
 
+    #[cfg(test)]
     pub fn idle_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.idle_timeout_secs)
     }
