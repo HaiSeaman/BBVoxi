@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 
 use super::protocol::{
     ALL_CAPABILITIES, ALL_EVENTS, ALL_PERMISSIONS, DEFAULT_IDLE_TIMEOUT_SECS,
-    MAX_IDLE_TIMEOUT_SECS, MAX_MANIFEST_BYTES, MIN_IDLE_TIMEOUT_SECS, PERM_READ_INPUT_TEXT,
-    PERM_RECEIVE_EVENTS, PERM_RETURN_TEXT, PLUGIN_API_VERSION,
+    MAX_IDLE_TIMEOUT_SECS, MAX_MANIFEST_BYTES, MAX_TEXT_TASK_TIMEOUT, MIN_IDLE_TIMEOUT_SECS,
+    PERM_READ_INPUT_TEXT, PERM_RECEIVE_EVENTS, PERM_RETURN_TEXT, PLUGIN_API_VERSION,
+    TEXT_TASK_TIMEOUT,
 };
 
 /// 主程序能加载的最低插件接口版本（主程序升级后继续兼容旧插件）。
@@ -64,6 +65,18 @@ pub struct PluginManifest {
     /// 空闲自动退出时间（秒），缺省 60，范围 1~3600。
     #[serde(default = "default_idle_timeout")]
     pub idle_timeout_secs: u64,
+    /// 识别结果文本处理超时（毫秒，可选）。缺省 1500；允许 1500~15000。
+    ///
+    /// 只有声明了 `text_transform` 能力才生效；需要网络往返的插件（如 AI 翻译）可显式
+    /// 申请更长时限，但不允许超过宿主上限（[`super::protocol::MAX_TEXT_TASK_TIMEOUT`]）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_transform_timeout_ms: Option<u64>,
+    /// 独立设置程序（可选）：插件目录内的 `.exe` 相对路径，校验规则与 `entry` 相同。
+    ///
+    /// 存在时插件管理页会显示「插件设置」按钮，由管理器以脱离 Job 的独立进程拉起；
+    /// 设置程序自己读写用户配置目录（宿主通过环境变量告知路径）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_entry: Option<String>,
 }
 
 fn default_idle_timeout() -> u64 {
@@ -73,11 +86,30 @@ fn default_idle_timeout() -> u64 {
 impl PluginManifest {
     /// 插件入口的完整路径（只在清单已通过校验后使用）。
     pub fn entry_path(&self, plugin_dir: &Path) -> PathBuf {
+        self.relative_path(&self.entry, plugin_dir)
+    }
+
+    /// 设置程序完整路径（未声明 `settings_entry` 或清单尚未校验时返回 None）。
+    pub fn settings_entry_path(&self, plugin_dir: &Path) -> Option<PathBuf> {
+        self.settings_entry
+            .as_deref()
+            .map(|entry| self.relative_path(entry, plugin_dir))
+    }
+
+    fn relative_path(&self, entry: &str, plugin_dir: &Path) -> PathBuf {
         let mut path = plugin_dir.to_path_buf();
-        for seg in self.entry.split(['/', '\\']).filter(|s| !s.is_empty()) {
+        for seg in entry.split(['/', '\\']).filter(|s| !s.is_empty()) {
             path.push(seg);
         }
         path
+    }
+
+    /// 识别结果文本处理的等待时限：未声明按 1.5 秒，声明值超过宿主上限按上限截断。
+    pub fn text_transform_timeout(&self) -> std::time::Duration {
+        let ms = self
+            .text_transform_timeout_ms
+            .unwrap_or(TEXT_TASK_TIMEOUT.as_millis() as u64);
+        std::time::Duration::from_millis(ms).min(MAX_TEXT_TASK_TIMEOUT)
     }
 
     #[cfg(test)]
@@ -137,6 +169,14 @@ pub fn load_manifest(plugin_dir: &Path) -> Result<PluginManifest, String> {
     if !entry_meta.is_file() {
         return Err(format!("入口不是普通文件：{}", manifest.entry));
     }
+    if let Some(settings) = manifest.settings_entry_path(plugin_dir) {
+        let name = manifest.settings_entry.as_deref().unwrap_or("");
+        let meta =
+            std::fs::metadata(&settings).map_err(|_| format!("设置程序文件不存在：{name}"))?;
+        if !meta.is_file() {
+            return Err(format!("设置程序不是普通文件：{name}"));
+        }
+    }
     Ok(manifest)
 }
 
@@ -166,6 +206,18 @@ pub fn validate_manifest(m: &PluginManifest) -> Result<(), String> {
             "idle_timeout_secs={} 超出范围（{MIN_IDLE_TIMEOUT_SECS}~{MAX_IDLE_TIMEOUT_SECS}）",
             m.idle_timeout_secs
         ));
+    }
+    if let Some(ms) = m.text_transform_timeout_ms {
+        let min = TEXT_TASK_TIMEOUT.as_millis() as u64;
+        let max = MAX_TEXT_TASK_TIMEOUT.as_millis() as u64;
+        if !(min..=max).contains(&ms) {
+            return Err(format!(
+                "text_transform_timeout_ms={ms} 超出范围（{min}~{max}）"
+            ));
+        }
+    }
+    if let Some(settings) = &m.settings_entry {
+        validate_entry(settings).map_err(|e| format!("settings_entry 不合法：{e}"))?;
     }
     // 权限一致性：清单自己声明要用的能力必须有对应权限，否则运行时必然被拒
     if !m.events.is_empty() && !m.permissions.iter().any(|p| p == PERM_RECEIVE_EVENTS) {
@@ -653,6 +705,80 @@ mod tests {
         let mut v = valid_json();
         v["future_field"] = json!({"anything": true});
         assert!(parse(v).is_ok(), "未知字段应被忽略以保持向前兼容");
+    }
+
+    #[test]
+    fn text_transform_timeout_defaults_and_range_are_enforced() {
+        // 未声明：旧插件保持 1.5 秒默认超时（兼容）
+        let m = parse(valid_json()).unwrap();
+        assert_eq!(m.text_transform_timeout_ms, None);
+        assert_eq!(
+            m.text_transform_timeout().as_millis(),
+            TEXT_TASK_TIMEOUT.as_millis()
+        );
+        // 合法范围：1500 ~ 15000
+        for good in [1500u64, 5000, 8000, 15000] {
+            let mut v = valid_json();
+            v["text_transform_timeout_ms"] = json!(good);
+            let m = parse(v).unwrap();
+            assert_eq!(m.text_transform_timeout().as_millis(), good as u128);
+        }
+        // 超出范围/非法类型被拒
+        for bad in [0u64, 1499, 15001, 60000] {
+            let mut v = valid_json();
+            v["text_transform_timeout_ms"] = json!(bad);
+            assert!(parse(v).is_err(), "{bad} 应被拒绝");
+        }
+        let mut v = valid_json();
+        v["text_transform_timeout_ms"] = json!("8000");
+        assert!(parse(v).is_err());
+        // 即使绕过校验强行构造，取值也会被上限截断
+        let mut m = parse(valid_json()).unwrap();
+        m.text_transform_timeout_ms = Some(999_999);
+        assert_eq!(m.text_transform_timeout(), MAX_TEXT_TASK_TIMEOUT);
+    }
+
+    #[test]
+    fn settings_entry_is_validated_and_must_exist() {
+        // 合法相对 exe
+        let mut v = valid_json();
+        v["settings_entry"] = json!("settings.exe");
+        let m = parse(v.clone()).unwrap();
+        assert_eq!(m.settings_entry.as_deref(), Some("settings.exe"));
+        assert_eq!(
+            m.settings_entry_path(Path::new("D:\\BBVoxi\\plugins\\hello-plugin")),
+            Some(PathBuf::from(
+                "D:\\BBVoxi\\plugins\\hello-plugin\\settings.exe"
+            ))
+        );
+        // 路径穿越/非 exe/绝对路径被拒（与 entry 同规则）
+        for bad in [
+            "../settings.exe",
+            "C:\\settings.exe",
+            "/settings.exe",
+            "settings.dll",
+            "con.exe",
+            " settings.exe",
+        ] {
+            let mut v = valid_json();
+            v["settings_entry"] = json!(bad);
+            assert!(parse(v).is_err(), "非法 settings_entry「{bad}」应被拒绝");
+        }
+        // 未声明时没有设置程序路径
+        let m = parse(valid_json()).unwrap();
+        assert!(m.settings_entry.is_none());
+        assert_eq!(m.settings_entry_path(Path::new("D:\\x")), None);
+        // load_manifest：设置程序文件不存在时报错；存在时通过
+        let root = TempDir::new("settings-entry");
+        let dir = root.0.join("hello-plugin");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_manifest(&dir, &v);
+        std::fs::write(dir.join("plugin.exe"), b"stub").unwrap();
+        let err = load_manifest(&dir).unwrap_err();
+        assert!(err.contains("设置程序文件不存在"), "{err}");
+        std::fs::write(dir.join("settings.exe"), b"stub").unwrap();
+        let m = load_manifest(&dir).unwrap();
+        assert_eq!(m.settings_entry.as_deref(), Some("settings.exe"));
     }
 
     struct TempDir(PathBuf);

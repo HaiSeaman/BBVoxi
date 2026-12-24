@@ -77,6 +77,8 @@ fn main() {
     let mut own_seq: u64 = 1;
     let mut received_events: Vec<String> = Vec::new();
     let mut hello_capabilities: Vec<String> = vec![];
+    // 握手时宿主给的配置快照：测试可用 `test_text_delay_ms` 模拟耗时型文本处理
+    let mut text_delay_ms: u64 = 0;
 
     loop {
         match line_rx.recv_timeout(Duration::from_millis(20)) {
@@ -152,6 +154,10 @@ fn main() {
                             .unwrap_or_default();
                         // 测试开关：由宿主在 hello 的 config 里传入（只给自动化测试用）
                         let test_cfg = msg.get("data").and_then(|d| d.get("config"));
+                        text_delay_ms = test_cfg
+                            .and_then(|c| c.get("test_text_delay_ms"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
                         if test_cfg
                             .and_then(|c| c.get("test_hang_hello"))
                             .and_then(Value::as_bool)
@@ -265,9 +271,15 @@ fn main() {
                                 &mode,
                                 &payload,
                             ),
-                            "text_transform" => {
-                                handle_text(&mut out, &send, &mut active, &id, &mode, &payload)
-                            }
+                            "text_transform" => handle_text(
+                                &mut out,
+                                &send,
+                                &mut active,
+                                &id,
+                                &mode,
+                                &payload,
+                                text_delay_ms,
+                            ),
                             _ => {
                                 send(
                                     &mut out,
@@ -467,6 +479,7 @@ fn handle_echo(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_text(
     out: &mut io::StdoutLock<'_>,
     send: &impl Fn(&mut io::StdoutLock<'_>, &Value) -> bool,
@@ -474,9 +487,18 @@ fn handle_text(
     id: &str,
     mode: &str,
     payload: &Value,
+    delay_ms: u64,
 ) {
     let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
     match mode {
+        "" if delay_ms > 0 => {
+            // 配置里指定了延迟：模拟需要长时间等待的文本处理（在线翻译等）
+            active.push(Active::Slow {
+                id: id.to_string(),
+                at: Instant::now() + Duration::from_millis(delay_ms),
+                data: json!({"text": text.to_uppercase()}),
+            });
+        }
         "" | "upper" => {
             send(
                 out,

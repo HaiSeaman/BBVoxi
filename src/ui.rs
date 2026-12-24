@@ -2634,6 +2634,7 @@ impl SettingsApp {
             Uninstall(String),
             OpenConfigDir(String),
             Health(String),
+            OpenSettings(String),
         }
         // 回收已自行退出的插件实例（崩溃/被外部结束）并同步空转为「空闲」；
         // 纯内存状态检查，不启动/不发送任何东西。
@@ -2726,13 +2727,14 @@ impl SettingsApp {
                                 if !info.description.is_empty() {
                                     wrap_label(ui, small(&info.description).color(p.muted));
                                 }
-                                // 元信息：ID / 作者 / 接口版本 / 空闲超时
+                                // 元信息：ID / 作者 / 接口版本 / 空闲超时 / 文本处理等待上限
                                 let meta = format!(
-                                    "ID：{} ｜ 作者：{} ｜ 接口版本：{} ｜ 空闲退出：{} 秒",
+                                    "ID：{} ｜ 作者：{} ｜ 接口版本：{} ｜ 空闲退出：{} 秒 ｜ 文本处理等待：{:.1} 秒",
                                     info.id,
                                     if info.author.is_empty() { "—" } else { &info.author },
                                     info.api_version.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
                                     info.idle_timeout_secs,
+                                    info.text_transform_timeout_ms as f64 / 1000.0,
                                 );
                                 wrap_label(ui, small(meta).color(p.muted));
                                 // 能力与事件
@@ -2827,6 +2829,11 @@ impl SettingsApp {
                                     {
                                         action = Some(PluginsAction::Health(info.id.clone()));
                                     }
+                                    if info.has_settings
+                                        && secondary_button(ui, p, "插件设置", 80.0, FORM_CTRL_H).clicked()
+                                    {
+                                        action = Some(PluginsAction::OpenSettings(info.id.clone()));
+                                    }
                                     if secondary_button(ui, p, "打开配置目录", 96.0, FORM_CTRL_H).clicked() {
                                         action = Some(PluginsAction::OpenConfigDir(info.id.clone()));
                                     }
@@ -2915,6 +2922,19 @@ impl SettingsApp {
                 }
                 None => self.set_status(false, "该插件没有可用的配置目录"),
             },
+            Some(PluginsAction::OpenSettings(id)) => match self.plugins.launch_settings(&id) {
+                Ok(_pid) => {
+                    let msg = format!(
+                        "已打开插件 {id} 的设置窗口（设置窗口独立运行，关闭它不会退出主程序）"
+                    );
+                    self.plugin_notice = Some(msg.clone());
+                    self.set_status(true, msg);
+                }
+                Err(e) => {
+                    self.plugin_notice = Some(format!("打开插件设置失败：{e}"));
+                    self.set_status(false, format!("打开插件设置失败：{e}"));
+                }
+            },
             Some(PluginsAction::Uninstall(id)) => {
                 self.plugin_uninstall_confirm = Some((id, false));
             }
@@ -2963,6 +2983,18 @@ impl SettingsApp {
                     small("启用后插件处于「可用」状态，不会立即启动进程；只有你手动启动/调用或触发它订阅的事件时才会启动独立子进程。卸载/禁用会释放进程；独立进程只是故障隔离，不是操作系统级安全沙箱。")
                         .color(p.muted),
                 );
+                if let Some(ms) = info.as_ref().map(|i| i.text_transform_timeout_ms) {
+                    if text_capable {
+                        ui.add_space(4.0);
+                        ui.label(
+                            small(format!(
+                                "识别结果处理最长等待 {:.1} 秒（由插件清单声明，超过宿主上限按上限处理）：期间可按 Esc 取消，失败或超时会保留原始识别文字。",
+                                ms as f64 / 1000.0
+                            ))
+                            .color(p.muted),
+                        );
+                    }
+                }
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     if ghost_button(ui, p, "取消").clicked() {
@@ -13061,6 +13093,80 @@ mod layout {
             "点击「处理识别结果」后应开启文本处理（仅影响最终文本，默认关闭）"
         );
         mgr.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 声明了 `settings_entry` 的插件显示「插件设置」按钮；未声明的插件不显示该按钮。
+    #[test]
+    fn plugins_page_shows_settings_button_only_when_manifest_declares_it() {
+        use crate::plugins::test_support::{
+            example_plugin_exe, install_example_plugin, test_plugin_dir,
+        };
+        fn render_plugins_tab(mgr: &crate::plugins::PluginManager, w: f32) -> Snapshot {
+            let ctx = egui::Context::default();
+            crate::setup_cjk_font(&ctx);
+            setup_style(&ctx);
+            ctx.set_theme(egui::ThemePreference::Light);
+            let shared_cfg = Arc::new(Mutex::new(Config::default()));
+            let shared = Arc::new(Shared::new(ctx.clone()));
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
+            let mut app = SettingsApp::new(
+                Config::default(),
+                shared_cfg,
+                shared,
+                tx,
+                Arc::new(AtomicBool::new(false)),
+                ClipboardSync::for_tests(),
+                WebdavService::for_tests(),
+                mgr.clone(),
+            );
+            app.tab = Tab::Plugins;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, 1600.0))),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| app.ui(ui));
+            let mut snap = Snapshot {
+                w,
+                h: 1600.0,
+                texts: Vec::new(),
+                rects: Vec::new(),
+            };
+            for clipped in &output.shapes {
+                walk(&clipped.shape, &mut snap);
+            }
+            snap
+        }
+        let root = test_plugin_dir("ui-plugin-settings");
+        let _ = std::fs::remove_dir_all(&root);
+        let program = root.join("program");
+        let data = root.join("data");
+        std::fs::create_dir_all(&program).unwrap();
+        let dir = install_example_plugin(&program, "demo-plugin");
+        let mgr = crate::plugins::PluginManager::new(program, Some(data));
+        // 未声明 settings_entry：不显示「插件设置」
+        let snap = render_plugins_tab(&mgr, 580.0);
+        assert!(
+            snap.text_y("插件设置").is_none(),
+            "未声明 settings_entry 的插件不应显示「插件设置」按钮"
+        );
+        // 声明 settings_entry 并放一个设置程序文件：显示按钮且不撑破窄窗口
+        std::fs::copy(example_plugin_exe().unwrap(), dir.join("settings.exe")).unwrap();
+        let mut m: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("plugin.json")).unwrap())
+                .unwrap();
+        m["settings_entry"] = serde_json::json!("settings.exe");
+        std::fs::write(dir.join("plugin.json"), m.to_string()).unwrap();
+        mgr.refresh();
+        for w in [580.0f32, 520.0] {
+            let snap = render_plugins_tab(&mgr, w);
+            assert!(
+                snap.text_y("插件设置").is_some(),
+                "{w} 宽应显示「插件设置」按钮"
+            );
+            let widest = snap.rects.iter().map(|r| r.w).fold(0.0f32, f32::max);
+            assert!(widest <= w + 0.5, "{w} 宽有 {widest:.1} 宽的控件撑破窗口");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

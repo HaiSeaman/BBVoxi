@@ -29,11 +29,14 @@ use super::protocol::{
     ERR_CONFIG_INVALID, ERR_CONFIG_TOO_LARGE, ERR_PERMISSION_DENIED, ERR_PROTOCOL_ERROR,
     ERR_UNSUPPORTED_KIND, HANDSHAKE_TIMEOUT, HEALTH_TIMEOUT, KIND_CANCEL, KIND_CONFIG_GET,
     KIND_CONFIG_SET, KIND_EVENT, KIND_HEALTH, KIND_HELLO, KIND_SHUTDOWN, KIND_TASK,
-    MAX_CONCURRENT_TASKS, MAX_MESSAGE_BYTES, PERM_OWN_CONFIG, PERM_READ_INPUT_TEXT,
-    PERM_RETURN_TEXT, PLUGIN_API_VERSION, SHUTDOWN_TIMEOUT, TEXT_TASK_TIMEOUT,
+    MAX_CONCURRENT_TASKS, MAX_MESSAGE_BYTES, MAX_TEXT_TASK_TIMEOUT, PERM_OWN_CONFIG,
+    PERM_READ_INPUT_TEXT, PERM_RETURN_TEXT, PLUGIN_API_VERSION, SHUTDOWN_TIMEOUT,
 };
 #[cfg(test)]
-use super::protocol::{CAP_ECHO, ERR_CANCELLED, ERR_TIMEOUT, ERR_UNAVAILABLE};
+use super::protocol::{CAP_ECHO, ERR_CANCELLED, ERR_TIMEOUT, ERR_UNAVAILABLE, TEXT_TASK_TIMEOUT};
+
+/// 带取消检查的等待切片：每片最多阻塞这么久就检查一次取消标记（仅在有取消标记时）。
+const CANCEL_POLL_SLICE: Duration = Duration::from_millis(20);
 
 /// 一次调用失败的明确分类（对应协议里的 7 种响应状态中被宿主侧识别的部分）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,11 +326,38 @@ impl RunningPlugin {
 
     /// 发请求并等待响应。超时由调用线程自己判定（无后台定时器）。
     pub fn request(&self, req: Request, timeout: Duration) -> Result<Response, TaskError> {
+        self.request_maybe_cancelable(req, timeout, None)
+    }
+
+    /// 同 [`Self::request`]，但额外支持由调用方通过取消标记中途放弃等待：
+    /// 一旦 `cancel` 变为 true，立刻向插件补发 `cancel` 请求并返回 [`TaskError::Cancelled`]。
+    ///
+    /// 没有任何轮询线程或定时器：只在调用方自己的等待循环里用 `recv_timeout` 分片等待
+    /// （每片 20ms），拿不到结果且标记已置位就立刻退出。
+    pub fn request_cancelable(
+        &self,
+        req: Request,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<Response, TaskError> {
+        self.request_maybe_cancelable(req, timeout, Some(cancel))
+    }
+
+    fn request_maybe_cancelable(
+        &self,
+        req: Request,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Response, TaskError> {
         if !self.is_alive() {
             return Err(TaskError::Unavailable(
                 self.last_error()
                     .unwrap_or_else(|| "插件未在运行或已异常退出".into()),
             ));
+        }
+        // 已取消：不占用名额、不向插件发送任何内容
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(TaskError::Cancelled);
         }
         // 并发上限：CAS 占名额，占不到直接拒绝（不排队、不无限缓冲）
         let mut cur = self.in_flight.load(Ordering::Acquire);
@@ -349,24 +379,33 @@ impl RunningPlugin {
             }
         }
         self.touch();
-        let result = self.request_inner(&req, timeout);
+        let result = self.request_inner(&req, timeout, cancel);
         self.in_flight.fetch_sub(1, Ordering::AcqRel);
-        if matches!(result, Err(TaskError::Timeout)) {
-            // 超时：让插件停掉对应任务（尽力而为；不等它的响应）
-            let cancel = Request::new(
-                KIND_CANCEL,
-                serde_json::to_value(CancelData {
-                    target_id: req.id.clone(),
-                })
-                .unwrap_or(Value::Null),
-                Duration::from_secs(1),
-            );
-            let _ = self.shared.write_line(&cancel);
+        // 取消/超时：让插件停掉对应任务（尽力而为；不等它的响应）
+        if let Err(TaskError::Cancelled | TaskError::Timeout) = &result {
+            self.send_cancel(&req.id);
         }
         result
     }
 
-    fn request_inner(&self, req: &Request, timeout: Duration) -> Result<Response, TaskError> {
+    fn send_cancel(&self, target_id: &str) {
+        let cancel = Request::new(
+            KIND_CANCEL,
+            serde_json::to_value(CancelData {
+                target_id: target_id.to_string(),
+            })
+            .unwrap_or(Value::Null),
+            Duration::from_secs(1),
+        );
+        let _ = self.shared.write_line(&cancel);
+    }
+
+    fn request_inner(
+        &self,
+        req: &Request,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Response, TaskError> {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.shared
             .pending
@@ -381,12 +420,34 @@ impl RunningPlugin {
                 "插件进程已退出或已关闭".into()
             }));
         }
-        match rx.recv_timeout(timeout) {
-            Ok(result) => result,
-            Err(_) => {
-                // 超时：把在途登记撤掉（迟到的响应会被读线程忽略）
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(flag) = cancel {
+                if flag.load(Ordering::Acquire) {
+                    self.shared.remove_pending(&req.id);
+                    return Err(TaskError::Cancelled);
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 self.shared.remove_pending(&req.id);
-                Err(TaskError::Timeout)
+                return Err(if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    TaskError::Cancelled
+                } else {
+                    TaskError::Timeout
+                });
+            }
+            let slice = match cancel {
+                Some(_) => remaining.min(CANCEL_POLL_SLICE),
+                None => remaining,
+            };
+            match rx.recv_timeout(slice) {
+                Ok(result) => return result,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    self.shared.remove_pending(&req.id);
+                    return Err(TaskError::Unavailable("插件响应通道已关闭".into()));
+                }
             }
         }
     }
@@ -427,6 +488,16 @@ impl RunningPlugin {
         payload: Value,
         timeout: Duration,
     ) -> Result<Value, TaskError> {
+        self.call_capability_maybe_cancelable(capability, payload, timeout, None)
+    }
+
+    fn call_capability_maybe_cancelable(
+        &self,
+        capability: &str,
+        payload: Value,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Value, TaskError> {
         if !self.has_capability(capability) {
             return Err(TaskError::Failed {
                 code: ERR_UNSUPPORTED_KIND.into(),
@@ -438,7 +509,10 @@ impl RunningPlugin {
         }
         let data = serde_json::json!({"capability": capability, "payload": payload});
         let req = Request::new(KIND_TASK, data, timeout);
-        let resp = self.request(req, timeout)?;
+        let resp = match cancel {
+            Some(flag) => self.request_cancelable(req, timeout, flag)?,
+            None => self.request(req, timeout)?,
+        };
         Ok(resp.data)
     }
 
@@ -468,12 +542,34 @@ impl RunningPlugin {
         self.transform_text_with_timeout(text, mode, TEXT_TASK_TIMEOUT)
     }
 
-    /// 同 [`Self::transform_text`]，但由调用方指定超时（管理器按总时限分配剩余时间）。
+    /// 同 [`Self::transform_text`]，但由调用方指定超时（不超过宿主上限 15 秒）。
     pub fn transform_text_with_timeout(
         &self,
         text: &str,
         mode: &str,
         timeout: Duration,
+    ) -> Result<String, TaskError> {
+        self.transform_text_maybe_cancelable(text, mode, timeout, None)
+    }
+
+    /// 带取消标记的文本处理：取消标记一旦置位，等待立刻结束并向插件补发取消通知；
+    /// 迟到的结果不会返回给调用方（不会出现过期译文覆盖/取消后仍输出）。
+    pub fn transform_text_cancelable(
+        &self,
+        text: &str,
+        mode: &str,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<String, TaskError> {
+        self.transform_text_maybe_cancelable(text, mode, timeout, Some(cancel))
+    }
+
+    fn transform_text_maybe_cancelable(
+        &self,
+        text: &str,
+        mode: &str,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
     ) -> Result<String, TaskError> {
         self.check_text_permissions()?;
         if !self.has_capability(CAP_TEXT_TRANSFORM) {
@@ -488,9 +584,11 @@ impl RunningPlugin {
                 message: e,
             });
         }
-        let timeout = timeout.min(TEXT_TASK_TIMEOUT);
+        // 旧插件未声明超时按默认 1.5 秒；任意调用方都不能把等待拖过宿主上限
+        let timeout = timeout.min(MAX_TEXT_TASK_TIMEOUT);
         let payload = serde_json::json!({"text": text, "mode": mode});
-        let data = self.call_capability(CAP_TEXT_TRANSFORM, payload, timeout)?;
+        let data =
+            self.call_capability_maybe_cancelable(CAP_TEXT_TRANSFORM, payload, timeout, cancel)?;
         let out: TextTransformOutput = serde_json::from_value(data)
             .map_err(|e| TaskError::ProtocolError(format!("插件返回的文本处理结果不合法：{e}")))?;
         if let Err(e) = super::protocol::validate_text_limit(&out.text) {
@@ -851,7 +949,7 @@ mod tests {
     fn timeout_and_cancel_report_correct_status() {
         let (dir, manifest, store) = setup("timeout");
         let rp = launch(&dir, &manifest, &store, Value::Null);
-        // 超过 1500ms 的文本处理：超时并尽量通知插件取消
+        // 旧插件（未声明超时）的文本处理默认仍按 1.5 秒超时，并尽量通知插件取消
         let started = Instant::now();
         let err = rp.transform_text("hello", "hang").unwrap_err();
         assert_eq!(err.status(), ResponseStatus::Timeout, "{err:?}");
@@ -969,6 +1067,84 @@ mod tests {
         .err()
         .unwrap();
         assert!(err.contains("未声明的能力"), "{err}");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn cancelable_request_stops_waiting_and_notifies_plugin() {
+        let (dir, manifest, store) = setup("cancel-flag");
+        let rp = launch(&dir, &manifest, &store, Value::Null);
+        let cancel = Arc::new(AtomicBool::new(false));
+        // 用一个 5 秒才会返回的慢任务模拟"正在进行中的远程调用"
+        let req = Request::new(
+            KIND_TASK,
+            json!({"capability": "echo", "payload": {"mode": "slow", "ms": 5000, "value": 1}}),
+            Duration::from_secs(5),
+        );
+        let started = Instant::now();
+        let setter = {
+            let cancel = Arc::clone(&cancel);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(80));
+                cancel.store(true, Ordering::Release);
+            })
+        };
+        let err = rp
+            .request_cancelable(req, Duration::from_secs(5), &cancel)
+            .unwrap_err();
+        setter.join().unwrap();
+        assert_eq!(err, TaskError::Cancelled);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "取消后必须立刻返回，不能等慢任务跑完：{:?}",
+            started.elapsed()
+        );
+        // 在途计数归零，插件仍然可用（迟到的结果已被丢弃，不会污染后续调用）
+        assert_eq!(rp.in_flight(), 0);
+        rp.health().expect("取消后插件仍应健康");
+        // 已经置位的取消标记：下一次调用立即取消，不占用名额也不再发给插件
+        let req = Request::new(
+            KIND_TASK,
+            json!({"capability": "echo", "payload": {"mode": "echo"}}),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            rp.request_cancelable(req, Duration::from_secs(1), &cancel)
+                .unwrap_err(),
+            TaskError::Cancelled
+        );
+        // 未取消的普通调用照常成功（前一个慢任务迟到的结果不会串到本次请求）
+        assert_eq!(rp.transform_text("ok", "upper").unwrap(), "OK");
+        rp.stop();
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn text_transform_timeout_above_default_is_allowed_up_to_host_cap() {
+        let (dir, manifest, store) = setup("slow-text");
+        let rp = launch(&dir, &manifest, &store, Value::Null);
+        // 声明的超时 > 1.5 秒：宿主不再截成 1.5 秒（这里让插件 1.7 秒后才返回文本）
+        let out = rp
+            .call_capability(
+                CAP_TEXT_TRANSFORM,
+                json!({"text": "hi", "mode": "slow", "ms": 1700}),
+                Duration::from_millis(4000),
+            )
+            .unwrap();
+        assert_eq!(out["text"], "SLOW:hi");
+        // 显式传超过宿主上限的超时会被截到上限（15 秒），不会无限等待
+        let started = Instant::now();
+        let err = rp
+            .transform_text_with_timeout("hello", "hang", Duration::from_secs(60))
+            .unwrap_err();
+        assert_eq!(err.status(), ResponseStatus::Timeout);
+        assert!(
+            started.elapsed() >= MAX_TEXT_TASK_TIMEOUT
+                && started.elapsed() < MAX_TEXT_TASK_TIMEOUT + Duration::from_secs(3),
+            "等待时间必须被宿主上限截断：{:?}",
+            started.elapsed()
+        );
+        rp.stop();
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 

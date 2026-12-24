@@ -36,7 +36,7 @@ impl PluginConfigStore {
         &self.plugin_id
     }
 
-    #[cfg(test)]
+    /// 配置文件完整路径（宿主拉起插件设置程序时通过环境变量传给插件）。
     pub fn file(&self) -> &Path {
         &self.file
     }

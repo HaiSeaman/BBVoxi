@@ -102,6 +102,10 @@ pub struct PluginInfo {
     pub pid: Option<u32>,
     pub in_flight: u64,
     pub idle_timeout_secs: u64,
+    /// 清单声明了独立设置程序（`settings_entry`）时为 true，界面显示「插件设置」按钮
+    pub has_settings: bool,
+    /// 该插件声明的识别结果文本处理超时（毫秒）；未声明为默认 1500
+    pub text_transform_timeout_ms: u64,
 }
 
 /// 持久化的单个插件状态。
@@ -177,6 +181,10 @@ impl Entry {
             pid,
             in_flight,
             idle_timeout_secs,
+            has_settings: m.is_some_and(|m| m.settings_entry.is_some()),
+            text_transform_timeout_ms: m
+                .map(|m| m.text_transform_timeout().as_millis() as u64)
+                .unwrap_or(TEXT_TASK_TIMEOUT.as_millis() as u64),
         }
     }
 }
@@ -800,32 +808,62 @@ impl PluginManager {
     /// 识别结果文本处理入口：**只**对用户明确开启文本处理的插件生效。
     ///
     /// - 没有任何已开启文本处理的插件时直接返回 None（零锁零分配）；
-    /// - 按插件 ID 顺序依次处理，总耗时不超过 `TEXT_TASK_TIMEOUT`；
+    /// - 按插件 ID 顺序依次处理，总耗时不超过各插件声明超时之和（未声明按 1.5 秒）；
     /// - 任意一步失败/超时/返回非法数据：该步跳过，保留上一步的文本（原始结果不丢）；
     /// - 返回 `Some((text, plugins))` 表示至少有一个插件成功处理过。
+    ///
+    /// 供调用方不需要取消能力的场景使用（会话钩子走 [`Self::transform_text_cancelable`]）。
+    #[allow(dead_code)]
     pub fn transform_text(&self, text: &str) -> Option<(String, Vec<String>)> {
-        if !self.has_text_transform() {
-            return None;
+        match self.transform_text_cancelable(text, None) {
+            TransformOutcome::Transformed { text, plugins } => Some((text, plugins)),
+            TransformOutcome::Cancelled | TransformOutcome::KeepOriginal => None,
         }
-        let targets = {
+    }
+
+    /// 识别结果文本处理（带取消标记与明确结果分类）。
+    ///
+    /// 取消标记一旦置位：立刻停止后续插件、等待在途调用提前返回 [`TransformOutcome::Cancelled`]，
+    /// 绝不再返回处理后的文本（避免"用户已取消却仍输出译文"）。
+    pub fn transform_text_cancelable(
+        &self,
+        text: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> TransformOutcome {
+        if !self.has_text_transform() {
+            return TransformOutcome::KeepOriginal;
+        }
+        let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+        let targets: Vec<(String, Duration)> = {
             let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
             entries
                 .iter()
                 .filter(|e| entry_handles_text(e))
-                .map(|e| e.id.clone())
-                .collect::<Vec<_>>()
+                .map(|e| {
+                    let timeout = e
+                        .manifest
+                        .as_ref()
+                        .map(|m| m.text_transform_timeout())
+                        .unwrap_or(TEXT_TASK_TIMEOUT);
+                    (e.id.clone(), timeout)
+                })
+                .collect()
         };
         if targets.is_empty() {
-            return None;
+            return TransformOutcome::KeepOriginal;
         }
         // 输入超上限就不送插件（避免大文本跨进程）
         if validate_text_limit(text).is_err() {
-            return None;
+            return TransformOutcome::KeepOriginal;
         }
-        let deadline = Instant::now() + TEXT_TASK_TIMEOUT;
+        let total: Duration = targets.iter().map(|(_, t)| *t).sum();
+        let deadline = Instant::now() + total;
         let mut current = text.to_string();
         let mut applied: Vec<String> = Vec::new();
-        for id in targets {
+        for (id, declared) in targets {
+            if cancelled() {
+                return TransformOutcome::Cancelled;
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
@@ -838,10 +876,17 @@ impl PluginManager {
                 }
             };
             self.mark_running(&id);
-            match call_transform_with_deadline(&rp, &current, remaining) {
+            match call_transform_with_deadline(&rp, &current, remaining.min(declared), cancel) {
                 Ok(out) => {
+                    if cancelled() {
+                        return TransformOutcome::Cancelled;
+                    }
                     current = out;
                     applied.push(id.clone());
+                }
+                Err(TaskError::Cancelled) => {
+                    self.sync_state_after_call(&id);
+                    return TransformOutcome::Cancelled;
                 }
                 Err(e) => {
                     crate::log::log(format!(
@@ -853,11 +898,31 @@ impl PluginManager {
             }
             self.sync_state_after_call(&id);
         }
-        if applied.is_empty() {
-            None
-        } else {
-            Some((current, applied))
+        if cancelled() {
+            return TransformOutcome::Cancelled;
         }
+        if applied.is_empty() {
+            TransformOutcome::KeepOriginal
+        } else {
+            TransformOutcome::Transformed {
+                text: current,
+                plugins: applied,
+            }
+        }
+    }
+
+    /// 文本处理钩子需要等待的上限：已启用并开启文本处理的插件各自声明超时之和，
+    /// 没有任何可处理插件时返回 0（会话钩子据此决定等待上限，不再写死 1.9 秒）。
+    pub fn text_transform_max_wait(&self) -> Duration {
+        if !self.has_text_transform() {
+            return Duration::ZERO;
+        }
+        let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries
+            .iter()
+            .filter(|e| entry_handles_text(e))
+            .filter_map(|e| e.manifest.as_ref().map(|m| m.text_transform_timeout()))
+            .sum()
     }
 
     /// 关闭管理器：停止全部运行中的插件、唤醒并结束调度线程（幂等）。
@@ -1171,6 +1236,75 @@ impl PluginManager {
             .and_then(|s| s.dir().map(|p| p.to_path_buf()))
     }
 
+    /// 拉起插件的独立设置程序（清单 `settings_entry`）。
+    ///
+    /// - 不放进 Job Object、不等待退出：设置窗口由插件自己管理，关闭设置窗口不影响主程序，
+    ///   主程序退出也不会带走已经打开的设置窗口（文档已说明）；
+    /// - 通过环境变量告知插件身份与用户配置路径（`BBVOXI_PLUGIN_ID` / `BBVOXI_PLUGIN_CONFIG` /
+    ///   `BBVOXI_PLUGIN_DATA_DIR`），设置程序自己负责单实例与原子保存；
+    /// - 返回值是设置进程 PID；重复点击是否复用已有窗口由插件设置程序自己的单实例机制决定。
+    pub fn launch_settings(&self, id: &str) -> Result<u32, String> {
+        let (manifest, dir, config_file, data_dir) = {
+            let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = entries
+                .iter()
+                .find(|e| e.id == id)
+                .ok_or_else(|| format!("插件不存在：{id}"))?;
+            if !entry.compatible {
+                return Err(entry
+                    .load_error
+                    .clone()
+                    .unwrap_or_else(|| "插件不兼容或清单无法加载".into()));
+            }
+            let manifest = entry
+                .manifest
+                .clone()
+                .ok_or_else(|| "插件清单缺失".to_string())?;
+            if manifest.settings_entry.is_none() {
+                return Err("该插件没有提供设置界面".into());
+            }
+            let store = entry
+                .store
+                .as_ref()
+                .ok_or_else(|| "插件配置存储不可用（缺少数据目录）".to_string())?;
+            (
+                manifest,
+                entry.dir.clone(),
+                store.file().to_path_buf(),
+                store.dir().map(|p| p.to_path_buf()).unwrap_or_default(),
+            )
+        };
+        let exe = manifest
+            .settings_entry_path(&dir)
+            .ok_or_else(|| "该插件没有提供设置界面".to_string())?;
+        if !exe.is_file() {
+            return Err(format!("设置程序不存在：{}", exe.display()));
+        }
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.current_dir(&dir)
+            .env("BBVOXI_PLUGIN_ID", &manifest.id)
+            .env("BBVOXI_PLUGIN_CONFIG", &config_file)
+            .env("BBVOXI_PLUGIN_DATA_DIR", &data_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+            cmd.creation_flags(CREATE_NO_WINDOW.0);
+        }
+        let child = cmd.spawn().map_err(|e| {
+            crate::log::log(format!("插件 {} 设置程序启动失败：{e}", manifest.id));
+            format!("启动设置程序失败：{e}")
+        })?;
+        let pid = child.id();
+        crate::log::log(format!("插件 {} 设置程序已启动（pid={pid}）", manifest.id));
+        // 不等待子进程退出：句柄随 drop 关闭，设置窗口继续独立运行
+        drop(child);
+        Ok(pid)
+    }
+
     /// 读取某个插件的配置（框架对外能力：界面展示/测试/宿主预填配置用）。
     #[allow(dead_code)]
     pub fn read_config(&self, id: &str) -> Value {
@@ -1201,6 +1335,17 @@ impl PluginManager {
 pub struct RemoveSummary {
     pub id: String,
     pub data_kept: bool,
+}
+
+/// 识别结果文本处理的结果分类。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransformOutcome {
+    /// 至少一个插件成功处理（文本已更新）
+    Transformed { text: String, plugins: Vec<String> },
+    /// 用户取消（结果作废，绝不输出）
+    Cancelled,
+    /// 没有任何插件处理成功/失败/超时：调用方保留原文
+    KeepOriginal,
 }
 
 impl Drop for Inner {
@@ -1250,14 +1395,17 @@ fn entry_handles_text(entry: &Entry) -> bool {
 fn call_transform_with_deadline(
     rp: &RunningPlugin,
     text: &str,
-    remaining: Duration,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
 ) -> Result<String, TaskError> {
-    let timeout = remaining.min(TEXT_TASK_TIMEOUT);
     if timeout.is_zero() {
         return Err(TaskError::Timeout);
     }
     // 直接构造带截止时间的任务请求，复用 RunningPlugin 的权限与输出校验逻辑
-    rp.transform_text_with_timeout(text, "", timeout)
+    match cancel {
+        Some(flag) => rp.transform_text_cancelable(text, "", timeout, flag),
+        None => rp.transform_text_with_timeout(text, "", timeout),
+    }
 }
 
 /// 扫描插件程序根目录，返回每个子目录的扫描结果（绝不在扫描时执行任何插件）。
@@ -1942,8 +2090,113 @@ mod tests {
         mgr.shutdown();
     }
 
-    /// 文本处理：默认关闭 → 用户显式开启后才对识别结果生效；失败/非法输出保留原文；
-    /// 关闭开关后不再生效。
+    /// 识别结果文本处理超时的按插件声明等待：旧插件默认 1.5 秒；声明了更长超时的
+    /// 插件必须能等到它自己声明的时限（否则在线翻译类插件永远来不及返回）。
+    #[test]
+    fn text_transform_honors_declared_timeout_and_cancel_discards_stale_result() {
+        let (mgr, _program, _data) = manager("text-timeout");
+        let dir = install_into(&mgr, "slow-plugin");
+        // 清单声明 4 秒超时
+        let manifest_path = dir.join("plugin.json");
+        let mut m: Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        m["text_transform_timeout_ms"] = json!(4000);
+        m["permissions"] = json!(["read_input_text", "return_text", "own_config"]);
+        m["events"] = json!([]);
+        m["capabilities"] = json!(["text_transform"]);
+        std::fs::write(&manifest_path, m.to_string()).unwrap();
+        mgr.refresh();
+        mgr.set_enabled("slow-plugin", true, None).unwrap();
+        mgr.set_text_transform_enabled("slow-plugin", true).unwrap();
+        // 插件握手后延迟 2 秒才返回：旧实现 1.5 秒就超时，现在必须等到结果
+        mgr.write_config("slow-plugin", &json!({"test_text_delay_ms": 2000}))
+            .unwrap();
+        assert_eq!(
+            mgr.get("slow-plugin").unwrap().text_transform_timeout_ms,
+            4000
+        );
+        assert!(
+            mgr.text_transform_max_wait() >= Duration::from_secs(4),
+            "等待上限必须来自清单声明"
+        );
+        let started = Instant::now();
+        let (out, applied) = mgr.transform_text("hello").expect("应等到插件返回译文");
+        assert_eq!(out, "HELLO");
+        assert_eq!(applied, vec!["slow-plugin".to_string()]);
+        assert!(started.elapsed() >= Duration::from_millis(1900));
+        assert!(started.elapsed() < Duration::from_secs(4));
+
+        // 取消：置位取消标记后立刻返回 Cancelled，且不返回任何文本
+        let shared_cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&shared_cancel);
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            flag.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let outcome = mgr.transform_text_cancelable("hello", Some(&shared_cancel));
+        setter.join().unwrap();
+        assert_eq!(outcome, TransformOutcome::Cancelled);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "取消必须立刻生效，不能等插件慢慢返回：{:?}",
+            started.elapsed()
+        );
+        // 取消后延迟到达的结果被丢弃：下一次正常调用返回的是自己的结果
+        let (again, _) = mgr.transform_text("world").unwrap();
+        assert_eq!(again, "WORLD");
+        mgr.shutdown();
+    }
+
+    /// 旧插件（清单未声明文本超时）依然保持 1.5 秒超时行为，不受新字段影响。
+    #[test]
+    fn legacy_plugin_without_declared_timeout_keeps_default_1500ms() {
+        let (mgr, _program, _data) = manager("legacy-timeout");
+        install_into(&mgr, "legacy-plugin");
+        mgr.set_enabled("legacy-plugin", true, None).unwrap();
+        assert_eq!(
+            mgr.get("legacy-plugin").unwrap().text_transform_timeout_ms,
+            1500
+        );
+        assert_eq!(mgr.text_transform_max_wait(), Duration::ZERO);
+        mgr.set_text_transform_enabled("legacy-plugin", true)
+            .unwrap();
+        assert_eq!(mgr.text_transform_max_wait(), TEXT_TASK_TIMEOUT);
+        // 旧插件正常处理，结果不受影响
+        assert_eq!(mgr.transform_text("abc").unwrap().0, "ABC");
+        mgr.shutdown();
+    }
+
+    /// 有 settings_entry 的插件可拉起设置程序；未声明则明确报错、不启动任何进程。
+    #[test]
+    fn launch_settings_spawns_settings_exe_with_env_and_no_settings_errors() {
+        let (mgr, _program, _data) = manager("settings-launch");
+        install_into(&mgr, "demo-plugin");
+        // 未声明 settings_entry：明确报错
+        let err = mgr.launch_settings("demo-plugin").unwrap_err();
+        assert!(err.contains("没有提供设置界面"), "{err}");
+        // 声明 settings_entry 但文件不存在：清单校验失败（不兼容），启动报错
+        let dir = _program.join("demo-plugin");
+        let settings_exe = dir.join("settings.exe");
+        // 用一个真实可执行文件（最小测试插件 exe）充当设置程序：它不读 stdin 会立即退出，
+        // 这里只验证拉起路径、环境变量和 PID 返回，不验证设置窗口内容。
+        let template = example_plugin_exe().unwrap();
+        std::fs::copy(&template, &settings_exe).unwrap();
+        let mut m: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("plugin.json")).unwrap())
+                .unwrap();
+        m["settings_entry"] = json!("settings.exe");
+        std::fs::write(dir.join("plugin.json"), m.to_string()).unwrap();
+        mgr.refresh();
+        assert!(mgr.get("demo-plugin").unwrap().has_settings);
+        let pid = mgr
+            .launch_settings("demo-plugin")
+            .expect("应能拉起设置程序");
+        assert!(pid > 0);
+        // 不存在的插件 ID
+        assert!(mgr.launch_settings("no-such").is_err());
+        mgr.shutdown();
+    }
     #[test]
     fn text_transform_is_opt_in_and_never_loses_original_text() {
         let (mgr, _program, _data) = manager("text");

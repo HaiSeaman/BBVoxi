@@ -44,8 +44,13 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 /// 普通任务默认超时。
 pub const DEFAULT_TASK_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 识别结果文本处理任务的超时：语音输入不能因为插件处理太慢而明显卡顿。
+/// 识别结果文本处理任务的默认超时：语音输入不能因为插件处理太慢而明显卡顿。
+/// 未在清单里声明 `text_transform_timeout_ms` 的旧插件按此值处理（保持兼容）。
 pub const TEXT_TASK_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// 插件可在清单里声明的文本处理超时上限（15 秒）：在线 AI 翻译等需要网络往返的
+/// 插件可以显式申请更长的时限，但不得超过此上限；宿主也绝不无限等待。
+pub const MAX_TEXT_TASK_TIMEOUT: Duration = Duration::from_millis(15_000);
 
 /// 插件健康检查超时。
 pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -505,6 +510,8 @@ mod tests {
             assert!(MAX_TEXT_CHARS > 0);
         }
         assert!(TEXT_TASK_TIMEOUT < DEFAULT_TASK_TIMEOUT);
+        assert!(MAX_TEXT_TASK_TIMEOUT >= TEXT_TASK_TIMEOUT);
+        assert!(MAX_TEXT_TASK_TIMEOUT <= Duration::from_secs(30));
         assert!(HANDSHAKE_TIMEOUT >= Duration::from_secs(1));
         assert!(SHUTDOWN_TIMEOUT >= Duration::from_secs(1));
         assert_eq!(ALL_KINDS.len(), 8);

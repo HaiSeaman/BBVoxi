@@ -20,7 +20,7 @@ pub mod protocol;
 pub mod runtime;
 pub mod transport;
 
-pub use manager::{PluginManager, PluginState};
+pub use manager::{PluginManager, PluginState, TransformOutcome};
 
 #[cfg(test)]
 pub mod perf_probe;

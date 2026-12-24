@@ -1509,43 +1509,57 @@ enum TextHookOutcome {
 ///
 /// 为什么另起短命线程跑同步的插件调用：插件 IPC 是阻塞式标准库管道读写，
 /// 直接放在 tokio 工作线程上会占住运行时线程；放到独立短命线程里，
-/// 主会话线程仍然能立刻响应 `Cmd::Cancel`，且最多等 `TEXT_HOOK_WAIT` 就返回。
+/// 主会话线程仍然能立刻响应 `Cmd::Cancel`。
+///
+/// 等待上限不再写死 1.5/1.9 秒：等于当前已开启文本处理的插件各自声明的超时之和
+/// 再加 500ms 余量（旧插件未声明时仍是 1.5 秒 + 余量）。收到 `Cmd::Cancel` 时
+/// 置位取消标记并立刻返回，插件侧会被通知取消、迟到结果直接丢弃。
 async fn run_text_transform_with_cancel(
     mgr: &crate::plugins::PluginManager,
     text: &str,
     rx: &mut UnboundedReceiver<Cmd>,
     shared: &Shared,
 ) -> TextHookOutcome {
-    /// 插件文本处理的总等待上限：略大于协议里的单插件文本超时，留出启动/回收余量。
-    const TEXT_HOOK_WAIT: Duration = Duration::from_millis(1900);
+    /// 启动/回收余量：留给插件进程按需启动、超时后取消收尾。
+    const TEXT_HOOK_MARGIN: Duration = Duration::from_millis(500);
+    let max_wait = mgr.text_transform_max_wait();
+    let hook_wait = max_wait.saturating_add(TEXT_HOOK_MARGIN);
     let mgr = mgr.clone();
     let input = text.to_string();
-    let (tx, mut out_rx) = tokio::sync::oneshot::channel::<Option<(String, Vec<String>)>>();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_cancel = std::sync::Arc::clone(&cancel);
+    let (tx, mut out_rx) = tokio::sync::oneshot::channel::<crate::plugins::TransformOutcome>();
     let spawned = std::thread::Builder::new()
         .name("bbvoxi-plugin-text".into())
         .spawn(move || {
-            let result = mgr.transform_text(&input);
+            let result = mgr.transform_text_cancelable(&input, Some(&worker_cancel));
             let _ = tx.send(result);
         });
     if let Err(e) = spawned {
         log::log(format!("启动插件文本处理线程失败（保留原文）：{e}"));
         return TextHookOutcome::KeepOriginal;
     }
-    let deadline = tokio::time::Instant::now() + TEXT_HOOK_WAIT;
+    let deadline = tokio::time::Instant::now() + hook_wait;
     loop {
         tokio::select! {
             res = &mut out_rx => {
                 return match res {
-                    Ok(Some((text, plugins))) => TextHookOutcome::Transformed { text, plugins },
+                    Ok(crate::plugins::TransformOutcome::Transformed { text, plugins }) => {
+                        TextHookOutcome::Transformed { text, plugins }
+                    }
                     _ => TextHookOutcome::KeepOriginal,
                 };
             }
             _ = tokio::time::sleep_until(deadline) => {
+                // 超时：让插件侧也停下（置取消标记），绝不无限等待
+                cancel.store(true, std::sync::atomic::Ordering::Release);
                 log::log("插件文本处理等待超时，保留原始识别结果");
                 return TextHookOutcome::KeepOriginal;
             }
             cmd = rx.recv() => match cmd {
                 Some(Cmd::Cancel) => {
+                    // 通知插件侧立刻中止（若正在等远程 API），迟到结果一律丢弃
+                    cancel.store(true, std::sync::atomic::Ordering::Release);
                     log::log("插件文本处理期间收到取消：丢弃处理结果并取消本次识别");
                     // 把取消之后可能排进来的旧按键一并消化掉，与其它收尾路径一致
                     shared.mark_cancelled();
@@ -1558,6 +1572,7 @@ async fn run_text_transform_with_cancel(
                 Some(Cmd::StartupFailure(msg)) => shared.report(msg),
                 None => {
                     // 命令通道关闭 = 进程正在退出：不再等插件，保留原文尽快收尾
+                    cancel.store(true, std::sync::atomic::Ordering::Release);
                     return TextHookOutcome::KeepOriginal;
                 }
             },
@@ -2228,6 +2243,64 @@ mod tests {
         let (_tx, mut rx) = unbounded_channel();
         let outcome = run_text_transform_with_cancel(&mgr, "原样文字", &mut rx, &shared).await;
         assert!(matches!(outcome, TextHookOutcome::KeepOriginal));
+        mgr.shutdown();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn text_hook_waits_for_plugin_declared_timeout_and_propagates_cancel() {
+        let (mgr, base) = plugin_mgr("hook-long");
+        let dir = install_example_plugin(mgr.program_root(), "slow-plugin");
+        let manifest_path = dir.join("plugin.json");
+        let mut m: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        m["capabilities"] = json!(["text_transform"]);
+        m["events"] = json!([]);
+        m["permissions"] = json!(["read_input_text", "return_text", "own_config"]);
+        m["text_transform_timeout_ms"] = json!(4000);
+        std::fs::write(&manifest_path, m.to_string()).unwrap();
+        mgr.refresh();
+        mgr.set_enabled("slow-plugin", true, None).unwrap();
+        mgr.set_text_transform_enabled("slow-plugin", true).unwrap();
+        // 插件握手后延迟 2 秒才返回：会话钩子的等待上限必须按声明超时放宽，不能 1.9 秒就放弃
+        mgr.write_config("slow-plugin", &json!({"test_text_delay_ms": 2000}))
+            .unwrap();
+        let shared = Shared::new(egui::Context::default());
+        let (_tx, mut rx) = unbounded_channel();
+        let outcome = run_text_transform_with_cancel(&mgr, "hello", &mut rx, &shared).await;
+        match outcome {
+            TextHookOutcome::Transformed { text, plugins } => {
+                assert_eq!(text, "HELLO");
+                assert_eq!(plugins, vec!["slow-plugin".to_string()]);
+            }
+            _ => panic!("声明了 4 秒超时的插件应能在 2 秒后返回并被采用"),
+        }
+        // 处理进行中（插件要 2 秒后才返回）收到取消：立刻返回 Cancelled 并标记取消
+        let (tx, mut rx) = unbounded_channel();
+        let mgr2 = mgr.clone();
+        let shared2 = Shared::new(egui::Context::default());
+        let started = std::time::Instant::now();
+        let sender = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let _ = tx.send(Cmd::Cancel);
+        });
+        let outcome = run_text_transform_with_cancel(&mgr2, "hello", &mut rx, &shared2).await;
+        sender.await.unwrap();
+        assert!(matches!(outcome, TextHookOutcome::Cancelled));
+        assert!(shared2.take_cancelled());
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1200),
+            "取消后应及时返回，不能等 2 秒的慢任务跑完：{:?}",
+            started.elapsed()
+        );
+        // 清掉延迟后，取消不能污染下一次正常调用：下一次仍然拿到自己的结果
+        mgr.write_config("slow-plugin", &json!({})).unwrap();
+        let (_tx2, mut rx2) = unbounded_channel();
+        let outcome = run_text_transform_with_cancel(&mgr, "world", &mut rx2, &shared).await;
+        match outcome {
+            TextHookOutcome::Transformed { text, .. } => assert_eq!(text, "WORLD"),
+            _ => panic!("取消后的下一次调用应正常返回结果"),
+        }
         mgr.shutdown();
         let _ = std::fs::remove_dir_all(&base);
     }
