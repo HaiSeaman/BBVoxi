@@ -1,0 +1,43 @@
+[package]
+name = "bbvoxi-ai-translator"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.92"
+license = "GPL-3.0-or-later"
+description = "BBVoxi AI 翻译插件：将语音识别结果经第三方大模型 API 翻译为目标语言"
+
+[lib]
+name = "bbvoxi_ai_translator"
+path = "src/lib.rs"
+
+[[bin]]
+name = "plugin"
+path = "src/bin/plugin.rs"
+
+[[bin]]
+name = "settings"
+path = "src/bin/settings.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "~3.2", default-features = false, features = ["rustls", "win-system-proxy"] }
+base64 = "0.22"
+eframe = { version = "0.35.0", default-features = false, features = ["glow", "default_fonts"] }
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_DataExchange",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "unwind"
+strip = true

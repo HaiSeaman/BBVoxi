@@ -26,3 +26,5 @@ pub use manager::{PluginManager, PluginState, TransformOutcome};
 pub mod perf_probe;
 #[cfg(test)]
 pub mod test_support;
+#[cfg(test)]
+mod ai_translator_e2e;
