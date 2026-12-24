@@ -23,7 +23,8 @@ use serde_json::{json, Value};
 use crate::config::{self, Config};
 use crate::translate;
 
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = crate::API_VERSION;
+/// 单行读取上限（与宿主协议一致）。
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 /// 同一时刻并发任务上限（与宿主一致）。
 pub const MAX_CONCURRENT_TASKS: usize = 4;
@@ -59,7 +60,7 @@ struct PendingTask {
     worker_started: bool,
 }
 
-/// 调试日志：只记录请求编号、耗时、状态与错误类型，绝不写原文/译文/密钥。
+/// 调试日志：只记录元数据，绝不写原文/译文/密钥。
 struct DebugLog {
     path: PathBuf,
 }
@@ -92,7 +93,7 @@ impl DebugLog {
     }
 }
 
-/// 调试日志路径：配置目录同级的 `debug.log`。
+/// 调试日志路径：`BBVOXI_PLUGIN_DATA_DIR` 或配置文件所在目录下的 `debug.log`。
 fn debug_log_path() -> PathBuf {
     if let Ok(dir) = std::env::var("BBVOXI_PLUGIN_DATA_DIR") {
         let dir = dir.trim();
@@ -100,7 +101,14 @@ fn debug_log_path() -> PathBuf {
             return PathBuf::from(dir).join("debug.log");
         }
     }
-    config::config_path()
+    if let Ok(p) = std::env::var("BBVOXI_PLUGIN_CONFIG") {
+        if let Some(parent) = PathBuf::from(p.trim()).parent() {
+            if !p.trim().is_empty() {
+                return parent.join("debug.log");
+            }
+        }
+    }
+    config::default_config_path()
         .parent()
         .map(|p| p.join("debug.log"))
         .unwrap_or_else(|| PathBuf::from("debug.log"))
@@ -153,8 +161,9 @@ pub fn run_plugin() -> i32 {
     };
 
     let debug_log = DebugLog::new(debug_log_path());
-    // 启动时本地加载一次配置作为兜底快照（宿主 hello 会带更新的配置）
-    let mut hello_config = config::load_config().config;
+    // 握手前的兜底配置：只在宿主 hello 没带配置时使用（永远不从磁盘直接读取用户配置，
+    // 插件只通过宿主协议 config_get/hello 拿到配置，严格遵守 own_config 由宿主代理的约定）
+    let mut hello_config = Config::default();
     let mut tasks: HashMap<String, PendingTask> = HashMap::new();
     // 插件主动发起的配置请求 id → 任务 id
     let mut own_requests: HashMap<String, String> = HashMap::new();
@@ -185,9 +194,7 @@ pub fn run_plugin() -> i32 {
         match event {
             Some(Event::Eof) => {
                 // 宿主关闭了输入管道：取消所有在途任务并正常退出
-                for (_, t) in tasks.drain() {
-                    t.cancel.store(true, Ordering::Release);
-                }
+                cancel_all(&mut tasks, &mut own_requests);
                 break;
             }
             Some(Event::Worker(res)) => {
@@ -261,9 +268,7 @@ pub fn run_plugin() -> i32 {
                     }
                     "shutdown" => {
                         // 取消所有在途任务（工作线程随进程退出一起结束）
-                        for (_, t) in tasks.drain() {
-                            t.cancel.store(true, Ordering::Release);
-                        }
+                        cancel_all(&mut tasks, &mut own_requests);
                         send(&mut out, &json!({"id": id, "status": "ok", "data": null}));
                         break;
                     }
@@ -274,7 +279,7 @@ pub fn run_plugin() -> i32 {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string();
-                        handle_cancel(&target, &mut tasks, &mut out, &send);
+                        handle_cancel(&target, &mut tasks, &mut own_requests, &mut out, &send);
                     }
                     "task" => {
                         handle_task(
@@ -456,11 +461,14 @@ fn handle_task(
 fn handle_cancel(
     target: &str,
     tasks: &mut HashMap<String, PendingTask>,
+    own_requests: &mut HashMap<String, String>,
     out: &mut std::io::StdoutLock<'_>,
     send: &impl Fn(&mut std::io::StdoutLock<'_>, &Value) -> bool,
 ) {
     if let Some(task) = tasks.remove(target) {
         task.cancel.store(true, Ordering::Release);
+        // 同时撤掉它的配置请求登记（之后宿主再回 config_get 响应也不会去碰已取消的任务）
+        own_requests.retain(|_, task_id| task_id != target);
         // 立刻回复取消；工作线程若已在途中，迟到结果因任务已移除而被丢弃
         send(
             out,
@@ -647,6 +655,17 @@ fn handle_worker_result(
 
 fn task_config_debug_enabled(task: &PendingTask) -> bool {
     task.config.as_ref().is_some_and(|c| c.debug_log)
+}
+
+/// 取消/关闭时清理：置位全部在途任务的取消标记并清空登记表。
+fn cancel_all(
+    tasks: &mut HashMap<String, PendingTask>,
+    own_requests: &mut HashMap<String, String>,
+) {
+    for (_, t) in tasks.drain() {
+        t.cancel.store(true, Ordering::Release);
+    }
+    own_requests.clear();
 }
 
 #[cfg(test)]

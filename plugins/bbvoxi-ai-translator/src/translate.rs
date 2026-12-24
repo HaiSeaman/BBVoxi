@@ -162,7 +162,7 @@ pub fn resolve_api_key(config: &Config) -> Result<String, String> {
 
 /// 执行一次翻译（识别结果钩子调用）。
 ///
-/// 流程：开关注出 → 校验配置 → 解密密钥 → 模式决策 → 拼提示词 → 调 API → 校验结果 → 返回译文。
+/// 流程：开关注出 → 模式决策 → 校验配置 → 解密密钥 → 拼提示词 → 调 API → 校验结果 → 返回译文。
 /// **任何一步失败或取消，都返回原文**（`translated=false`），绝不返回半截/错误文本。
 pub fn translate_with_cancel(
     config: &Config,
@@ -182,16 +182,19 @@ pub fn translate_with_cancel(
     if text.trim().is_empty() {
         return TranslateOutcome::kept_original(text, started, None);
     }
+    // 模式决策放在最前：智能模式原文已是目标语言时直接保留原文，不校验/不请求
+    if matches!(plan_translation(config, text), Plan::KeepOriginal) {
+        return TranslateOutcome::kept_original(text, started, None);
+    }
+    // 配置校验
+    let err = config.validate_for_translate();
+    if !err.is_empty() {
+        return TranslateOutcome::kept_original(text, started, Some(ApiError::Config(err)));
+    }
     // 解密密钥：失败（损坏密文/换账户）时保留原文并给出原因
     let api_key = match resolve_api_key(config) {
         Ok(k) => k,
-        Err(e) => {
-            return TranslateOutcome::kept_original(
-                text,
-                started,
-                Some(ApiError::InvalidResponse(e)),
-            )
-        }
+        Err(e) => return TranslateOutcome::kept_original(text, started, Some(ApiError::Config(e))),
     };
     translate_core(config, text, &api_key, cancel, max_duration, started)
 }
@@ -214,7 +217,7 @@ pub fn translate_test_with_key(
         return TranslateOutcome::kept_original(
             text,
             started,
-            Some(ApiError::InvalidResponse("请先输入要翻译的原文".into())),
+            Some(ApiError::Config("请先输入要翻译的原文".into())),
         );
     }
     translate_core(config, text, api_key, cancel, None, started)
@@ -237,14 +240,10 @@ fn translate_core(
         Plan::KeepOriginal => return TranslateOutcome::kept_original(text, started, None),
         Plan::TranslateTo(name) => name,
     };
-    // 配置校验
+    // API 配置校验：地址（含协议/本地回环规则）与模型名称
     let err = config.validate_for_translate();
     if !err.is_empty() {
-        return TranslateOutcome::kept_original(
-            text,
-            started,
-            Some(ApiError::InvalidResponse(err)),
-        );
+        return TranslateOutcome::kept_original(text, started, Some(ApiError::Config(err)));
     }
     let terms = config.enabled_terms();
     let system_prompt = prompt::build_system_prompt(&PromptSpec {
@@ -270,7 +269,7 @@ fn translate_core(
         timeout,
         cancel,
     );
-    if cancelled() {
+    if cancelled() || matches!(result, Err(ApiError::Cancelled)) {
         return TranslateOutcome::kept_original(text, started, Some(ApiError::Cancelled));
     }
     match result {
@@ -307,22 +306,7 @@ pub struct ConnectionOutcome {
     pub message: String,
 }
 
-/// 测试连接（不发往当前活动窗口，只用于设置界面展示）。
-pub fn test_connection(config: &Config, cancel: Option<&AtomicBool>) -> ConnectionOutcome {
-    match resolve_api_key(config) {
-        Ok(key) => test_connection_with_key(config, &key, cancel),
-        Err(e) => ConnectionOutcome {
-            ok: false,
-            elapsed: Duration::ZERO,
-            api_elapsed: Duration::ZERO,
-            model: config.api.model.trim().to_string(),
-            message: e.clone(),
-            error: Some(ApiError::InvalidResponse(e)),
-        },
-    }
-}
-
-/// 同 [`test_connection`]，但直接使用给定明文密钥（设置界面输入框里尚未保存的内容）。
+/// 测试连接（设置界面输入框里的明文密钥；不发往当前活动窗口，只展示结果）。
 pub fn test_connection_with_key(
     config: &Config,
     api_key: &str,

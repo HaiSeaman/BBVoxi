@@ -2727,15 +2727,20 @@ impl SettingsApp {
                                 if !info.description.is_empty() {
                                     wrap_label(ui, small(&info.description).color(p.muted));
                                 }
-                                // 元信息：ID / 作者 / 接口版本 / 空闲超时 / 文本处理等待上限
-                                let meta = format!(
-                                    "ID：{} ｜ 作者：{} ｜ 接口版本：{} ｜ 空闲退出：{} 秒 ｜ 文本处理等待：{:.1} 秒",
+                                // 元信息：ID / 作者 / 接口版本 / 空闲超时（文本处理等待只在声明了文本能力时显示）
+                                let mut meta = format!(
+                                    "ID：{} ｜ 作者：{} ｜ 接口版本：{} ｜ 空闲退出：{} 秒",
                                     info.id,
                                     if info.author.is_empty() { "—" } else { &info.author },
                                     info.api_version.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
                                     info.idle_timeout_secs,
-                                    info.text_transform_timeout_ms as f64 / 1000.0,
                                 );
+                                if info.capabilities.iter().any(|c| c == "text_transform") {
+                                    meta.push_str(&format!(
+                                        " ｜ 文本处理等待：{:.1} 秒",
+                                        info.text_transform_timeout_ms as f64 / 1000.0
+                                    ));
+                                }
                                 wrap_label(ui, small(meta).color(p.muted));
                                 // 能力与事件
                                 if !info.capabilities.is_empty() || !info.events.is_empty() {

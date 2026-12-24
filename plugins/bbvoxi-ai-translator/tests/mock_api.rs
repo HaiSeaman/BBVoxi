@@ -86,6 +86,19 @@ fn normal_translation_sends_expected_request_and_returns_translation() {
 }
 
 #[test]
+fn empty_api_key_is_sent_without_authorization_header_for_local_models() {
+    let api = MockApi::start(|_| MockResponse::ok_content("Hello local"));
+    let cfg = config_for(&api.base_url());
+    let out = translate::translate_test_with_key(&cfg, "   ", "你好", None);
+    assert!(out.translated, "{:?}", out.error);
+    let req = &api.requests()[0];
+    assert!(
+        req.header("authorization").is_none(),
+        "空密钥不能发送 Authorization 头"
+    );
+}
+
+#[test]
 fn temperature_and_max_tokens_follow_config_toggles() {
     let api = MockApi::start(|_| MockResponse::ok_content("Hello"));
     let mut cfg = config_for(&api.base_url());

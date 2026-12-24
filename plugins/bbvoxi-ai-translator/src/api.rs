@@ -51,6 +51,8 @@ pub enum ApiError {
     Server(u16),
     /// 网络层错误（DNS/连接/TLS/IO）。
     Network(String),
+    /// 本地配置/输入校验失败（地址非法、缺少模型等），消息可直接展示给用户。
+    Config(String),
     /// 返回 2xx 但内容为空。
     EmptyContent,
     /// 返回 2xx 但结构不是合法的 Chat Completions 响应。
@@ -69,6 +71,7 @@ impl ApiError {
             Self::BadRequest(_) => "bad_request",
             Self::Server(_) => "server",
             Self::Network(_) => "network",
+            Self::Config(_) => "config",
             Self::EmptyContent => "empty_content",
             Self::InvalidResponse(_) => "invalid_response",
         }
@@ -93,6 +96,7 @@ impl ApiError {
             }
             Self::Server(code) => format!("API 服务暂时不可用（HTTP {code}），请稍后再试"),
             Self::Network(detail) => format!("网络连接失败：{detail}"),
+            Self::Config(detail) => detail.clone(),
             Self::EmptyContent => "API 返回了空内容，已保留原文".into(),
             Self::InvalidResponse(detail) => format!("API 返回格式不正确：{detail}"),
         }
@@ -258,10 +262,22 @@ pub fn chat_completion(
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err(ApiError::Cancelled);
     }
-    if config.api.base_url.trim().is_empty() {
-        return Err(ApiError::InvalidResponse(
-            "尚未配置 API 地址，请在插件设置中填写".into(),
+    let key = api_key.trim();
+    // 密钥可留空（本地模型服务常不要求密钥）；但不允许控制字符/非 ASCII：
+    // HTTP 头不接受它们，提前拒绝并给出中文原因，避免构造请求时 panic。
+    if key.chars().any(|c| c.is_control() || !c.is_ascii()) {
+        return Err(ApiError::Config(
+            "API 密钥含有非法字符（只允许 ASCII 可见字符）".into(),
         ));
+    }
+    // 模型为空/地址非法时尽早失败（设置窗口测试连接直接给出原因；运行时配置校验也会拦截）
+    if config.api.model.trim().is_empty() {
+        return Err(ApiError::Config(
+            "尚未配置模型名称，请在插件设置中填写".into(),
+        ));
+    }
+    if let Err(e) = crate::config::validate_base_url(&config.api.base_url) {
+        return Err(ApiError::Config(e));
     }
     let url = chat_completions_url(&config.api.base_url);
     let body_value = build_request_body(
@@ -281,18 +297,16 @@ pub fn chat_completion(
         .map_err(|e| ApiError::InvalidResponse(format!("请求序列化失败：{e}")))?;
 
     let started = Instant::now();
-    let request = agent()
+    let mut request = agent()
         .post(&url)
         .config()
         .timeout_global(Some(timeout))
         .build()
         .header("Content-Type", "application/json")
         .header("Accept", "application/json");
-    let request = if api_key.trim().is_empty() {
-        request
-    } else {
-        request.header("Authorization", &format!("Bearer {}", api_key.trim()))
-    };
+    if !key.is_empty() {
+        request = request.header("Authorization", &format!("Bearer {key}"));
+    }
     let mut resp = match request.send(body_bytes) {
         Ok(r) => r,
         Err(e) => {
@@ -356,6 +370,7 @@ pub fn chat_completion(
         403 => Err(ApiError::Auth(403)),
         404 => Err(ApiError::NotFound),
         429 => Err(ApiError::RateLimited),
+        408 => Err(ApiError::Timeout),
         500..=599 => Err(ApiError::Server(status)),
         other => Err(ApiError::InvalidResponse(format!(
             "意外的 HTTP 状态码 {other}"
@@ -486,13 +501,35 @@ mod tests {
     }
 
     #[test]
-    fn chat_completion_rejects_before_network_when_cancelled_or_missing_url() {
+    fn chat_completion_rejects_before_network_when_cancelled_or_invalid_input() {
         let cancel = AtomicBool::new(true);
         let err = chat_completion(&cfg(), "k", "s", "u", Duration::from_secs(1), Some(&cancel))
             .unwrap_err();
         assert_eq!(err, ApiError::Cancelled);
-        let empty = Config::default();
-        let err = chat_completion(&empty, "k", "s", "u", Duration::from_secs(1), None).unwrap_err();
-        assert!(matches!(err, ApiError::InvalidResponse(_)));
+        // 非 ASCII / 含控制字符的密钥：在发网络请求之前给出中文原因，不 panic
+        for key in ["sk-密钥-中文", "sk-bad\nheader"] {
+            let err =
+                chat_completion(&cfg(), key, "s", "u", Duration::from_secs(1), None).unwrap_err();
+            assert!(
+                matches!(err, ApiError::Config(_)),
+                "key={key:?} 应提前拒绝：{err:?}"
+            );
+        }
+        // 空密钥允许（本地模型服务常不要求密钥）；到网络阶段才失败说明没被本地拦截
+        let err =
+            chat_completion(&cfg(), "", "s", "u", Duration::from_millis(120), None).unwrap_err();
+        assert!(
+            !matches!(err, ApiError::Config(_)),
+            "空密钥不应被本地拦截：{err:?}"
+        );
+        let mut bad = cfg();
+        bad.api.base_url = "http://evil.example.com/v1".into();
+        let err = chat_completion(&bad, "k", "s", "u", Duration::from_secs(1), None).unwrap_err();
+        assert!(err.user_message().contains("https"), "{err:?}");
+        let mut no_model = cfg();
+        no_model.api.model = "  ".into();
+        let err =
+            chat_completion(&no_model, "k", "s", "u", Duration::from_secs(1), None).unwrap_err();
+        assert!(err.user_message().contains("模型"), "{err:?}");
     }
 }

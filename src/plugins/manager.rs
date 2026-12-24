@@ -1662,6 +1662,14 @@ fn load_staged_manifest(dir: &Path) -> Result<PluginManifest, String> {
     if !entry.is_file() {
         return Err(format!("暂存目录缺少入口文件：{}", m.entry));
     }
+    if let Some(settings) = m.settings_entry_path(dir) {
+        if !settings.is_file() {
+            return Err(format!(
+                "暂存目录缺少设置程序：{}",
+                m.settings_entry.as_deref().unwrap_or("")
+            ));
+        }
+    }
     Ok(m)
 }
 

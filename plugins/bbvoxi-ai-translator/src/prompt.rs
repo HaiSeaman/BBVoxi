@@ -7,8 +7,6 @@
 //! - 原文用分隔符包裹，降低提示注入风险；
 //! - 术语表以“参考术语”形式注入，不做不可靠的全局强制替换。
 
-use crate::lang;
-
 /// 翻译风格。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Style {
@@ -162,11 +160,6 @@ pub fn build_user_message(source_text: &str) -> String {
 /// 测试连接用的系统提示词（尽量短）。
 pub fn test_connection_system_prompt() -> &'static str {
     "You are a translation engine. Translate the user's text to English. Reply with the translation only, with no explanation."
-}
-
-/// 语言检测提示结果所用的目标语言名（与 `lang::model_target` 一致，这里只做转发避免重复引用）。
-pub fn target_language_name(code: &str, custom: &str) -> String {
-    lang::model_target(code, custom)
 }
 
 #[cfg(test)]

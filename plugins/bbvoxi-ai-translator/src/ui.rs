@@ -489,6 +489,11 @@ fn style_combo(ui: &mut egui::Ui, p: &Palette, style: &mut String) {
 /// 模式选择（分段按钮）。
 fn mode_selector(ui: &mut egui::Ui, p: &Palette, mode: &mut String) {
     let current = Mode::from_code(mode);
+    // 先按整行宽度算出三等分宽度：放在 horizontal_wrapped 里每加一个按钮可用宽度都会缩小，
+    // 三个按钮宽度会不一致
+    let total = ui.available_width();
+    let gap = ui.spacing().item_spacing.x;
+    let btn_w = ((total - gap * 2.0) / 3.0).clamp(96.0, 180.0);
     ui.horizontal_wrapped(|ui| {
         for m in Mode::ALL {
             let selected = current == m;
@@ -504,8 +509,7 @@ fn mode_selector(ui: &mut egui::Ui, p: &Palette, mode: &mut String) {
             })
             .stroke(Stroke::new(1.0, if selected { p.accent } else { p.border }))
             .corner_radius(CornerRadius::same(8));
-            let w = ((ui.available_width() - 16.0) / 3.0).clamp(96.0, 180.0);
-            if ui.add_sized([w, 34.0], btn).clicked() {
+            if ui.add_sized([btn_w, 34.0], btn).clicked() {
                 *mode = m.code().to_string();
             }
         }
@@ -549,27 +553,21 @@ pub struct SettingsApp {
     reset_confirm: bool,
     /// 关闭窗口时的未保存确认
     close_confirm: bool,
-    /// 请求关闭窗口（由逻辑层执行 Close）
-    request_close: bool,
+    /// 用户已确认关闭（保存并关闭 / 不保存）：之后的关闭事件直接放行，不再重复询问
+    allow_close: bool,
 
-    // —— 测试连接 ——
+    // —— 后台网络任务（测试连接 / 翻译测试共用一条结果通道） ——
     test_running: Arc<AtomicBool>,
-    test_cancel: Arc<AtomicBool>,
     test_result: Option<TestStatus>,
-    test_tx: Sender<BgResult>,
-    test_rx: Receiver<BgResult>,
+    translate_running: Arc<AtomicBool>,
+    bg_tx: Sender<BgResult>,
+    bg_rx: Receiver<BgResult>,
 
     // —— 翻译测试 ——
     test_source: String,
     test_translation: String,
     test_elapsed: Duration,
     test_error: Option<String>,
-    translate_running: Arc<AtomicBool>,
-    translate_cancel: Arc<AtomicBool>,
-    translate_tx: Sender<BgResult>,
-    translate_rx: Receiver<BgResult>,
-    /// 翻译测试使用保存时配置的快照（在启动翻译时生成）
-    translate_used_saved_config: bool,
 
     /// 剪贴板提示（复制成功/失败）
     copy_notice: Option<(bool, String)>,
@@ -579,8 +577,7 @@ impl SettingsApp {
     /// 从配置文件加载并构造应用。配置文件损坏时自动备份并按默认配置，界面顶部提示。
     pub fn new(config_path: PathBuf) -> Self {
         let loaded = config::load_config_from(&config_path);
-        let (test_tx, test_rx) = std::sync::mpsc::channel();
-        let (translate_tx, translate_rx) = std::sync::mpsc::channel();
+        let (bg_tx, bg_rx) = std::sync::mpsc::channel();
         let api_key_input = if loaded.config.api.api_key_enc.trim().is_empty() {
             String::new()
         } else {
@@ -597,21 +594,16 @@ impl SettingsApp {
             advanced_open: false,
             reset_confirm: false,
             close_confirm: false,
-            request_close: false,
+            allow_close: false,
             test_running: Arc::new(AtomicBool::new(false)),
-            test_cancel: Arc::new(AtomicBool::new(false)),
             test_result: None,
-            test_tx,
-            test_rx,
+            translate_running: Arc::new(AtomicBool::new(false)),
+            bg_tx,
+            bg_rx,
             test_source: String::new(),
             test_translation: String::new(),
             test_elapsed: Duration::ZERO,
             test_error: None,
-            translate_running: Arc::new(AtomicBool::new(false)),
-            translate_cancel: Arc::new(AtomicBool::new(false)),
-            translate_tx,
-            translate_rx,
-            translate_used_saved_config: false,
             copy_notice: None,
         };
         if let Some(backup) = loaded.recovered_from {
@@ -624,6 +616,11 @@ impl SettingsApp {
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_else(|| "config.json.bad".into())
                 ),
+            ));
+        } else if let Some(err) = loaded.read_error {
+            app.status = Some((
+                false,
+                format!("{err}（已按默认配置显示，保存会覆盖原文件）"),
             ));
         }
         app
@@ -679,10 +676,10 @@ impl SettingsApp {
 
     /// 轮询后台线程结果（每帧调用，不阻塞）。
     fn poll_background(&mut self) {
-        while let Ok(res) = self.test_rx.try_recv() {
-            self.test_running.store(false, Ordering::Release);
+        while let Ok(res) = self.bg_rx.try_recv() {
             match res {
                 BgResult::TestConnection(out) => {
+                    self.test_running.store(false, Ordering::Release);
                     if out.ok {
                         self.test_result = Some(TestStatus {
                             ok: true,
@@ -699,24 +696,20 @@ impl SettingsApp {
                         });
                     }
                 }
-                BgResult::TranslateTest(_) => {}
-            }
-        }
-        while let Ok(res) = self.translate_rx.try_recv() {
-            self.translate_running.store(false, Ordering::Release);
-            if let BgResult::TranslateTest(out) = res {
-                self.test_elapsed = out.total_elapsed;
-                if out.translated {
-                    self.test_translation = out.text;
-                    self.test_error = None;
-                } else if let Some(err) = &out.error {
-                    self.test_error = Some(err.user_message());
-                } else {
-                    // 没有翻译（原文已是目标语言 / 空文本）：保留原文并给出提示
-                    self.test_translation = out.text;
-                    self.test_error = None;
-                    if self.test_source.trim().is_empty() {
-                        self.test_error = Some("请先输入要翻译的原文".into());
+                BgResult::TranslateTest(out) => {
+                    self.translate_running.store(false, Ordering::Release);
+                    self.test_elapsed = out.total_elapsed;
+                    if out.translated {
+                        self.test_translation = out.text;
+                        self.test_error = None;
+                    } else if let Some(err) = &out.error {
+                        self.test_error = Some(err.user_message());
+                    } else {
+                        // 没有翻译（原文已是目标语言）：原样显示并说明
+                        self.test_translation = out.text;
+                        self.test_error = None;
+                        self.copy_notice =
+                            Some((true, "原文已是目标语言（或翻译已关闭），已原样显示".into()));
                     }
                 }
             }
@@ -734,19 +727,29 @@ impl SettingsApp {
         cfg.api.model = cfg.api.model.trim().to_string();
         cfg.normalize();
         let key = self.api_key_input.trim().to_string();
+        // 本地配置明显不完整时直接给出中文原因，不启动线程、不发请求
+        if let Err(e) = crate::config::validate_base_url(&cfg.api.base_url) {
+            self.test_result = Some(TestStatus { ok: false, text: e });
+            return;
+        }
+        if cfg.api.model.is_empty() {
+            self.test_result = Some(TestStatus {
+                ok: false,
+                text: "尚未配置模型名称，请在下方「模型名称」填写".into(),
+            });
+            return;
+        }
         self.test_running.store(true, Ordering::Release);
-        self.test_cancel.store(false, Ordering::Release);
         self.test_result = Some(TestStatus {
             ok: true,
             text: "正在测试连接…".into(),
         });
-        let tx = self.test_tx.clone();
+        let tx = self.bg_tx.clone();
         let running = Arc::clone(&self.test_running);
-        let cancel = Arc::clone(&self.test_cancel);
         let spawned = std::thread::Builder::new()
             .name("bbvoxi-ai-translator-test-conn".into())
             .spawn(move || {
-                let out = translate::test_connection_with_key(&cfg, &key, Some(&cancel));
+                let out = translate::test_connection_with_key(&cfg, &key, None);
                 let _ = tx.send(BgResult::TestConnection(out));
                 running.store(false, Ordering::Release);
             });
@@ -781,16 +784,14 @@ impl SettingsApp {
         };
         let source = self.test_source.clone();
         self.translate_running.store(true, Ordering::Release);
-        self.translate_cancel.store(false, Ordering::Release);
         self.test_error = None;
-        self.translate_used_saved_config = true;
-        let tx = self.translate_tx.clone();
+        self.copy_notice = None;
+        let tx = self.bg_tx.clone();
         let running = Arc::clone(&self.translate_running);
-        let cancel = Arc::clone(&self.translate_cancel);
         let spawned = std::thread::Builder::new()
             .name("bbvoxi-ai-translator-test".into())
             .spawn(move || {
-                let out = translate::translate_test_with_key(&saved, &key, &source, Some(&cancel));
+                let out = translate::translate_test_with_key(&saved, &key, &source, None);
                 let _ = tx.send(BgResult::TranslateTest(out));
                 running.store(false, Ordering::Release);
             });
@@ -800,14 +801,26 @@ impl SettingsApp {
         }
     }
 
-    /// 尝试关闭窗口：有未保存改动先确认，否则直接关闭。
+    /// 尝试关闭窗口：有未保存改动时弹确认并阻止本次关闭；否则放行。
+    ///
+    /// eframe 0.35 的关闭流程：用户点 ✕ → winit `CloseRequested` → 下一帧
+    /// `viewport().close_requested()` 为真；若本帧没有发出 `CancelClose`，eframe 就
+    /// 真正关闭窗口。因此这里只需要在"未确认且有改动"时发 `CancelClose`。
     fn request_window_close(&mut self, ctx: &egui::Context) {
+        if self.allow_close {
+            return;
+        }
         if self.has_unsaved_changes() {
             self.close_confirm = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        } else {
-            self.request_close = true;
         }
+    }
+
+    /// 响应「保存并关闭/不保存」：标记放行并真正关闭窗口（下一帧 close_requested 不再被拦）。
+    fn confirm_close(&mut self, ctx: &egui::Context) {
+        self.close_confirm = false;
+        self.allow_close = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     /// 绘制整个设置窗口（由 eframe 回调）。
@@ -826,13 +839,9 @@ impl SettingsApp {
         let p = Palette::of(dark);
         apply_visuals(ui, &p);
 
-        // 关窗拦截：有未保存改动时弹确认
+        // 关窗拦截：有未保存改动时弹确认；确认过（或本来就没改动）则放行
         if ctx.input(|i| i.viewport().close_requested()) {
             self.request_window_close(&ctx);
-        }
-        if self.request_close {
-            self.request_close = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
         egui::CentralPanel::default()
@@ -872,6 +881,7 @@ impl SettingsApp {
             });
 
         self.close_confirm_modal(&ctx, &p);
+        self.reset_confirm_modal(&ctx, &p);
     }
 
     fn header(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -934,6 +944,7 @@ impl SettingsApp {
                     Ok(()) => {
                         self.status =
                             Some((true, "配置已保存，插件下次翻译时自动使用新配置".into()));
+                        self.test_result = None;
                     }
                     Err(e) => {
                         self.status = Some((false, format!("保存失败：{e}")));
@@ -1001,9 +1012,6 @@ impl SettingsApp {
             }
             wrap_label(ui, body("翻译风格").color(p.text));
             style_combo(ui, p, &mut self.edit.style);
-            ui.add_space(4.0);
-            let before = self.edit.target_language_for_model();
-            let _ = before;
         });
         ui.add_space(12.0);
 
@@ -1033,7 +1041,7 @@ impl SettingsApp {
                 ui,
                 p,
                 "API 密钥",
-                "密钥使用 Windows 账户加密保存，不会明文写入配置文件、日志或错误报告；留空表示不修改已保存的密钥。",
+                "密钥使用 Windows 账户加密保存，不会明文写入配置文件、日志或错误报告；清空输入框并保存会清除已保存的密钥。",
                 |ui, w| {
                     ui.horizontal(|ui| {
                         let btn_w = 64.0;
@@ -1251,15 +1259,12 @@ impl SettingsApp {
                 self.edit.api.temperature_enabled = temp_enabled;
             }
             if self.edit.api.temperature_enabled {
-                let resp = ui.add(
+                ui.add(
                     egui::DragValue::new(&mut self.edit.api.temperature)
                         .range(config::TEMPERATURE_MIN..=config::TEMPERATURE_MAX)
                         .speed(0.05)
                         .fixed_decimals(2),
                 );
-                if resp.changed() {
-                    // 夹紧由 normalize 兜底
-                }
             }
             ui.add_space(8.0);
             // 最大输出长度
@@ -1396,18 +1401,12 @@ impl SettingsApp {
         }
         match choice {
             Some(Choice::SaveAndClose) => match self.save() {
-                Ok(()) => {
-                    self.close_confirm = false;
-                    self.request_close = true;
-                }
+                Ok(()) => self.confirm_close(ctx),
                 Err(e) => {
                     self.status = Some((false, format!("保存失败：{e}")));
                 }
             },
-            Some(Choice::Discard) => {
-                self.close_confirm = false;
-                self.request_close = true;
-            }
+            Some(Choice::Discard) => self.confirm_close(ctx),
             _ => {
                 self.close_confirm = false;
             }
@@ -1467,13 +1466,12 @@ impl eframe::App for SettingsApp {
         {
             ui.ctx().request_repaint();
         }
-        self.reset_confirm_modal(&ui.ctx().clone(), &Palette::of(ui.visuals().dark_mode));
     }
 }
 
 /// 把文本写入 Windows 剪贴板（CF_UNICODETEXT，失败自动释放全局内存）。
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
@@ -1508,20 +1506,22 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     unsafe {
         let hglobal = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2)
             .map_err(|e| format!("分配剪贴板内存失败：{e}"))?;
-        let dst = GlobalLock(hglobal);
+        let hg = HGLOBAL(hglobal.0);
+        // 失败路径必须用 GlobalFree 释放 GMEM_MOVEABLE 全局内存（CloseHandle 对 HGLOBAL 无效，会泄漏）
+        let dst = GlobalLock(hg);
         if dst.is_null() {
-            let _ = CloseHandle(HANDLE(hglobal.0));
+            let _ = GlobalFree(Some(hg));
             return Err("锁定剪贴板内存失败".into());
         }
         std::ptr::copy_nonoverlapping(units.as_ptr(), dst as *mut u16, units.len());
-        let _ = GlobalUnlock(hglobal);
+        let _ = GlobalUnlock(hg);
         if let Err(e) = EmptyClipboard() {
-            let _ = CloseHandle(HANDLE(hglobal.0));
+            let _ = GlobalFree(Some(hg));
             return Err(format!("清空剪贴板失败：{e}"));
         }
         if let Err(e) = SetClipboardData(format, Some(HANDLE(hglobal.0))) {
             // 失败时所有权仍在我们手里，要释放（成功则归系统所有，不能释放）
-            let _ = CloseHandle(HANDLE(hglobal.0));
+            let _ = GlobalFree(Some(hg));
             return Err(format!("写入剪贴板失败：{e}"));
         }
     }
@@ -1837,13 +1837,23 @@ mod tests {
         // 模拟关窗请求：有未保存改动时进入确认状态
         app.request_window_close(&ctx);
         assert!(app.close_confirm, "有未保存改动时关窗应先弹确认");
-        assert!(!app.request_close);
-        // 保存后关窗：直接关闭
+        // 未改动时关闭：不弹确认、保持未放行（窗口直接关）
         app.save().unwrap();
-        assert!(!app.has_unsaved_changes());
         app.close_confirm = false;
         app.request_window_close(&ctx);
-        assert!(app.request_close, "保存后关窗不应再拦");
+        assert!(!app.close_confirm);
+        assert!(!app.allow_close);
+        // 有改动 → 关闭 → 确认框 → 选「不保存」→ 放行，下一次关闭事件不再询问
+        app.edit.enabled = false;
+        assert!(app.has_unsaved_changes());
+        app.close_confirm = false;
+        app.request_window_close(&ctx);
+        assert!(app.close_confirm, "有改动时应弹确认框");
+        app.confirm_close(&ctx);
+        assert!(app.allow_close, "确认关闭后应放行");
+        assert!(!app.close_confirm);
+        app.request_window_close(&ctx);
+        assert!(!app.close_confirm, "已确认关闭后不应重复询问");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

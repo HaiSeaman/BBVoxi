@@ -279,38 +279,14 @@ impl Config {
             .collect();
     }
 
-    /// 用户自定义目标语言（用于提示模型）。
-    pub fn custom_target(&self) -> &str {
-        self.custom_target_language.trim()
-    }
-
-    /// 当前生效的目标语言给模型看的名字。
-    pub fn target_language_for_model(&self) -> String {
-        lang::model_target(&self.target_language, &self.custom_target_language)
-    }
-
-    /// 当前生效的目标语言中文显示名。
-    pub fn target_language_display(&self) -> String {
-        if self.target_language == CUSTOM_LANGUAGE {
-            let custom = self.custom_target_language.trim();
-            if custom.is_empty() {
-                "自定义（未填写）".into()
-            } else {
-                format!("自定义：{custom}")
-            }
-        } else {
-            lang::display_name(&self.target_language)
-        }
-    }
-
     /// 当前翻译模式。
     pub fn mode_enum(&self) -> Mode {
         Mode::from_code(&self.mode)
     }
 
-    /// 当前翻译风格。
-    pub fn style_enum(&self) -> Style {
-        Style::from_code(&self.style)
+    /// 当前生效的目标语言给模型看的名字。
+    pub fn target_language_for_model(&self) -> String {
+        lang::model_target(&self.target_language, &self.custom_target_language)
     }
 
     /// 启用的术语（过滤空条目与禁用条目）。
@@ -376,7 +352,8 @@ fn truncate_chars(s: &str, max: usize) -> String {
 }
 
 /// 校验 API Base URL：仅允许标准 `https://`；本地模型服务可显式使用 `http://`
-/// 指向回环地址（localhost / 127.0.0.1 / [::1]）。不允许其它明文 HTTP 与携带凭据的 URL。
+/// 指向回环地址（localhost / 127.0.0.1 / [::1]）。不允许其它明文 HTTP、携带凭据（`@`）、
+/// 查询串/片段（`?`/`#`）或用户名密码的 URL。
 pub fn validate_base_url(url: &str) -> Result<(), String> {
     let u = url.trim();
     if u.is_empty() {
@@ -388,28 +365,25 @@ pub fn validate_base_url(url: &str) -> Result<(), String> {
     if u.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("API 地址不能包含空格或控制字符".into());
     }
+    if u.contains('@') {
+        return Err("API 地址不能包含用户名或密码（@）".into());
+    }
+    if u.contains('?') || u.contains('#') {
+        return Err("API 地址不能包含查询参数（?）或片段（#）".into());
+    }
     let lower = u.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("https://") {
-        if rest.is_empty() || rest.starts_with('/') {
+    if lower.strip_prefix("https://").is_some() {
+        let rest = &u["https://".len()..];
+        let host = url_host(rest);
+        if host.is_empty() || host.starts_with('/') {
             return Err("API 地址缺少主机名，例如 https://api.example.com/v1".into());
         }
         return Ok(());
     }
-    if let Some(rest) = lower.strip_prefix("http://") {
-        let host_port = rest.split('/').next().unwrap_or("");
-        let host = if host_port.starts_with('[') {
-            host_port
-                .split(']')
-                .next()
-                .map(|h| format!("{h}]"))
-                .unwrap_or_default()
-        } else {
-            host_port.split(':').next().unwrap_or("").to_string()
-        };
-        let loopback = host == "localhost"
-            || host == "127.0.0.1"
-            || host == "[::1]"
-            || host.starts_with("127.");
+    if lower.strip_prefix("http://").is_some() {
+        let rest = &u["http://".len()..];
+        let host = url_host(rest);
+        let loopback = host == "localhost" || host == "[::1]" || is_ipv4_loopback(&host);
         if !loopback {
             return Err(
                 "出于安全考虑，API 地址必须使用 https://；只有本机模型服务才允许 http://localhost 或 http://127.0.0.1"
@@ -419,6 +393,36 @@ pub fn validate_base_url(url: &str) -> Result<(), String> {
         return Ok(());
     }
     Err("API 地址必须以 https:// 开头（本机服务可用 http://localhost 或 http://127.0.0.1）".into())
+}
+
+/// 是否是 127.0.0.0/8 的回环 IPv4 地址（四段 0~255 的十进制数且第一段为 127）。
+fn is_ipv4_loopback(host: &str) -> bool {
+    let parts: Vec<&str> = host.split('.').collect();
+    parts.len() == 4
+        && parts[0] == "127"
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && p.len() <= 3
+                && p.chars().all(|c| c.is_ascii_digit())
+                && p.parse::<u8>().is_ok()
+        })
+}
+
+/// 取 URL `host[:port]` 部分的主机名（小写化，IPv6 保留方括号）。
+fn url_host(rest: &str) -> String {
+    let host_port = rest.split('/').next().unwrap_or("");
+    if let Some(stripped) = host_port.strip_prefix('[') {
+        match stripped.split(']').next() {
+            Some(h) => format!("[{}]", h.to_ascii_lowercase()),
+            None => String::new(),
+        }
+    } else {
+        host_port
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    }
 }
 
 /// 拼接 Chat Completions 完整地址：去掉 Base URL 末尾的 `/`，并在用户误填了
@@ -518,6 +522,8 @@ pub struct LoadOutcome {
     pub recovered_from: Option<PathBuf>,
     /// 配置文件不存在（按默认配置）。
     pub created_default: bool,
+    /// 读取失败（非"不存在"的文件错误，例如权限不足/被占用）：配置按默认值继续，但界面要提示。
+    pub read_error: Option<String>,
 }
 
 /// 从指定路径加载配置：不存在按默认；损坏先备份 `.json.bad` 再按默认；字段异常归一化。
@@ -529,13 +535,15 @@ pub fn load_config_from(path: &Path) -> LoadOutcome {
                 config: Config::default(),
                 recovered_from: None,
                 created_default: true,
+                read_error: None,
             }
         }
-        Err(_) => {
+        Err(e) => {
             return LoadOutcome {
                 config: Config::default(),
                 recovered_from: None,
                 created_default: false,
+                read_error: Some(format!("读取配置文件失败：{e}")),
             }
         }
     };
@@ -547,6 +555,7 @@ pub fn load_config_from(path: &Path) -> LoadOutcome {
                 config: cfg,
                 recovered_from: None,
                 created_default: false,
+                read_error: None,
             }
         }
         Err(_) => {
@@ -555,14 +564,10 @@ pub fn load_config_from(path: &Path) -> LoadOutcome {
                 config: Config::default(),
                 recovered_from: backup,
                 created_default: false,
+                read_error: None,
             }
         }
     }
-}
-
-/// 加载默认路径的配置。
-pub fn load_config() -> LoadOutcome {
-    load_config_from(&config_path())
 }
 
 /// 保存配置到指定路径（先归一化再原子写盘，失败明确返回中文原因）。
@@ -574,11 +579,6 @@ pub fn save_config_to(path: &Path, config: &Config) -> Result<(), String> {
         return Err("配置内容过大（超过 256 KB）".into());
     }
     atomic_write(path, &bytes)
-}
-
-/// 保存到默认路径。
-pub fn save_config(config: &Config) -> Result<(), String> {
-    save_config_to(&config_path(), config)
 }
 
 #[cfg(test)]
@@ -674,7 +674,6 @@ mod tests {
         assert_eq!(c.target_language, CUSTOM_LANGUAGE);
         assert_eq!(c.custom_target_language, "swahili");
         assert_eq!(c.target_language_for_model(), "swahili");
-        assert!(c.target_language_display().contains("swahili"));
 
         let mut c = Config {
             target_language: "__custom__".into(),
@@ -694,6 +693,7 @@ mod tests {
             "https://openrouter.ai/api/v1",
             "http://localhost:11434/v1",
             "http://127.0.0.1:8000/v1",
+            "http://127.0.0.2:8000/v1",
             "http://[::1]:8080/v1",
         ] {
             assert!(validate_base_url(good).is_ok(), "应允许：{good}");
@@ -706,6 +706,11 @@ mod tests {
             "https://",
             "https://bad url/v1",
             "http://10.0.0.5:8000/v1",
+            "https://user:pass@api.example.com/v1",
+            "http://localhost.evil.com/v1",
+            "http://127.evil.com/v1",
+            "http://127.0.0.999:8000/v1",
+            "https://api.example.com/v1#frag",
         ] {
             let err = validate_base_url(bad).unwrap_err();
             assert!(!err.is_empty(), "应拒绝：{bad}");

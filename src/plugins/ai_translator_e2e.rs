@@ -17,12 +17,26 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// 模拟 OpenAI Chat Completions 服务：按 `delay` 延迟后返回固定译文。
-fn spawn_mock_api(delay: Duration) -> (String, Arc<AtomicBool>) {
+///
+/// 返回 `(base_url, 收到的请求数, 是否收到 Authorization 头, 停止标记)`：
+/// 请求数用于断言"关闭翻译不请求 API"，密钥头用于断言"密钥确实随请求发送"。
+fn spawn_mock_api(
+    delay: Duration,
+) -> (
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<AtomicBool>,
+    Arc<AtomicBool>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("绑定模拟服务端口失败");
     let addr = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let requests_flag = Arc::clone(&requests);
+    let saw_auth = Arc::new(AtomicBool::new(false));
+    let saw_auth_flag = Arc::clone(&saw_auth);
     std::thread::spawn(move || {
         while !stop_flag.load(Ordering::Acquire) {
             match listener.accept() {
@@ -49,6 +63,9 @@ fn spawn_mock_api(delay: Duration) -> (String, Arc<AtomicBool>) {
                                                 if k.eq_ignore_ascii_case("content-length") {
                                                     content_length = v.trim().parse().unwrap_or(0);
                                                 }
+                                                if k.eq_ignore_ascii_case("authorization") {
+                                                    saw_auth_flag.store(true, Ordering::Release);
+                                                }
                                             }
                                         }
                                     }
@@ -59,6 +76,7 @@ fn spawn_mock_api(delay: Duration) -> (String, Arc<AtomicBool>) {
                             }
                         }
                     }
+                    requests_flag.fetch_add(1, Ordering::AcqRel);
                     if !delay.is_zero() {
                         std::thread::sleep(delay);
                     }
@@ -81,7 +99,7 @@ fn spawn_mock_api(delay: Duration) -> (String, Arc<AtomicBool>) {
             }
         }
     });
-    (format!("http://{addr}/v1"), stop)
+    (format!("http://{addr}/v1"), requests, saw_auth, stop)
 }
 
 fn plugin_dist_dir() -> PathBuf {
@@ -94,7 +112,7 @@ fn plugin_dist_dir() -> PathBuf {
         .join("bbvoxi-ai-translator")
 }
 
-fn base_config(api_base: &str, enabled: bool) -> serde_json::Value {
+fn base_config(api_base: &str, enabled: bool, api_key_enc: &str) -> serde_json::Value {
     json!({
         "config_version": 1,
         "enabled": enabled,
@@ -107,7 +125,7 @@ fn base_config(api_base: &str, enabled: bool) -> serde_json::Value {
         "custom_prompt": "",
         "api": {
             "base_url": api_base,
-            "api_key_enc": "",
+            "api_key_enc": api_key_enc,
             "model": "mock-model",
             "timeout_ms": 3000,
             "temperature_enabled": false,
@@ -119,6 +137,42 @@ fn base_config(api_base: &str, enabled: bool) -> serde_json::Value {
         "debug_log": false,
         "theme": "system"
     })
+}
+
+/// 测试用的 DPAPI 密文（模拟设置窗口保存的密钥）。
+fn test_key_enc() -> String {
+    // 直接调插件工程导出的 secret 模块不现实（独立工程），这里用 Windows DPAPI 自己加密一次：
+    // 与插件 secret.rs 同一套 API（CryptProtectData + Base64）。
+    use base64::Engine as _;
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let mut input = b"sk-e2e-test-key".to_vec();
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: input.len() as u32,
+        pbData: input.as_mut_ptr(),
+    };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptProtectData(
+            &in_blob,
+            windows::core::PCWSTR::null(),
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out,
+        )
+        .expect("DPAPI 加密测试密钥失败");
+    }
+    let bytes = unsafe {
+        let s = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(
+            out.pbData as *mut core::ffi::c_void,
+        )));
+        s
+    };
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 #[test]
@@ -170,10 +224,14 @@ fn ai_translator_e2e_install_translate_fail_cancel_disable_uninstall() {
     // 文本处理默认关闭
     assert!(!mgr.has_text_transform());
 
-    // —— 3) 写入配置（模拟用户保存设置；这里 API 密钥为空，模拟服务不校验密钥） ——
-    let (api_base, stop_api) = spawn_mock_api(Duration::from_millis(30));
-    mgr.write_config("bbvoxi-ai-translator", &base_config(&api_base, true))
-        .unwrap();
+    // —— 3) 写入配置（模拟用户保存设置：地址 + 模型 + DPAPI 加密密钥） ——
+    let key_enc = test_key_enc();
+    let (api_base, requests, saw_auth, stop_api) = spawn_mock_api(Duration::from_millis(30));
+    mgr.write_config(
+        "bbvoxi-ai-translator",
+        &base_config(&api_base, true, &key_enc),
+    )
+    .unwrap();
 
     // 未开启「处理识别结果」：不拦截、不启动进程
     assert!(mgr
@@ -190,15 +248,29 @@ fn ai_translator_e2e_install_translate_fail_cancel_disable_uninstall() {
         .expect("应翻译成功");
     assert_eq!(out, "Let's meet at 3 p.m. today to discuss this project.");
     assert_eq!(applied, vec!["bbvoxi-ai-translator".to_string()]);
-    assert_eq!(mgr.running_count(), 1, "翻译时按需启动进程");
+    assert!(mgr.running_count() == 1, "翻译时按需启动进程");
     let pid = mgr.get("bbvoxi-ai-translator").unwrap().pid.unwrap();
     assert!(super::process::process_alive(pid));
+    // 密钥确实随请求发出（验证 DPAPI 密文 → 明文 → Authorization 头整条链路）
+    assert!(
+        saw_auth.load(Ordering::Acquire),
+        "请求应携带 Authorization 头"
+    );
+    assert_eq!(requests.load(Ordering::Acquire), 1, "一次翻译只发一次请求");
 
-    // —— 5) 关闭翻译开关（插件配置 enabled=false）：原样返回识别文本 ——
-    mgr.write_config("bbvoxi-ai-translator", &base_config(&api_base, false))
-        .unwrap();
+    // —— 5) 关闭翻译开关（插件配置 enabled=false）：原样返回识别文本、不发请求 ——
+    mgr.write_config(
+        "bbvoxi-ai-translator",
+        &base_config(&api_base, false, &key_enc),
+    )
+    .unwrap();
     let (out, _) = mgr.transform_text("原样文字").expect("应返回原文");
     assert_eq!(out, "原样文字");
+    assert_eq!(
+        requests.load(Ordering::Acquire),
+        1,
+        "关闭翻译后不能再请求 API"
+    );
 
     // —— 6) 失败回退：API 不可达时保留原文，不丢字 ——
     let dead_port = {
@@ -207,7 +279,7 @@ fn ai_translator_e2e_install_translate_fail_cancel_disable_uninstall() {
         drop(l);
         p
     };
-    let mut bad = base_config(&format!("http://127.0.0.1:{dead_port}/v1"), true);
+    let mut bad = base_config(&format!("http://127.0.0.1:{dead_port}/v1"), true, &key_enc);
     bad["api"]["timeout_ms"] = json!(1500);
     mgr.write_config("bbvoxi-ai-translator", &bad).unwrap();
     let started = Instant::now();
@@ -220,9 +292,13 @@ fn ai_translator_e2e_install_translate_fail_cancel_disable_uninstall() {
 
     // —— 7) 取消：处理期间置位取消标记 → 立刻返回 Cancelled，不输出迟到结果 ——
     stop_api.store(true, Ordering::Release);
-    let (slow_api, stop_slow) = spawn_mock_api(Duration::from_millis(2500));
-    mgr.write_config("bbvoxi-ai-translator", &base_config(&slow_api, true))
-        .unwrap();
+    let (slow_api, slow_requests, _slow_auth, stop_slow) =
+        spawn_mock_api(Duration::from_millis(2500));
+    mgr.write_config(
+        "bbvoxi-ai-translator",
+        &base_config(&slow_api, true, &key_enc),
+    )
+    .unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&cancel);
     let setter = std::thread::spawn(move || {
@@ -238,11 +314,19 @@ fn ai_translator_e2e_install_translate_fail_cancel_disable_uninstall() {
         "取消应尽快返回，不等 2.5 秒慢请求：{:?}",
         started.elapsed()
     );
+    assert_eq!(
+        slow_requests.load(Ordering::Acquire),
+        1,
+        "取消前应已发出一请求且不重试"
+    );
     stop_slow.store(true, Ordering::Release);
     // 取消后插件仍可用：换回正常模拟服务，下一次翻译拿到自己的结果
-    let (api_base2, stop_api2) = spawn_mock_api(Duration::from_millis(20));
-    mgr.write_config("bbvoxi-ai-translator", &base_config(&api_base2, true))
-        .unwrap();
+    let (api_base2, _req2, _auth2, stop_api2) = spawn_mock_api(Duration::from_millis(20));
+    mgr.write_config(
+        "bbvoxi-ai-translator",
+        &base_config(&api_base2, true, &key_enc),
+    )
+    .unwrap();
     let (out, _) = mgr.transform_text("取消之后的新请求").unwrap();
     assert_eq!(out, "Let's meet at 3 p.m. today to discuss this project.");
     stop_api2.store(true, Ordering::Release);
@@ -354,9 +438,13 @@ fn ai_translator_crash_and_broken_config_do_not_break_host() {
     mgr.set_enabled("bbvoxi-ai-translator", true, None).unwrap();
     mgr.set_text_transform_enabled("bbvoxi-ai-translator", true)
         .unwrap();
-    let (api_base, stop_api) = spawn_mock_api(Duration::from_millis(20));
-    mgr.write_config("bbvoxi-ai-translator", &base_config(&api_base, true))
-        .unwrap();
+    let key_enc = test_key_enc();
+    let (api_base, _req, _auth, stop_api) = spawn_mock_api(Duration::from_millis(20));
+    mgr.write_config(
+        "bbvoxi-ai-translator",
+        &base_config(&api_base, true, &key_enc),
+    )
+    .unwrap();
     // 先成功一次，确保进程在运行（原文要足够长，模拟译文约 50 字符，过短会触发异常长度校验）
     assert!(mgr
         .transform_text("今天下午三点我们一起开会讨论这个项目。")
@@ -401,8 +489,11 @@ fn ai_translator_crash_and_broken_config_do_not_break_host() {
         "损坏的配置应先另存备份"
     );
     // 损坏之后主程序与插件仍可正常服务：恢复有效配置后再次翻译成功
-    mgr.write_config("bbvoxi-ai-translator", &base_config(&api_base, true))
-        .unwrap();
+    mgr.write_config(
+        "bbvoxi-ai-translator",
+        &base_config(&api_base, true, &key_enc),
+    )
+    .unwrap();
     let (out, _) = mgr
         .transform_text("配置恢复后的翻译请求")
         .expect("恢复配置后应能正常翻译");

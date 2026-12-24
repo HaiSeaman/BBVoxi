@@ -33,6 +33,3 @@ pub const CAPABILITIES: [&str; 1] = ["text_transform"];
 pub const EVENTS: [&str; 0] = [];
 /// 插件声明的权限（读输入文本、返回文本、读写自己配置）。
 pub const PERMISSIONS: [&str; 3] = ["read_input_text", "return_text", "own_config"];
-
-/// 默认主题：跟随系统浅色/深色。
-pub const DEFAULT_THEME: &str = "system";
