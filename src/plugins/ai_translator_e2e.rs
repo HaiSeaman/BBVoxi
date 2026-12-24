@@ -40,16 +40,14 @@ fn spawn_mock_api(delay: Duration) -> (String, Arc<AtomicBool>) {
                             Ok(n) => {
                                 buf.extend_from_slice(&tmp[..n]);
                                 if !header_done {
-                                    if let Some(pos) =
-                                        buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
                                     {
                                         header_done = true;
                                         let head = String::from_utf8_lossy(&buf[..pos]).to_string();
                                         for line in head.lines() {
                                             if let Some((k, v)) = line.split_once(':') {
                                                 if k.eq_ignore_ascii_case("content-length") {
-                                                    content_length =
-                                                        v.trim().parse().unwrap_or(0);
+                                                    content_length = v.trim().parse().unwrap_or(0);
                                                 }
                                             }
                                         }
@@ -151,11 +149,17 @@ fn ai_translator_e2e_install_translate_fail_cancel_disable_uninstall() {
     assert!(!info.enabled, "安装后默认禁用");
     assert_eq!(info.state, PluginState::Disabled);
     assert!(info.has_settings, "应识别 settings_entry 并显示设置入口");
-    assert_eq!(info.permissions, vec!["read_input_text", "return_text", "own_config"]);
+    assert_eq!(
+        info.permissions,
+        vec!["read_input_text", "return_text", "own_config"]
+    );
     assert!(info.events.is_empty(), "不申请事件权限");
     assert_eq!(info.capabilities, vec!["text_transform"]);
     assert!(info.text_transform_timeout_ms == 10_000);
-    assert!(program.join("bbvoxi-ai-translator").join("settings.exe").is_file());
+    assert!(program
+        .join("bbvoxi-ai-translator")
+        .join("settings.exe")
+        .is_file());
     assert_eq!(mgr.running_count(), 0, "安装不启动进程");
 
     // —— 2) 启用并授权（不立即启动进程） ——
@@ -172,7 +176,9 @@ fn ai_translator_e2e_install_translate_fail_cancel_disable_uninstall() {
         .unwrap();
 
     // 未开启「处理识别结果」：不拦截、不启动进程
-    assert!(mgr.transform_text("今天下午三点我们一起开会讨论这个项目。").is_none());
+    assert!(mgr
+        .transform_text("今天下午三点我们一起开会讨论这个项目。")
+        .is_none());
     assert_eq!(mgr.running_count(), 0);
 
     // —— 4) 用户显式开启文本处理 → 翻译成功 ——
@@ -182,10 +188,7 @@ fn ai_translator_e2e_install_translate_fail_cancel_disable_uninstall() {
     let (out, applied) = mgr
         .transform_text("今天下午三点我们一起开会讨论这个项目。")
         .expect("应翻译成功");
-    assert_eq!(
-        out,
-        "Let's meet at 3 p.m. today to discuss this project."
-    );
+    assert_eq!(out, "Let's meet at 3 p.m. today to discuss this project.");
     assert_eq!(applied, vec!["bbvoxi-ai-translator".to_string()]);
     assert_eq!(mgr.running_count(), 1, "翻译时按需启动进程");
     let pid = mgr.get("bbvoxi-ai-translator").unwrap().pid.unwrap();
@@ -241,19 +244,24 @@ fn ai_translator_e2e_install_translate_fail_cancel_disable_uninstall() {
     mgr.write_config("bbvoxi-ai-translator", &base_config(&api_base2, true))
         .unwrap();
     let (out, _) = mgr.transform_text("取消之后的新请求").unwrap();
-    assert_eq!(
-        out,
-        "Let's meet at 3 p.m. today to discuss this project."
-    );
+    assert_eq!(out, "Let's meet at 3 p.m. today to discuss this project.");
     stop_api2.store(true, Ordering::Release);
 
     // —— 8) 禁用：进程停止、配置保留、文本处理开关关闭 ——
-    let info = mgr.set_enabled("bbvoxi-ai-translator", false, None).unwrap();
+    let info = mgr
+        .set_enabled("bbvoxi-ai-translator", false, None)
+        .unwrap();
     assert!(!info.enabled);
     assert_eq!(info.state, PluginState::Disabled);
     assert_eq!(mgr.running_count(), 0);
-    assert!(!super::process::process_alive(pid), "禁用后插件进程必须退出");
-    assert!(data.join("bbvoxi-ai-translator").join("config.json").is_file());
+    assert!(
+        !super::process::process_alive(pid),
+        "禁用后插件进程必须退出"
+    );
+    assert!(data
+        .join("bbvoxi-ai-translator")
+        .join("config.json")
+        .is_file());
     assert!(!mgr.has_text_transform());
 
     // —— 9) 更新（同 ID 新版本号）：保留用户配置、旧进程已停、新版本可用 ——
@@ -281,7 +289,10 @@ fn ai_translator_e2e_install_translate_fail_cancel_disable_uninstall() {
     assert!(summary.data_kept);
     assert!(!program.join("bbvoxi-ai-translator").exists());
     assert!(mgr.list().is_empty());
-    assert!(data.join("bbvoxi-ai-translator").join("config.json").is_file());
+    assert!(data
+        .join("bbvoxi-ai-translator")
+        .join("config.json")
+        .is_file());
     // 彻底卸载（连同配置）
     mgr.install_from_dir(&dist).unwrap();
     let summary = mgr.uninstall("bbvoxi-ai-translator", true).unwrap();
@@ -307,7 +318,10 @@ fn ai_translator_manifest_passes_host_validation() {
     assert_eq!(m.api_version, 1);
     assert_eq!(m.capabilities, vec!["text_transform"]);
     assert!(m.events.is_empty(), "不订阅事件（最小权限）");
-    assert_eq!(m.permissions, vec!["read_input_text", "return_text", "own_config"]);
+    assert_eq!(
+        m.permissions,
+        vec!["read_input_text", "return_text", "own_config"]
+    );
     assert!(!m.enabled_by_default, "不得默认启用");
     assert_eq!(m.entry, "plugin.exe");
     assert_eq!(m.settings_entry.as_deref(), Some("settings.exe"));
@@ -381,7 +395,9 @@ fn ai_translator_crash_and_broken_config_do_not_break_host() {
         ),
     }
     assert!(
-        data.join("bbvoxi-ai-translator").join("config.json.bad").is_file(),
+        data.join("bbvoxi-ai-translator")
+            .join("config.json.bad")
+            .is_file(),
         "损坏的配置应先另存备份"
     );
     // 损坏之后主程序与插件仍可正常服务：恢复有效配置后再次翻译成功
@@ -390,10 +406,7 @@ fn ai_translator_crash_and_broken_config_do_not_break_host() {
     let (out, _) = mgr
         .transform_text("配置恢复后的翻译请求")
         .expect("恢复配置后应能正常翻译");
-    assert_eq!(
-        out,
-        "Let's meet at 3 p.m. today to discuss this project."
-    );
+    assert_eq!(out, "Let's meet at 3 p.m. today to discuss this project.");
     stop_api.store(true, Ordering::Release);
     mgr.shutdown();
     let _ = std::fs::remove_dir_all(&root);

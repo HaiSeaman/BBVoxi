@@ -23,8 +23,8 @@ pub mod transport;
 pub use manager::{PluginManager, PluginState, TransformOutcome};
 
 #[cfg(test)]
+mod ai_translator_e2e;
+#[cfg(test)]
 pub mod perf_probe;
 #[cfg(test)]
 pub mod test_support;
-#[cfg(test)]
-mod ai_translator_e2e;
