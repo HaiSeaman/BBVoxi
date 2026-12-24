@@ -3,7 +3,7 @@
 > 目标：把三家语音识别服务**官方真实支持**的可调功能，做成软件里看得见、拨得动、拨了真生效的开关；
 > 同时把现在那些「拨了也不接线」的假开关修掉。
 >
-> 核对时间：2026-12-15；最新增补：2026-12-24（v1.9.2，见 §二十六；v1.9.1 见 §二十五；v1.9.0 见 §二十四；v1.8.2 见 §二十三；v1.8.1 见 §二十二；v1.8.0 见 §二十一）。官方文档随时会变，所有结论都标了来源链接（见文末）。
+> 核对时间：2026-12-15；最新增补：2026-12-25（v1.10.0，见 §二十七；v1.9.2 见 §二十六；v1.9.1 见 §二十五；v1.9.0 见 §二十四；v1.8.2 见 §二十三；v1.8.1 见 §二十二；v1.8.0 见 §二十一）。官方文档随时会变，所有结论都标了来源链接（见文末）。
 >
 > **状态：已实施，随 v1.5.0（2026-12-15）发布。** 实施结果与偏差记录见 §5.4 与 §7 的说明；
 > 实际测试为 258 条通过 / 0 失败 / 8 条标 `ignore` 的手动用例。
@@ -1258,5 +1258,19 @@ HMAC-SHA1 签名；而 **腾讯云 TokenHub 大模型服务平台**的语音识�
 - **历史记录虚拟滚动（`src/ui.rs`）**：`ScrollArea::show_rows`（`HISTORY_ROW_H=42.0`、`HISTORY_ROW_GAP=5.0`，测试钉住 47px 行距），只排版/绘制可见几十条；500 条中文样本 Service 页私有增量 18,372KB→3,664KB、工作集增量 30,400KB→15,476KB、字体图集 4MB→2MB、galleys 1039→53。
 - **验证（v1.9.2）**：`cargo fmt --all -- --check`、`cargo check --locked`、`cargo clippy --all-targets --locked -- -D warnings` 零警告；`cargo test --locked` **561 通过 / 0 失败 / 11 ignored**（v1.9.1 为 550/11，新增 11 条）；`cargo test --release` 验证字体为 Borrowed；`cargo build --release --locked` 成功（本机 Rust 1.100.1）；产物 `dist\BBVoxi-1.9.2.exe`，**11,126,784 字节**，SHA-256 `7C613F754AD17CFB01DF33A196DF3112A62E709D89CE48B97BAAADFD746096C6`。
 - **未实测项**：未做 GUI / 弹窗人工测试；未用真实 API Key 在线回归 ASR（ASR 代码零改动）；未连接真实 WebDAV 服务器做本版在线回归（用模拟 WebDAV 服务器覆盖 403→MKCOL 行为）；11 条 ignored 手动用例未运行。
+
+---
+
+## 二十七、v1.10.0 补充：输入模式隔离、通用插件语音快捷键与插件系统正式发布（2026-12-25，当前实现）
+
+> 本节是 v1.10.0 的现行状态说明；**语音识别三家协议、开关字段与请求参数没有任何变化**，`src/asr/` 本版零改动，§十九～§二十六中的 ASR 实现与开关映射仍为当前版本；v1.10.0 的语音输入分流、插件系统、AI 翻译插件与界面现状以本节为准。完整记录见 [RELEASE_v1.10.0.md](./RELEASE_v1.10.0.md)、[版本简介](./v1.10.0-版本简介.md)、[插件语音输入与自定义快捷键实现报告](./插件语音输入与自定义快捷键实现报告.md)、[插件系统开发文档](./插件系统开发文档.md)。
+
+- **不改 ASR / 配置版本**：千问 / 豆包 / 混元 (腾讯云) 识别客户端（`src/asr/`）零改动；配置版本仍为 3，`Config` 仅新增 `plugin_voice: PluginVoiceConfig { enabled, hotkey }`（`#[serde(default)]`，默认 `enabled=true`、`hotkey="win+alt"`），老配置缺少该段自动用默认值、不清空任何现有设置；`perf.json` 结构版本仍 4；直接依赖仍 23 个无增删，`Cargo.lock` 仅 `bbvoxi` 版本号变为 `1.10.0`。
+- **修复随机中英文输出（`src/session.rs`、`src/hotkey.rs`）**：旧逻辑在 `run_session` 识别最终文本处无条件判断 `has_text_transform()` 并调用启用文本处理的插件，普通 `Ctrl + Win` 也被拦截；AI 翻译成功返回英文、失败/超时按协议回退中文，表现为同一快捷键时中时英。现在 `Cmd::Start(InputMode)` 在按快捷键创建会话时确定模式（`Normal` / `Plugin`），整场不变：`Normal` 永不调用任何插件、不发送 `asr_result`，只输出识别原文；`Test` 不处理；`Plugin` 走通用插件语音入口。`hotkey.rs` 新增 `VoiceMode`、`set_plugin_current` / `plugin_current`、`decide_with`（同时监听普通与插件两组组合）、`Hold.armed_mode`/`armed_combo`（整场固定）、`Hotkey::same_combo`、`validate_hotkey`、`system_reserved_hazard`、`system_shortcut_warning`。
+- **通用插件语音快捷键（`src/config.rs`、`src/ui.rs`、`src/overlay.rs`）**：默认 `Win + Alt`（不绑定翻译插件 ID），位于「插件管理 → 已安装插件 → 详情 → 插件语音输入」卡片：启用开关、当前快捷键键帽与「默认组合键/自定义」徽章、修改快捷键（录制→「请按下新的组合键」→显示识别结果→校验→确认保存立即生效/取消）、恢复默认、当前使用的文本处理插件下拉框（只列已启用+兼容+声明 `text_transform`+已授权 `read_input_text`+`return_text` 的插件，单个活动插件，不自动串联）。录制期间钩子 `paused=true` 不触发语音识别；与普通语音快捷键冲突（与顺序无关）、无效组合（空/单独修饰键/无修饰键普通键）、Win+L / Ctrl+Alt+Delete 等系统保留组合及 Win+E、Win+Alt+R 等常见系统组合拒绝保存并保留原设置；写盘失败回滚；界面如实说明无法可靠检测全部系统级冲突。插件处理期间状态胶囊/托盘/悬浮条显示通用「插件处理中」（不写「翻译中」）；插件语音会话的悬浮条波形轻微偏蓝紫区分（普通悬浮条外观不变）。
+- **插件系统正式版（`src/plugins/manager.rs`）**：删除全局 `has_text_transform` / `set_text_transform_enabled` / 多插件串联 `transform_text_cancelable` 及插件卡片「处理识别结果」开关、启用弹窗「启用并开启文本处理」；新增 `text_transform_candidates`、`is_text_transform_candidate`、`active_text_plugin` / `active_text_plugin_ready`、`set_active_text_plugin`（持久化 `state.json.active_text_plugin`）、`transform_text_with_plugin`（单插件调用，超时取该插件声明值）、`text_transform_timeout_of`；无可用插件或所选插件被禁用/卸载/失权时提示重新选择，不悄悄退回普通语音输入。协议 `api_version = 1`、清单字段与权限白名单不变，旧插件无需重新编译。
+- **第一个正式业务插件 AI 翻译（`plugins/bbvoxi-ai-translator/` 1.0.0）**：独立 Cargo 工程（`plugin.exe` 运行时 + `settings.exe` 独立设置窗口）；OpenAI Chat Completions 兼容接口、12 种内置语言 + 自定义、固定目标/智能双向/智能语言识别 3 种模式、5 种风格 + 自定义提示词、术语表（≤200 条）、测试连接、独立「翻译测试」、DPAPI 加密密钥、不打印原文/译文/密钥；失败/超时/取消一律保留原文；`text_transform_timeout_ms = 10000`、`settings_entry = "settings.exe"`；不随主程序 exe 发布，Release 产物在工作区 `dist\plugins\bbvoxi-ai-translator\`。
+- **验证（v1.10.0）**：`cargo test --bin bbvoxi` **660 passed / 0 failed / 14 ignored**（原 649 项 + 新增 11 项）；`cargo test --release --bin bbvoxi -- --ignored ai_translator` **2 passed**；`cargo clippy --bin bbvoxi --all-targets -- -D warnings` 零警告；`cargo fmt` 通过；AI 翻译插件工程单元 46 + 模拟 API 19 + 协议端到端 9 全部通过；`cargo build --release --locked` 成功（本机 Rust 1.100.1）；发布包 `dist\BBVoxi-1.10.0.exe`，大小与 SHA-256 见 [RELEASE_v1.10.0.md](./RELEASE_v1.10.0.md)。
+- **未实测项**：未做 GUI 真人点击测试（详情页/快捷键录制/悬浮条）；未用真实键盘验证 `Win + Alt` / 自定义组合手感及与 Windows `Win+Alt+*` 系统冲突；未用真实麦克风 + 真实语音服务做普通/插件快速交替；未用真实翻译 API 密钥联网测试（全部本地模拟服务）；14 条 ignored 手动用例未运行。
 
 ---

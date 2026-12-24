@@ -120,7 +120,7 @@ impl Host {
             "kind": "hello",
             "data": {
                 "plugin_id": "bbvoxi-ai-translator",
-                "host_version": "1.9.3-test",
+                "host_version": "1.10.0-test",
                 "api_version": 1,
                 "capabilities": ["text_transform"],
                 "events": [],
