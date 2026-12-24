@@ -75,6 +75,7 @@ windows = { version = "0.62.2", features = [
     "Win32_Media_Audio",              # PlaySoundW：开始录音「咚」、识别完成「叮」的提示音
     "Win32_Security",                 # 插件系统：CreateJobObjectW 空安全属性需要该特性开关
     "Win32_System_JobObjects",        # 插件系统：Job Object 管理子进程（主程序退出/崩溃自动回收）
+    "Win32_UI_Shell_Common",          # 插件系统：本地安装插件的原生文件夹选择器（SHBrowseForFolderW/ITEMIDLIST）
 ] }
 
 # 自动更新用：查 GitHub 最新发布 + 下载 exe。

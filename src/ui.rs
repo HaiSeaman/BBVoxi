@@ -395,9 +395,10 @@ fn pill_state(
     }
 }
 
-/// 设置窗口的五个页签（悬浮条已并入「系统设置」页顶部；设备互联、性能统计各自独立一页）。
+/// 设置窗口的六个页签（v1.9.3 新增「插件管理」，位于「性能统计」与「系统设置」之间；
+/// 系统设置仍固定排在最右侧）。
 ///
-/// 为什么用顶部页签而不是侧边栏：设置的分组只有 3 个，
+/// 为什么用顶部页签而不是侧边栏：设置的分组较多，
 /// 窄窗口（580px）里侧边栏要吃掉三分之一宽度；顶部页签让每个分组
 /// 独占一屏，改一个开关不用再从一堆 API Key 里翻山越岭。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -412,15 +413,18 @@ enum Tab {
     P2P,
     /// v1.9.0 性能统计：服务商模型使用时长与费用估算、识别性能、麦克风状态与最近失败
     Perf,
+    /// v1.9.3 插件管理：本地插件列表、启用/禁用、权限、安装/卸载/更新、错误与配置目录
+    Plugins,
 }
 
 impl Tab {
     /// 页签顺序：系统设置固定排在最右侧（主人要求的排序）
-    const ALL: [Tab; 5] = [
+    const ALL: [Tab; 6] = [
         Tab::Service,
         Tab::Options,
         Tab::P2P,
         Tab::Perf,
+        Tab::Plugins,
         Tab::General,
     ];
     fn label(self) -> &'static str {
@@ -430,6 +434,7 @@ impl Tab {
             Tab::General => "系统设置",
             Tab::P2P => "设备互联",
             Tab::Perf => "性能统计",
+            Tab::Plugins => "插件管理",
         }
     }
 
@@ -441,6 +446,7 @@ impl Tab {
             Tab::General => "录音悬浮条、快捷键、麦克风、提示音、开机自启、界面主题",
             Tab::P2P => "与手机 XIME 局域网配对，或通过 WebDAV 云端同步文字与图片（默认关闭）",
             Tab::Perf => "服务商模型使用时长与费用估算、识别性能、麦克风状态与最近一次识别失败",
+            Tab::Plugins => "本地插件：启用/禁用、权限授权、安装/更新/卸载与运行状态",
         }
     }
 }
@@ -535,9 +541,15 @@ pub struct SettingsApp {
     /// WebDAV 云端剪贴板同步控制器（独立后台线程，与 P2P 互不影响）
     webdav_sync: Arc<WebdavService>,
     /// 插件系统管理器（发现/启用禁用/安装卸载/权限授权、按需启动与空闲退出）
-    /// 阶段六「插件管理」页接入后去掉这行 allow
-    #[allow(dead_code)]
     plugins: crate::plugins::PluginManager,
+    /// 插件页正在等待用户确认的卸载：`(插件 ID, 是否同时删除用户配置)`
+    plugin_uninstall_confirm: Option<(String, bool)>,
+    /// 插件页正在等待用户确认的启用授权：授权后是否立即开启文本处理
+    plugin_enable_confirm: Option<String>,
+    /// 插件页「安装本地插件」选中的目录（原生文件夹选择器返回后暂存，下一帧确认）
+    plugin_install_confirm: Option<std::path::PathBuf>,
+    /// 插件页最近一次操作的结果提示（安装/卸载/刷新等，显示在卡片内）
+    plugin_notice: Option<String>,
     /// 输入手机配对码的文本框
     p2p_code_input: String,
     /// 配对码输入格式错误（前端即时校验，不经过后台）
@@ -612,6 +624,10 @@ impl SettingsApp {
             clipboard_sync,
             webdav_sync,
             plugins,
+            plugin_uninstall_confirm: None,
+            plugin_enable_confirm: None,
+            plugin_install_confirm: None,
+            plugin_notice: None,
             p2p_code_input: String::new(),
             p2p_error: None,
             p2p_remove_confirm: None,
@@ -903,9 +919,10 @@ impl SettingsApp {
     }
 
     /// 当前页签是否有后台线程持续更新、需要低频刷新界面的实时状态（设备互联页：
-    /// 配对码倒计时、P2P/WebDAV 同步状态、备份/测试连接结果）。
+    /// 配对码倒计时、P2P/WebDAV 同步状态、备份/测试连接结果；插件管理页：
+    /// 异步启动/停止中的插件状态与空闲退出后的状态刷新）。
     pub fn needs_live_refresh(&self) -> bool {
-        self.tab == Tab::P2P
+        self.tab == Tab::P2P || self.tab == Tab::Plugins
     }
 
     /// 有没有改了还没保存的内容（`main` 在收到关闭请求时问这一句）。
@@ -1008,6 +1025,11 @@ impl SettingsApp {
         self.confirm_close = false;
         self.restart_block = None;
         self.perf_clear_confirm = None;
+        // 插件页的临时确认框同样不能留到下次打开设置窗
+        self.plugin_uninstall_confirm = None;
+        self.plugin_enable_confirm = None;
+        self.plugin_install_confirm = None;
+        self.plugin_notice = None;
     }
 
     /// 界面已经不在（`ui()` 迟迟没被绘制）就结束改键捕捉，返回是否结束了。
@@ -1078,6 +1100,8 @@ impl SettingsApp {
             }
         }
         self.cloud_restore_dialog(ui.ctx(), &p);
+        // 插件页的确认框：启用授权 / 卸载 / 安装本地插件
+        self.plugin_dialogs(ui.ctx(), &p);
 
         // 底部极窄状态行：只在有错误/提示/保存反馈/更新进度/测试结果时出现，
         // 平时完全不占高度，把空间留给上面的页面（尤其是历史记录列表）。
@@ -1146,6 +1170,7 @@ impl SettingsApp {
                                     Tab::General => self.general_page(ui, &p),
                                     Tab::P2P => self.p2p_page(ui, &p),
                                     Tab::Perf => self.perf_page(ui, &p),
+                                    Tab::Plugins => self.plugins_page(ui, &p),
                                 });
                                 ui.add_space(6.0);
                             });
@@ -1227,6 +1252,9 @@ impl SettingsApp {
                     let items = &Tab::ALL;
                     let count = items.len() as f32;
                     let gap = 4.0;
+                    // 六个页签时每格约 71px：把按钮左右内边距收窄到 4px，
+                    // 四字页签（52px 字宽）加内边距刚好不溢出，最窄 520 窗口也放得下
+                    ui.spacing_mut().button_padding.x = 4.0;
                     let item_sp = ui.style().spacing.item_spacing.x;
                     let seg_gap = gap + item_sp;
                     let w = ((ui.available_width() - (count - 1.0) * seg_gap) / count).max(40.0);
@@ -2580,6 +2608,522 @@ impl SettingsApp {
                 }
             }
         });
+    }
+
+    // —— 插件管理页（v1.9.3）：本地插件列表、启用/禁用、权限、安装/更新/卸载 ——
+
+    /// 插件管理页。两张卡片：「插件管理」说明与操作 + 「已安装插件」列表。
+    ///
+    /// 所有状态都取自 `PluginManager` 快照，界面不自己判断「运行/空闲」；
+    /// 没有安装任何插件时显示空态，不启动任何进程。
+    fn plugins_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        enum PluginsAction {
+            Refresh,
+            Install,
+            Toggle(String, bool),
+            TextTransform(String, bool),
+            Start(String),
+            Stop(String),
+            Uninstall(String),
+            OpenConfigDir(String),
+            Health(String),
+        }
+        let mut action: Option<PluginsAction> = None;
+        let list = self.plugins.list();
+        let running = self.plugins.running_count();
+        let enabled_count = list.iter().filter(|p| p.enabled).count();
+
+        card(p, ui, |ui, p| {
+            card_header(
+                ui,
+                p,
+                "插件管理",
+                "独立进程运行的本地扩展（默认不启动；按需启动、空闲自动退出；插件异常不影响主程序）",
+            );
+            // 顶部说明 + 操作按钮两行（窄窗口也不挤）
+            wrap_label(
+                ui,
+                small("插件程序放在程序目录的 plugins\\<插件ID>\\，用户配置独立存在 %APPDATA%\\BBVoxi\\plugins\\<插件ID>\\（更新不覆盖配置）。")
+                    .color(p.muted),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if secondary_button(ui, p, "刷新插件列表", 112.0, FORM_CTRL_H).clicked() {
+                    action = Some(PluginsAction::Refresh);
+                }
+                if primary_button(ui, p, "安装本地插件", 112.0, FORM_CTRL_H).clicked() {
+                    action = Some(PluginsAction::Install);
+                }
+                let summary = format!(
+                    "共 {} 个 · 已启用 {} · 运行中 {}",
+                    list.len(),
+                    enabled_count,
+                    running
+                );
+                ui.label(small(summary).color(p.muted));
+            });
+            if let Some(msg) = &self.plugin_notice {
+                ui.add_space(4.0);
+                wrap_label(ui, small(msg).color(p.accent));
+            }
+            ui.add_space(4.0);
+            wrap_label(
+                ui,
+                small("权限在启用插件时由你确认授予；插件只能接收自己订阅并获授权的事件。独立进程只是故障隔离，不是操作系统级安全沙箱。")
+                    .color(p.muted),
+            );
+        });
+        ui.add_space(CARD_GAP);
+
+        card(p, ui, |ui, p| {
+            card_header(
+                ui,
+                p,
+                "已安装插件",
+                "启用后可手动检查健康或让订阅的事件按需启动；「处理识别结果」默认关闭，开启后只影响最终文本",
+            );
+            if list.is_empty() {
+                wrap_label(
+                    ui,
+                    small("还没有安装插件。点上方「安装本地插件」选择包含 plugin.json 的插件目录即可安装。")
+                        .color(p.muted),
+                );
+                return;
+            }
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                for info in &list {
+                    ui.push_id(("plugin_row", &info.id), |ui| {
+                        egui::Frame::new()
+                            .fill(p.field)
+                            .stroke(Stroke::new(1.0, p.border))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                // 标题行：名称 + 版本 + 状态胶囊（右侧）
+                                let (state_color, state_text) = plugin_state_view(&info.state, p);
+                                ui.horizontal(|ui| {
+                                    ui.label(bold_body(&info.name).color(p.text));
+                                    ui.label(small(format!("v{}", info.version)).color(p.muted));
+                                    let pill_w = status_pill_width(ui, state_text);
+                                    push_to_end(ui, pill_w);
+                                    status_pill(ui, p, state_color, state_text);
+                                });
+                                if !info.description.is_empty() {
+                                    wrap_label(ui, small(&info.description).color(p.muted));
+                                }
+                                // 元信息：ID / 作者 / 接口版本 / 空闲超时
+                                let meta = format!(
+                                    "ID：{} ｜ 作者：{} ｜ 接口版本：{} ｜ 空闲退出：{} 秒",
+                                    info.id,
+                                    if info.author.is_empty() { "—" } else { &info.author },
+                                    info.api_version.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
+                                    info.idle_timeout_secs,
+                                );
+                                wrap_label(ui, small(meta).color(p.muted));
+                                // 能力与事件
+                                if !info.capabilities.is_empty() || !info.events.is_empty() {
+                                    let mut parts = Vec::new();
+                                    if !info.capabilities.is_empty() {
+                                        parts.push(format!("能力：{}", info.capabilities.join("、")));
+                                    }
+                                    if !info.events.is_empty() {
+                                        parts.push(format!("事件：{}", info.events.join("、")));
+                                    }
+                                    wrap_label(ui, small(parts.join(" ｜ ")).color(p.muted));
+                                }
+                                // 权限：声明与已授予
+                                if !info.permissions.is_empty() {
+                                    let granted = if info.granted.is_empty() {
+                                        "尚未授权".to_string()
+                                    } else {
+                                        info.granted.join("、")
+                                    };
+                                    wrap_label(
+                                        ui,
+                                        small(format!("权限：{}（已授予：{}）", info.permissions.join("、"), granted))
+                                            .color(p.muted),
+                                    );
+                                }
+                                if let Some(err) = &info.error {
+                                    wrap_label(ui, small(format!("错误：{err}")).color(p.danger));
+                                }
+                                // 运行信息：PID / 在途任务
+                                if let Some(pid) = info.pid {
+                                    wrap_label(
+                                        ui,
+                                        small(format!("进程 PID：{pid} ｜ 在途任务：{}", info.in_flight))
+                                            .color(p.muted),
+                                    );
+                                }
+                                ui.add_space(2.0);
+                                // 操作按钮行（超过一行自动换行）
+                                ui.horizontal_wrapped(|ui| {
+                                    let can_toggle = info.state != crate::plugins::PluginState::Incompatible;
+                                    if info.enabled {
+                                        if secondary_button(ui, p, "禁用", 64.0, FORM_CTRL_H).clicked() {
+                                            action = Some(PluginsAction::Toggle(info.id.clone(), false));
+                                        }
+                                    } else if ui
+                                        .add_enabled_ui(can_toggle, |ui| {
+                                            primary_button(ui, p, "启用…", 64.0, FORM_CTRL_H)
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        action = Some(PluginsAction::Toggle(info.id.clone(), true));
+                                    }
+                                    // 文本处理开关：只有启用且声明能力时才可点
+                                    let text_capable = info.capabilities.iter().any(|c| c == "text_transform");
+                                    if info.enabled && text_capable {
+                                        let mut on = info.text_transform_enabled;
+                                        if setting_row(
+                                            ui,
+                                            p,
+                                            "处理识别结果",
+                                            if on { "已开启：最终识别文本会先交给插件处理（失败保留原文）" } else { "关闭：不拦截识别结果" },
+                                            &mut on,
+                                            true,
+                                        ) {
+                                            action = Some(PluginsAction::TextTransform(info.id.clone(), on));
+                                        }
+                                    }
+                                    let live = info.enabled
+                                        && matches!(
+                                            info.state,
+                                            crate::plugins::PluginState::Running
+                                                | crate::plugins::PluginState::Idle
+                                        );
+                                    if live && secondary_button(ui, p, "停止", 64.0, FORM_CTRL_H).clicked() {
+                                        action = Some(PluginsAction::Stop(info.id.clone()));
+                                    }
+                                    if info.enabled
+                                        && matches!(
+                                            info.state,
+                                            crate::plugins::PluginState::Available
+                                                | crate::plugins::PluginState::Stopped
+                                                | crate::plugins::PluginState::Faulted
+                                        )
+                                        && secondary_button(ui, p, "启动", 64.0, FORM_CTRL_H).clicked()
+                                    {
+                                        action = Some(PluginsAction::Start(info.id.clone()));
+                                    }
+                                    if live
+                                        && secondary_button(ui, p, "健康检查", 80.0, FORM_CTRL_H).clicked()
+                                    {
+                                        action = Some(PluginsAction::Health(info.id.clone()));
+                                    }
+                                    if secondary_button(ui, p, "打开配置目录", 96.0, FORM_CTRL_H).clicked() {
+                                        action = Some(PluginsAction::OpenConfigDir(info.id.clone()));
+                                    }
+                                    if soft_danger_button(ui, p, "卸载…", 64.0, FORM_CTRL_H, true).clicked() {
+                                        action = Some(PluginsAction::Uninstall(info.id.clone()));
+                                    }
+                                });
+                            });
+                    });
+                }
+            });
+        });
+
+        match action {
+            Some(PluginsAction::Refresh) => {
+                self.plugins.refresh();
+                self.plugin_notice = Some("已重新扫描插件目录".into());
+                self.set_status(true, "插件列表已刷新");
+            }
+            Some(PluginsAction::Install) => {
+                if let Some(dir) = pick_plugin_folder() {
+                    self.plugin_install_confirm = Some(dir);
+                }
+            }
+            Some(PluginsAction::Toggle(id, true)) => {
+                self.plugin_enable_confirm = Some(id);
+            }
+            Some(PluginsAction::Toggle(id, false)) => {
+                match self.plugins.set_enabled(&id, false, None) {
+                    Ok(_) => {
+                        self.plugin_notice = Some(format!(
+                            "已禁用插件 {id}（运行中的进程已停止，用户配置保留）"
+                        ));
+                        self.set_status(true, format!("已禁用插件 {id}"));
+                    }
+                    Err(e) => {
+                        self.plugin_notice = Some(format!("禁用失败：{e}"));
+                        self.set_status(false, format!("禁用插件失败：{e}"));
+                    }
+                }
+            }
+            Some(PluginsAction::TextTransform(id, on)) => match self
+                .plugins
+                .set_text_transform_enabled(&id, on)
+            {
+                Ok(_) => {
+                    let msg = if on {
+                        format!("已开启插件 {id} 的处理识别结果（只影响最终文本，失败保留原文）")
+                    } else {
+                        format!("已关闭插件 {id} 的处理识别结果")
+                    };
+                    self.plugin_notice = Some(msg.clone());
+                    self.set_status(true, msg);
+                }
+                Err(e) => {
+                    self.plugin_notice = Some(format!("设置失败：{e}"));
+                    self.set_status(false, format!("设置插件文本处理失败：{e}"));
+                }
+            },
+            Some(PluginsAction::Start(id)) => {
+                self.plugins.start_async(&id);
+                self.plugin_notice = Some(format!("正在启动插件 {id}…"));
+            }
+            Some(PluginsAction::Stop(id)) => match self.plugins.stop(&id) {
+                Ok(_) => {
+                    self.plugin_notice = Some(format!("已停止插件 {id}（启用状态与配置保留）"));
+                    self.set_status(true, format!("已停止插件 {id}"));
+                }
+                Err(e) => {
+                    self.plugin_notice = Some(format!("停止失败：{e}"));
+                    self.set_status(false, format!("停止插件失败：{e}"));
+                }
+            },
+            Some(PluginsAction::Health(id)) => match self.plugins.health(&id) {
+                Ok(()) => {
+                    self.plugin_notice = Some(format!("插件 {id} 健康检查通过"));
+                    self.set_status(true, format!("插件 {id} 健康检查通过"));
+                }
+                Err(e) => {
+                    self.plugin_notice = Some(format!("插件 {id} 健康检查失败：{e}"));
+                    self.set_status(false, format!("插件 {id} 健康检查失败：{e}"));
+                }
+            },
+            Some(PluginsAction::OpenConfigDir(id)) => match self.plugins.config_dir_of(&id) {
+                Some(dir) => {
+                    if let Err(e) = open_folder(&dir) {
+                        self.set_status(false, format!("打开插件配置目录失败：{e}"));
+                    }
+                }
+                None => self.set_status(false, "该插件没有可用的配置目录"),
+            },
+            Some(PluginsAction::Uninstall(id)) => {
+                self.plugin_uninstall_confirm = Some((id, false));
+            }
+            None => {}
+        }
+    }
+
+    /// 插件页的三个确认弹窗：启用授权、卸载、安装本地插件。
+    fn plugin_dialogs(&mut self, ctx: &egui::Context, p: &Palette) {
+        // 1) 启用授权确认框
+        if let Some(id) = self.plugin_enable_confirm.clone() {
+            let info = self.plugins.get(&id);
+            let perms = info
+                .as_ref()
+                .map(|i| i.permissions.clone())
+                .unwrap_or_default();
+            let text_capable = info
+                .as_ref()
+                .is_some_and(|i| i.capabilities.iter().any(|c| c == "text_transform"));
+            enum Choice {
+                Enable,
+                EnableWithText,
+                Cancel,
+            }
+            let mut choice = None;
+            let modal = egui::Modal::new(egui::Id::new("bbvoxi_plugin_enable_confirm")).show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.label(heading("启用插件？").color(p.text));
+                ui.add_space(6.0);
+                let name = info.as_ref().map(|i| i.name.clone()).unwrap_or_else(|| id.clone());
+                ui.label(body(format!("插件：{name}（{id}）")).color(p.text));
+                ui.add_space(4.0);
+                let perm_text = if perms.is_empty() {
+                    "该插件未申请任何权限。".to_string()
+                } else {
+                    format!("该插件申请以下权限：\n• {}", perms.join("\n• "))
+                };
+                ui.label(body(perm_text).color(p.text));
+                ui.add_space(6.0);
+                ui.label(
+                    small("启用后插件处于「可用」状态，不会立即启动进程；只有你手动启动/调用或触发它订阅的事件时才会启动独立子进程。卸载/禁用会释放进程；独立进程只是故障隔离，不是操作系统级安全沙箱。")
+                        .color(p.muted),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ghost_button(ui, p, "取消").clicked() {
+                        choice = Some(Choice::Cancel);
+                    }
+                    if text_capable
+                        && secondary_button(ui, p, "启用并开启文本处理", 150.0, 32.0).clicked()
+                    {
+                        choice = Some(Choice::EnableWithText);
+                    }
+                    if primary_button(ui, p, "授权并启用", 112.0, 32.0).clicked() {
+                        choice = Some(Choice::Enable);
+                    }
+                });
+            });
+            if modal.should_close() && choice.is_none() {
+                choice = Some(Choice::Cancel);
+            }
+            match choice {
+                Some(Choice::Enable) | Some(Choice::EnableWithText) => {
+                    let with_text = matches!(choice, Some(Choice::EnableWithText));
+                    self.plugin_enable_confirm = None;
+                    match self.plugins.set_enabled(&id, true, None) {
+                        Ok(_) => {
+                            if with_text {
+                                let _ = self.plugins.set_text_transform_enabled(&id, true);
+                            }
+                            self.plugin_notice =
+                                Some(format!("已启用插件 {id}（按需启动，尚未运行）"));
+                            self.set_status(true, format!("已启用插件 {id}"));
+                        }
+                        Err(e) => {
+                            self.plugin_notice = Some(format!("启用失败：{e}"));
+                            self.set_status(false, format!("启用插件失败：{e}"));
+                        }
+                    }
+                }
+                Some(Choice::Cancel) => self.plugin_enable_confirm = None,
+                None => {}
+            }
+        }
+
+        // 2) 卸载确认框（可勾选一并删除用户配置；默认保留）
+        if let Some((id, remove_data)) = self.plugin_uninstall_confirm.clone() {
+            enum Choice {
+                Confirm,
+                Cancel,
+            }
+            let mut choice = None;
+            let mut remove_data = remove_data;
+            let name = self
+                .plugins
+                .get(&id)
+                .map(|i| i.name)
+                .unwrap_or_else(|| id.clone());
+            let modal = egui::Modal::new(egui::Id::new("bbvoxi_plugin_uninstall_confirm")).show(
+                ctx,
+                |ui| {
+                    ui.set_width(360.0);
+                    ui.label(heading("卸载插件？").color(p.text));
+                    ui.add_space(6.0);
+                    ui.label(body(format!("插件：{name}（{id}）")).color(p.text));
+                    ui.add_space(4.0);
+                    ui.label(
+                        small("会先停止正在运行的插件进程，再删除程序目录 plugins\\<插件ID>\\。")
+                            .color(p.muted),
+                    );
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut remove_data, "同时删除该插件的用户配置（不可恢复）");
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ghost_button(ui, p, "取消").clicked() {
+                            choice = Some(Choice::Cancel);
+                        }
+                        if soft_danger_button(ui, p, "确认卸载", 96.0, 32.0, true).clicked() {
+                            choice = Some(Choice::Confirm);
+                        }
+                    });
+                },
+            );
+            if modal.should_close() && choice.is_none() {
+                choice = Some(Choice::Cancel);
+            }
+            match choice {
+                Some(Choice::Confirm) => {
+                    self.plugin_uninstall_confirm = None;
+                    match self.plugins.uninstall(&id, remove_data) {
+                        Ok(summary) => {
+                            let msg = if summary.data_kept {
+                                format!("已卸载插件 {id}（用户配置已保留）")
+                            } else {
+                                format!("已卸载插件 {id}（用户配置已一并删除）")
+                            };
+                            self.plugin_notice = Some(msg.clone());
+                            self.set_status(true, msg);
+                        }
+                        Err(e) => {
+                            self.plugin_notice = Some(format!("卸载失败：{e}"));
+                            self.set_status(false, format!("卸载插件失败：{e}"));
+                        }
+                    }
+                }
+                Some(Choice::Cancel) => self.plugin_uninstall_confirm = None,
+                None => {}
+            }
+        }
+
+        // 3) 安装本地插件确认框（选择目录后先显示清单摘要再确认）
+        if let Some(dir) = self.plugin_install_confirm.clone() {
+            let preview = crate::plugins::manifest::load_manifest(&dir);
+            enum Choice {
+                Install,
+                Cancel,
+            }
+            let mut choice = None;
+            let modal = egui::Modal::new(egui::Id::new("bbvoxi_plugin_install_confirm")).show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(heading("安装本地插件？").color(p.text));
+                ui.add_space(6.0);
+                match &preview {
+                    Ok(m) => {
+                        ui.label(body(format!("插件：{}（{}）", m.name, m.id)).color(p.text));
+                        ui.label(small(format!("版本：v{} ｜ 接口版本：{}", m.version, m.api_version)).color(p.muted));
+                        if !m.description.is_empty() {
+                            ui.add_space(2.0);
+                            wrap_label(ui, small(&m.description).color(p.muted));
+                        }
+                        ui.add_space(4.0);
+                        ui.label(body(format!("能力：{}", if m.capabilities.is_empty() { "无".into() } else { m.capabilities.join("、") })).color(p.text));
+                        ui.label(body(format!("权限：{}", if m.permissions.is_empty() { "无".into() } else { m.permissions.join("、") })).color(p.text));
+                        ui.add_space(4.0);
+                        ui.label(
+                            small("安装只复制程序文件到 plugins\\<插件ID>\\：不会启动进程、不会覆盖用户配置；同 ID 旧插件会先停止并备份，新版本验证失败自动回退。")
+                                .color(p.muted),
+                        );
+                    }
+                    Err(e) => {
+                        wrap_label(ui, body(format!("无法安装该目录：{e}")).color(p.danger));
+                    }
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ghost_button(ui, p, "取消").clicked() {
+                        choice = Some(Choice::Cancel);
+                    }
+                    if preview.is_ok() && primary_button(ui, p, "安装", 96.0, 32.0).clicked() {
+                        choice = Some(Choice::Install);
+                    }
+                });
+            });
+            if modal.should_close() && choice.is_none() {
+                choice = Some(Choice::Cancel);
+            }
+            match choice {
+                Some(Choice::Install) => {
+                    self.plugin_install_confirm = None;
+                    match self.plugins.install_from_dir(&dir) {
+                        Ok(info) => {
+                            let msg = format!(
+                                "已安装插件 {}（v{}），当前为禁用状态，启用并授权后才会按需启动",
+                                info.name, info.version
+                            );
+                            self.plugin_notice = Some(msg.clone());
+                            self.set_status(true, format!("已安装插件 {}", info.id));
+                        }
+                        Err(e) => {
+                            self.plugin_notice = Some(format!("安装失败：{e}"));
+                            self.set_status(false, format!("安装插件失败：{e}"));
+                        }
+                    }
+                }
+                Some(Choice::Cancel) => self.plugin_install_confirm = None,
+                None => {}
+            }
+        }
     }
 
     /// 设备互联页：总开关、本机信息、配对、已配对设备列表。
@@ -5247,6 +5791,106 @@ fn hotkey_caps(ui: &mut egui::Ui, p: &Palette, display: &str) -> egui::Response 
     resp.on_hover_text(display)
 }
 
+/// 插件页状态胶囊的颜色与文字（与主界面状态胶囊同一套视觉）。
+fn plugin_state_view(state: &crate::plugins::PluginState, p: &Palette) -> (Color32, &'static str) {
+    use crate::plugins::PluginState as S;
+    match state {
+        S::Discovered | S::Disabled => (p.muted, state.label()),
+        S::Available | S::Stopped => (p.accent, state.label()),
+        S::Starting | S::Running | S::Idle | S::Stopping => (p.ok, state.label()),
+        S::Faulted => (p.danger, state.label()),
+        S::Incompatible => (p.warn, state.label()),
+    }
+}
+
+/// 用 Windows 原生文件夹选择器挑一个本地插件目录（含 plugin.json 的目录）。
+/// 用户取消返回 None；非 Windows 平台返回 None。
+#[cfg(windows)]
+fn pick_plugin_folder() -> Option<std::path::PathBuf> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{
+        SHBrowseForFolderW, SHGetPathFromIDListW, BIF_EDITBOX, BIF_NEWDIALOGSTYLE,
+        BIF_RETURNONLYFSDIRS, BROWSEINFOW,
+    };
+    let title: Vec<u16> = "选择插件目录（包含 plugin.json）"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let flags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX;
+    let mut display = vec![0u16; 260];
+    let bi = BROWSEINFOW {
+        hwndOwner: HWND::default(),
+        pidlRoot: std::ptr::null_mut(),
+        pszDisplayName: PWSTR(display.as_mut_ptr()),
+        lpszTitle: windows::core::PCWSTR(title.as_ptr()),
+        ulFlags: flags,
+        lpfn: None,
+        lParam: windows::Win32::Foundation::LPARAM(0),
+        iImage: 0,
+    };
+    unsafe {
+        let pidl = SHBrowseForFolderW(&bi);
+        if pidl.is_null() {
+            return None;
+        }
+        let mut path_buf = [0u16; 260];
+        let ok = SHGetPathFromIDListW(pidl, &mut path_buf).as_bool();
+        CoTaskMemFree(Some(pidl as *const core::ffi::c_void));
+        if !ok {
+            return None;
+        }
+        let len = path_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(path_buf.len());
+        let path = String::from_utf16_lossy(&path_buf[..len]);
+        Some(std::path::PathBuf::from(path))
+    }
+}
+
+#[cfg(not(windows))]
+fn pick_plugin_folder() -> Option<std::path::PathBuf> {
+    None
+}
+
+/// 用系统资源管理器打开一个目录（不存在则先创建）。
+#[cfg(windows)]
+fn open_folder(dir: &std::path::Path) -> Result<(), String> {
+    let _ = std::fs::create_dir_all(dir);
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let target: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result.0 as isize;
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(format!("系统拒绝打开目录（错误码 {code}）"))
+    }
+}
+
+#[cfg(not(windows))]
+fn open_folder(_dir: &std::path::Path) -> Result<(), String> {
+    Err("仅支持 Windows".into())
+}
+
 /// 一行设置（行卡片）：左边标题 + 说明两行字，右边一个开关，**整行可点**。
 ///
 /// 为什么说明要摆到明面上：旧版把说明全收进悬停气泡，不把鼠标停在小圆圈上
@@ -5764,6 +6408,9 @@ fn take_main_key(events: &[egui::Event]) -> Option<egui::Key> {
 fn open_project_page() -> Result<(), String> {
     open_url(&update::project_url())
 }
+
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt as _;
 
 /// 打开任意网址（更新失败时的「手动下载」也走这里，逻辑一份就够）
 #[cfg(windows)]
@@ -7714,6 +8361,9 @@ mod layout {
     /// 性能统计页（v1.9.0）：使用时长与费用、识别性能、麦克风状态、最近失败四张卡片；
     /// 模型行数随使用历史增加，页面可滚动，预算只防布局异常撑高。
     const PERF_MAX_H: f32 = 1500.0;
+    /// 插件管理页：两张卡片（「插件管理」与「已安装插件」），空态与单插件时都很矮，
+    /// 预算只防布局异常撑高。
+    const PLUGINS_MAX_H: f32 = 1400.0;
 
     impl Snapshot {
         fn sizes(&self) -> impl Iterator<Item = (f32, f32)> + '_ {
@@ -8322,6 +8972,7 @@ mod layout {
                 Tab::Options => OPTIONS_MAX_H,
                 Tab::P2P => P2P_MAX_H,
                 Tab::Perf => PERF_MAX_H,
+                Tab::Plugins => PLUGINS_MAX_H,
                 Tab::Service => 700.0,
             };
             assert!(
@@ -8360,6 +9011,8 @@ mod layout {
                 P2P_MAX_H
             } else if tab == Tab::Perf {
                 PERF_MAX_H
+            } else if tab == Tab::Plugins {
+                PLUGINS_MAX_H
             } else {
                 700.0
             };
@@ -8372,6 +9025,7 @@ mod layout {
             let expected_cards = match tab {
                 Tab::P2P => 2,
                 Tab::Perf => 4,
+                Tab::Plugins => 2,
                 _ => 3,
             };
             assert_eq!(
@@ -8535,13 +9189,20 @@ mod layout {
     fn provider_specific_settings_live_in_options_page_not_general() {
         assert_eq!(
             Tab::ALL.len(),
-            5,
-            "页签应为语音服务/识别选项/设备互联/性能统计/系统设置五个"
+            6,
+            "页签应为语音服务/识别选项/设备互联/性能统计/插件管理/系统设置六个"
         );
         assert_eq!(
             Tab::ALL.map(|t| t.label()),
-            ["语音服务", "识别选项", "设备互联", "性能统计", "系统设置"],
-            "「系统设置」必须排在最右边（第五个）"
+            [
+                "语音服务",
+                "识别选项",
+                "设备互联",
+                "性能统计",
+                "插件管理",
+                "系统设置"
+            ],
+            "「系统设置」必须排在最右边（第六个），插件管理排在系统设置左侧"
         );
         assert_eq!(
             Tab::General.label(),
@@ -8553,6 +9214,11 @@ mod layout {
             "性能统计必须是独立页签（v1.9.0）"
         );
         assert!(Tab::ALL.contains(&Tab::P2P), "设备互联必须是独立页签");
+        assert_eq!(
+            Tab::Plugins.label(),
+            "插件管理",
+            "插件管理页必须是独立页签（v1.9.3）"
+        );
         assert!(
             !Tab::ALL
                 .iter()
@@ -12120,5 +12786,307 @@ mod layout {
         );
         app.overlay_pos_reset = false;
         assert!(!app.needs_immediate_logic_tick());
+    }
+
+    // ——— v1.9.3 插件管理页（UI / 布局 / 交互） ———
+
+    /// 插件管理页空态：两张卡片「插件管理」「已安装插件」齐全，不显示任何插件行，
+    /// 也不启动任何进程；最窄 520 窗口不撑宽。
+    #[test]
+    fn plugins_page_has_two_cards_and_empty_state_without_widening() {
+        for w in [580.0, 520.0] {
+            let snap = probe_tab(Config::default(), w, 1500.0, |_| {}, Tab::Plugins);
+            assert!(
+                snap.text_y("插件管理").is_some(),
+                "缺少「插件管理」卡片标题"
+            );
+            assert!(
+                snap.text_y("已安装插件").is_some(),
+                "缺少「已安装插件」卡片标题"
+            );
+            assert!(
+                snap.text_y("刷新插件列表").is_some(),
+                "缺少「刷新插件列表」按钮"
+            );
+            assert!(
+                snap.text_y("安装本地插件").is_some(),
+                "缺少「安装本地插件」按钮"
+            );
+            assert!(
+                snap.texts.iter().any(|t| t.s.contains("还没有安装插件")),
+                "空态要说明还没有安装插件"
+            );
+            assert!(
+                snap.texts
+                    .iter()
+                    .any(|t| t.s.contains("不是操作系统级安全沙箱")),
+                "必须诚实说明独立进程不等于安全沙箱"
+            );
+            let widest = snap.rects.iter().map(|r| r.w).fold(0.0f32, f32::max);
+            assert!(
+                widest <= w + 0.5,
+                "{w} 宽插件管理页有 {widest:.1} 宽的控件把面板撑宽了"
+            );
+            assert_eq!(
+                snap.card_count([255, 255, 255, 255]),
+                2,
+                "{w} 宽插件管理页应有 2 张卡片"
+            );
+        }
+    }
+
+    /// 有已安装插件时：名称/版本/状态/描述/权限/按钮齐全，窄窗口不溢出；
+    /// 未启用插件不显示「处理识别结果」开关（默认不拦截识别结果）。
+    #[test]
+    fn plugins_page_lists_installed_plugin_with_actions_and_permissions() {
+        use crate::plugins::test_support::{install_example_plugin, test_plugin_dir};
+        let root = test_plugin_dir("ui-plugin-list");
+        let _ = std::fs::remove_dir_all(&root);
+        let program = root.join("program");
+        let data = root.join("data");
+        std::fs::create_dir_all(&program).unwrap();
+        let _dir = install_example_plugin(&program, "demo-plugin");
+        let mgr = crate::plugins::PluginManager::new(program, Some(data));
+        for w in [580.0, 520.0] {
+            let snap = probe_tab(Config::default(), w, 1600.0, |_| {}, Tab::Plugins);
+            // probe_tab 用的是隔离的测试管理器；这里直接用真实管理器渲染一帧
+            let _ = &snap;
+            let ctx = egui::Context::default();
+            crate::setup_cjk_font(&ctx);
+            setup_style(&ctx);
+            ctx.set_theme(egui::ThemePreference::Light);
+            let shared_cfg = Arc::new(Mutex::new(Config::default()));
+            let shared = Arc::new(Shared::new(ctx.clone()));
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut app = SettingsApp::new(
+                Config::default(),
+                shared_cfg,
+                shared,
+                tx,
+                Arc::new(AtomicBool::new(false)),
+                ClipboardSync::for_tests(),
+                WebdavService::for_tests(),
+                mgr.clone(),
+            );
+            app.tab = Tab::Plugins;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, 1600.0))),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| app.ui(ui));
+            let mut snap = Snapshot {
+                w,
+                h: 1600.0,
+                texts: Vec::new(),
+                rects: Vec::new(),
+            };
+            for clipped in &output.shapes {
+                walk(&clipped.shape, &mut snap);
+            }
+            assert!(
+                snap.text_y("最小测试插件").is_some(),
+                "{w} 宽应显示插件名称"
+            );
+            assert!(
+                snap.texts.iter().any(|t| t.s.contains("v1.0.0")),
+                "{w} 宽应显示版本"
+            );
+            assert!(
+                snap.texts.iter().any(|t| t.s.contains("ID：demo-plugin")),
+                "{w} 宽应显示插件 ID 与元信息"
+            );
+            assert!(
+                snap.texts.iter().any(|t| t.s.contains("权限：")),
+                "{w} 宽应显示声明权限"
+            );
+            assert!(snap.text_y("启用…").is_some(), "{w} 宽应有启用按钮");
+            assert!(snap.text_y("卸载…").is_some(), "{w} 宽应有卸载按钮");
+            assert!(
+                snap.text_y("打开配置目录").is_some(),
+                "{w} 宽应有打开配置目录按钮"
+            );
+            assert!(
+                snap.text_y("处理识别结果").is_none(),
+                "{w} 宽未启用插件不应显示文本处理开关（默认不拦截）"
+            );
+            let widest = snap.rects.iter().map(|r| r.w).fold(0.0f32, f32::max);
+            assert!(
+                widest <= w + 0.5,
+                "{w} 宽有插件时最宽控件 {widest:.1} 撑破窗口"
+            );
+            for t in &snap.texts {
+                assert!(
+                    t.x + t.w <= w + 0.5,
+                    "{w} 宽有插件时文字超出窗口：{:?} right={:.1}",
+                    t.s,
+                    t.x + t.w
+                );
+            }
+            // 未启用：零进程、零后台调度
+            assert_eq!(mgr.running_count(), 0);
+            assert!(!mgr.has_enabled());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 启用后的插件：显示「禁用」「启动」「处理识别结果」等按钮；文本开关开启后
+    /// 管理器 has_text_transform() 为真。
+    #[test]
+    fn plugins_page_shows_text_toggle_and_running_controls_after_enable() {
+        use crate::plugins::test_support::{install_example_plugin, test_plugin_dir};
+        let root = test_plugin_dir("ui-plugin-enabled");
+        let _ = std::fs::remove_dir_all(&root);
+        let program = root.join("program");
+        let data = root.join("data");
+        std::fs::create_dir_all(&program).unwrap();
+        let _dir = install_example_plugin(&program, "demo-plugin");
+        let mgr = crate::plugins::PluginManager::new(program, Some(data));
+        mgr.set_enabled("demo-plugin", true, None).unwrap();
+        let ctx = egui::Context::default();
+        crate::setup_cjk_font(&ctx);
+        setup_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        let shared_cfg = Arc::new(Mutex::new(Config::default()));
+        let shared = Arc::new(Shared::new(ctx.clone()));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = SettingsApp::new(
+            Config::default(),
+            shared_cfg,
+            shared,
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            ClipboardSync::for_tests(),
+            WebdavService::for_tests(),
+            mgr.clone(),
+        );
+        app.tab = Tab::Plugins;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(580.0, 1600.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| app.ui(ui));
+        let mut snap = Snapshot {
+            w: 580.0,
+            h: 1600.0,
+            texts: Vec::new(),
+            rects: Vec::new(),
+        };
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut snap);
+        }
+        assert!(snap.text_y("禁用").is_some(), "已启用插件应显示禁用按钮");
+        assert!(snap.text_y("启动").is_some(), "可用状态应显示启动按钮");
+        assert!(
+            snap.text_y("处理识别结果").is_some(),
+            "声明文本能力的插件应显示文本处理开关"
+        );
+        assert!(
+            snap.text_y("可用").is_some(),
+            "启用后状态应为可用（不自动启动）"
+        );
+        assert!(snap.text_y("停止").is_none(), "未启动时不应显示停止按钮");
+        assert_eq!(mgr.running_count(), 0, "仅启用不得启动进程");
+
+        // 点「处理识别结果」开关：应开启文本处理（整行可点）
+        let toggle_pos = snap
+            .texts
+            .iter()
+            .find(|t| t.s == "处理识别结果")
+            .map(|t| Pos2::new(t.x + 10.0, t.y + t.h / 2.0))
+            .unwrap();
+        let ctx2 = ctx.clone();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(580.0, 1600.0))),
+            time: Some(0.05),
+            events: vec![
+                egui::Event::PointerMoved(toggle_pos),
+                egui::Event::PointerButton {
+                    pos: toggle_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+                egui::Event::PointerButton {
+                    pos: toggle_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx2.run_ui(input, |ui| app.ui(ui));
+        // 点击发生在 ui() 里，可能跨一帧生效：再跑一帧空输入
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(580.0, 1600.0))),
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |ui| app.ui(ui),
+        );
+        assert!(
+            mgr.has_text_transform(),
+            "点击「处理识别结果」后应开启文本处理（仅影响最终文本，默认关闭）"
+        );
+        mgr.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 插件管理页属于需要低频刷新的页（异步启动/空闲退出后状态要跟上）。
+    #[test]
+    fn plugins_tab_needs_live_refresh() {
+        let mut app = test_util::app(Config::default(), |_| {});
+        app.tab = Tab::Plugins;
+        assert!(app.needs_live_refresh(), "插件管理页需要低频刷新运行状态");
+        app.tab = Tab::Service;
+        assert!(!app.needs_live_refresh());
+    }
+
+    /// 关窗/隐藏时清理插件页的临时确认框与提示，下次打开不残留。
+    #[test]
+    fn dismiss_transient_dialogs_clears_plugin_state() {
+        use crate::plugins::test_support::{install_example_plugin, test_plugin_dir};
+        let root = test_plugin_dir("ui-plugin-dismiss");
+        let _ = std::fs::remove_dir_all(&root);
+        let program = root.join("program");
+        std::fs::create_dir_all(&program).unwrap();
+        let src = install_example_plugin(&program, "demo-plugin");
+        let mut app = test_util::app(Config::default(), |_| {});
+        app.plugin_enable_confirm = Some("demo-plugin".into());
+        app.plugin_uninstall_confirm = Some(("demo-plugin".into(), true));
+        app.plugin_install_confirm = Some(src.clone());
+        app.plugin_notice = Some("提示".into());
+        app.dismiss_transient_dialogs();
+        assert!(app.plugin_enable_confirm.is_none());
+        assert!(app.plugin_uninstall_confirm.is_none());
+        assert!(app.plugin_install_confirm.is_none());
+        assert!(app.plugin_notice.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 插件页「状态胶囊」颜色映射覆盖全部状态（可读性依赖颜色语义一致）。
+    #[test]
+    fn plugin_state_view_maps_every_state() {
+        let p = Palette::of(false);
+        use crate::plugins::PluginState as S;
+        for s in [
+            S::Discovered,
+            S::Disabled,
+            S::Available,
+            S::Starting,
+            S::Running,
+            S::Idle,
+            S::Stopping,
+            S::Stopped,
+            S::Faulted,
+            S::Incompatible,
+        ] {
+            let (color, label) = plugin_state_view(&s, &p);
+            assert_eq!(label, s.label());
+            assert_ne!(color, Color32::TRANSPARENT);
+        }
+        assert_eq!(plugin_state_view(&S::Faulted, &p).0, p.danger);
+        assert_eq!(plugin_state_view(&S::Incompatible, &p).0, p.warn);
     }
 }
