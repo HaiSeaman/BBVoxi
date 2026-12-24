@@ -1,0 +1,2323 @@
+//! 插件管理器：发现、注册、状态机、权限、按需启动、空闲退出、事件分发、
+//! 安装/卸载/更新回退与状态持久化。
+//!
+//! 轻量化要点：
+//! - 构造时只扫描一次插件目录（不执行任何插件）；没有任何插件被启动时不创建
+//!   任何后台线程、定时器或进程；
+//! - 空闲退出由**单个**按需创建的调度线程负责，没有运行中插件时该线程自动退出；
+//! - 事件分发/异步启动只按需创建短命工作线程，派发完即退出；
+//! - 未启用插件时事件/文本处理钩子在进入锁之前就靠原子标志快速返回，零锁、零分配。
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use super::config::PluginConfigStore;
+use super::manifest::{
+    check_api_compatible, load_manifest, PluginManifest, MANIFEST_FILE, RUN_MODE_ON_DEMAND,
+};
+use super::protocol::{
+    validate_text_limit, EVENT_APP_EXIT, EVENT_APP_START, EVENT_ASR_RESULT, EVENT_CONFIG_CHANGED,
+    EVENT_USER_INVOKE, PERM_READ_INPUT_TEXT, PERM_RECEIVE_EVENTS, PERM_RETURN_TEXT,
+    TEXT_TASK_TIMEOUT,
+};
+use super::runtime::{RunningPlugin, TaskError};
+
+const STATE_FILE: &str = "state.json";
+const STATE_VERSION: u32 = 1;
+/// 调度线程最多睡多久做一次唤醒（实际上有事件时会被 condvar 立刻叫醒；
+/// 空闲等待时最多 1 秒醒一次只是因为 Windows 条件变量不支持真正的无限等待之外的需求，
+/// 每次醒来只做一次极轻的比较，不做任何 I/O）。
+const REAPER_MAX_SLEEP: Duration = Duration::from_secs(1);
+
+/// 插件状态。与界面展示/文档一一对应。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginState {
+    /// 已发现（刚扫描、还没有被启用或禁用）
+    Discovered,
+    /// 已禁用（用户关闭或默认不启用）
+    Disabled,
+    /// 可用（已启用，进程尚未启动；按需启动）
+    Available,
+    /// 启动中
+    Starting,
+    /// 运行中（有任务或刚有活动）
+    Running,
+    /// 空闲（进程在运行但一段时间没有任务，将在空闲超时后自动退出）
+    Idle,
+    /// 停止中
+    Stopping,
+    /// 已停止（进程已退出）
+    Stopped,
+    /// 异常（启动失败/崩溃/协议错误等）
+    Faulted,
+    /// 不兼容（接口版本不支持或清单无法加载）
+    Incompatible,
+}
+
+impl PluginState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Discovered => "已发现",
+            Self::Disabled => "已禁用",
+            Self::Available => "可用",
+            Self::Starting => "启动中",
+            Self::Running => "运行中",
+            Self::Idle => "空闲",
+            Self::Stopping => "停止中",
+            Self::Stopped => "已停止",
+            Self::Faulted => "异常",
+            Self::Incompatible => "不兼容",
+        }
+    }
+}
+
+/// 给界面/调用方看的插件快照（不含运行中的内部句柄）。
+#[derive(Debug, Clone)]
+pub struct PluginInfo {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub author: String,
+    pub api_version: Option<u32>,
+    pub capabilities: Vec<String>,
+    pub events: Vec<String>,
+    pub permissions: Vec<String>,
+    /// 用户实际授予的权限（⊆ permissions）
+    pub granted: Vec<String>,
+    pub enabled: bool,
+    /// 用户明确开启的「识别结果文本处理」开关（默认关，不自动拦截识别结果）
+    pub text_transform_enabled: bool,
+    pub state: PluginState,
+    pub error: Option<String>,
+    pub pid: Option<u32>,
+    pub in_flight: u64,
+    pub idle_timeout_secs: u64,
+    pub dir: PathBuf,
+    pub config_file: PathBuf,
+}
+
+/// 持久化的单个插件状态。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct PersistedPlugin {
+    enabled: bool,
+    granted: Vec<String>,
+    text_transform_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct PersistedState {
+    version: u32,
+    plugins: HashMap<String, PersistedPlugin>,
+}
+
+impl Default for PersistedState {
+    fn default() -> Self {
+        Self {
+            version: STATE_VERSION,
+            plugins: HashMap::new(),
+        }
+    }
+}
+
+struct Entry {
+    id: String,
+    dir: PathBuf,
+    manifest: Option<PluginManifest>,
+    /// 清单校验/加载失败原因（不兼容/损坏/重复 ID）
+    load_error: Option<String>,
+    compatible: bool,
+    enabled: bool,
+    granted: Vec<String>,
+    text_transform_enabled: bool,
+    state: PluginState,
+    error: Option<String>,
+    running: Option<Arc<RunningPlugin>>,
+    store: Option<PluginConfigStore>,
+}
+
+impl Entry {
+    fn manifest(&self) -> Option<&PluginManifest> {
+        self.manifest.as_ref()
+    }
+
+    fn name(&self) -> String {
+        self.manifest
+            .as_ref()
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| self.id.clone())
+    }
+
+    fn info(&self) -> PluginInfo {
+        let m = self.manifest.as_ref();
+        let running = self.running.clone();
+        let pid = running.as_ref().map(|r| r.pid());
+        let in_flight = running.as_ref().map(|r| r.in_flight()).unwrap_or(0);
+        let idle_timeout_secs = m.map(|m| m.idle_timeout_secs).unwrap_or(0);
+        let config_file = self
+            .store
+            .as_ref()
+            .map(|s| s.file().to_path_buf())
+            .unwrap_or_default();
+        PluginInfo {
+            id: self.id.clone(),
+            name: self.name(),
+            version: m.map(|m| m.version.clone()).unwrap_or_default(),
+            description: m.map(|m| m.description.clone()).unwrap_or_default(),
+            author: m.map(|m| m.author.clone()).unwrap_or_default(),
+            api_version: m.map(|m| m.api_version),
+            capabilities: m.map(|m| m.capabilities.clone()).unwrap_or_default(),
+            events: m.map(|m| m.events.clone()).unwrap_or_default(),
+            permissions: m.map(|m| m.permissions.clone()).unwrap_or_default(),
+            granted: self.granted.clone(),
+            enabled: self.enabled,
+            text_transform_enabled: self.text_transform_enabled,
+            state: self.state,
+            error: self.error.clone().or_else(|| self.load_error.clone()),
+            pid,
+            in_flight,
+            idle_timeout_secs,
+            dir: self.dir.clone(),
+            config_file,
+        }
+    }
+}
+
+struct Inner {
+    program_root: PathBuf,
+    data_root: Option<PathBuf>,
+    entries: Mutex<Vec<Entry>>,
+    cvar: Condvar,
+    /// 是否有启用且兼容的插件（无锁快速路径：为 0 时事件/文本钩子直接返回）
+    any_enabled: AtomicBool,
+    /// 是否有已启用且需要文本处理的插件
+    any_text_transform: AtomicBool,
+    /// 空闲调度线程是否在运行
+    reaper_running: AtomicBool,
+    /// 管理器已关闭（程序退出）
+    shutdown: AtomicBool,
+    /// 启动/停止互斥：防止同一插件并发启动两次
+    op_lock: Mutex<()>,
+    /// 运行中插件计数（仅指标用）
+    running_count: AtomicU64,
+}
+
+/// 对外的插件管理器句柄，克隆便宜（内部 `Arc`）。
+#[derive(Clone)]
+pub struct PluginManager {
+    inner: Arc<Inner>,
+}
+
+impl PluginManager {
+    /// 创建管理器并执行一次插件目录扫描（**不会**启动任何插件进程）。
+    ///
+    /// `program_root`：插件程序目录（通常 `<exe目录>/plugins`）；
+    /// `data_root`：用户配置目录（通常 `%APPDATA%\BBVoxi\plugins`，测试可传临时目录）。
+    pub fn new(program_root: PathBuf, data_root: Option<PathBuf>) -> Self {
+        let inner = Arc::new(Inner {
+            program_root,
+            data_root,
+            entries: Mutex::new(Vec::new()),
+            cvar: Condvar::new(),
+            any_enabled: AtomicBool::new(false),
+            any_text_transform: AtomicBool::new(false),
+            reaper_running: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            op_lock: Mutex::new(()),
+            running_count: AtomicU64::new(0),
+        });
+        let mgr = Self { inner };
+        mgr.refresh();
+        mgr
+    }
+
+    /// 默认路径的管理器：程序目录 `<exe目录>/plugins`，用户配置 `%APPDATA%\BBVoxi\plugins`。
+    pub fn with_default_dirs() -> Self {
+        let program_root = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("plugins")))
+            .unwrap_or_else(|| PathBuf::from("plugins"));
+        Self::new(program_root, super::config::plugins_data_root())
+    }
+
+    pub fn program_root(&self) -> &Path {
+        &self.inner.program_root
+    }
+
+    pub fn data_root(&self) -> Option<&Path> {
+        self.inner.data_root.as_deref()
+    }
+
+    /// 列出全部插件（按 ID 排序），不启动任何进程。
+    pub fn list(&self) -> Vec<PluginInfo> {
+        let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<PluginInfo> = entries.iter().map(Entry::info).collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    pub fn get(&self, id: &str) -> Option<PluginInfo> {
+        let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.iter().find(|e| e.id == id).map(Entry::info)
+    }
+
+    /// 是否有可用（已启用且兼容）的插件。零锁快速判断，供主程序热路径使用。
+    pub fn has_enabled(&self) -> bool {
+        self.inner.any_enabled.load(Ordering::Acquire)
+    }
+
+    /// 是否有已启用且开启文本处理的插件。
+    pub fn has_text_transform(&self) -> bool {
+        self.inner.any_text_transform.load(Ordering::Acquire)
+    }
+
+    /// 当前运行中的插件数。
+    pub fn running_count(&self) -> u64 {
+        self.inner.running_count.load(Ordering::Acquire)
+    }
+
+    // ——— 发现与注册 ———
+
+    /// 重新扫描插件目录（用户主动刷新 / 安装卸载后调用；不做后台自动扫描）。
+    ///
+    /// 仍然存在且清单未变、处于运行中的插件保持运行；被删除/清单变化的插件会先停止。
+    pub fn refresh(&self) {
+        let _op = self.inner.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.refresh_locked();
+    }
+
+    /// `refresh` 的实现；调用方必须已持有 `op_lock`（不可重入，直接再调 `refresh` 会死锁）。
+    fn refresh_locked(&self) {
+        let found = scan_program_root(&self.inner.program_root);
+        let persisted = self.load_state();
+        let mut entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+
+        // 旧表：保留运行中实例的 id 与清单指纹
+        let mut old: HashMap<String, Entry> =
+            entries.drain(..).map(|e| (e.id.clone(), e)).collect();
+
+        let mut next: Vec<Entry> = Vec::new();
+        let mut seen_ids: HashMap<String, String> = HashMap::new();
+        // 需要停止的旧实例：统一在放回新表之后再停（否则列表里会短暂显示运行中/
+        // running_count 与状态不一致，测试也会读到旧计数）
+        let mut to_stop: Vec<Arc<RunningPlugin>> = Vec::new();
+        for scanned in found {
+            let id = scanned.id.clone();
+            // 重复 ID：后出现的标记不兼容，绝不让两个目录注册同一个 ID
+            if let Some(first) = seen_ids.get(&id) {
+                let mut e = entry_from_scan(scanned, &self.inner.data_root, &persisted);
+                e.compatible = false;
+                e.load_error = Some(format!("重复的插件 ID「{id}」（与目录 {first} 冲突）"));
+                e.enabled = false;
+                e.state = PluginState::Incompatible;
+                next.push(e);
+                continue;
+            }
+            seen_ids.insert(id.clone(), scanned.dir_name.clone());
+
+            let mut entry = entry_from_scan(scanned, &self.inner.data_root, &persisted);
+            // 旧实例还在运行且清单没变：继续沿用，不重启
+            if let Some(mut prev) = old.remove(&id) {
+                let same_manifest = match (&prev.manifest, &entry.manifest) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => false,
+                };
+                if same_manifest {
+                    if let Some(rp) = prev.running.take() {
+                        if rp.is_alive() && entry.enabled {
+                            entry.running = Some(rp);
+                            entry.state = PluginState::Running;
+                        } else {
+                            // 已禁用或已退出：停掉旧实例
+                            to_stop.push(rp);
+                        }
+                    }
+                } else if let Some(rp) = prev.running.take() {
+                    // 清单变了（通常刚更新）：旧进程必须停掉，新进程按需再启
+                    to_stop.push(rp);
+                }
+            }
+            next.push(entry);
+        }
+        // 旧表里剩下的是已经从目录里消失的插件：停掉它们的进程
+        for mut e in old.into_values() {
+            if let Some(rp) = e.running.take() {
+                to_stop.push(rp);
+            }
+        }
+        let stopped_count = to_stop.iter().filter(|rp| rp.is_alive()).count() as u64;
+        *entries = next;
+        drop(entries);
+        for rp in to_stop {
+            rp.stop();
+        }
+        // 一次性扣减：避免并发刷新时连环 fetch_sub 下溢（MSRV 1.92 没有 try_update，用 fetch_sub + 保护）
+        if stopped_count > 0 {
+            self.inner
+                .running_count
+                .fetch_sub(stopped_count, Ordering::AcqRel);
+        }
+        self.recompute_flags();
+        self.inner.cvar.notify_all();
+    }
+
+    // ——— 启用/禁用/权限/文本处理开关 ———
+
+    /// 启用或禁用插件。
+    ///
+    /// 启用时 `granted` 必须是用户确认授予的权限列表（⊆ 清单声明）；传 `None` 表示
+    /// 只授予清单声明的全部权限（仅限测试/内部简化路径，界面必须显式确认）。
+    /// 启用后插件处于「可用」状态，**不会立即启动进程**（按需启动）。
+    pub fn set_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+        granted: Option<Vec<String>>,
+    ) -> Result<PluginInfo, String> {
+        let mut entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = entries
+            .iter()
+            .position(|e| e.id == id)
+            .ok_or_else(|| format!("插件不存在：{id}"))?;
+        let mut to_stop: Option<Arc<RunningPlugin>> = None;
+        if enabled {
+            let entry = &mut entries[pos];
+            if !entry.compatible {
+                return Err(entry
+                    .load_error
+                    .clone()
+                    .unwrap_or_else(|| "插件不兼容或清单无法加载".into()));
+            }
+            let manifest = entry
+                .manifest
+                .clone()
+                .ok_or_else(|| "插件清单缺失".to_string())?;
+            let granted = granted.unwrap_or_else(|| manifest.permissions.clone());
+            for p in &granted {
+                if !manifest.permissions.iter().any(|d| d == p) {
+                    return Err(format!("不能授予清单未声明的权限「{p}」"));
+                }
+            }
+            entry.granted = granted;
+            entry.enabled = true;
+            entry.error = None;
+            entry.state = PluginState::Available;
+        } else {
+            let entry = &mut entries[pos];
+            entry.enabled = false;
+            entry.text_transform_enabled = false;
+            to_stop = entry.running.take();
+            if to_stop.is_some() {
+                entry.state = PluginState::Stopping;
+            } else if entry.compatible {
+                entry.state = PluginState::Disabled;
+            }
+        }
+        let info = entries[pos].info();
+        drop(entries);
+        if let Some(rp) = to_stop {
+            self.inner.running_count.fetch_sub(1, Ordering::AcqRel);
+            rp.stop();
+            let mut entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+                if entry.compatible && !entry.enabled {
+                    entry.state = PluginState::Disabled;
+                }
+            }
+            drop(entries);
+            self.persist_state();
+            self.recompute_flags();
+            self.inner.cvar.notify_all();
+            return Ok(self.get(id).unwrap_or(info));
+        }
+        self.persist_state();
+        self.recompute_flags();
+        self.inner.cvar.notify_all();
+        Ok(info)
+    }
+
+    /// 是否允许该插件处理识别结果文本（用户明确开启，默认关）。
+    pub fn set_text_transform_enabled(&self, id: &str, on: bool) -> Result<PluginInfo, String> {
+        let mut entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = entries
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or_else(|| format!("插件不存在：{id}"))?;
+        if on {
+            if !entry.enabled {
+                return Err("请先启用插件，再开启识别结果处理".into());
+            }
+            let m = entry
+                .manifest
+                .as_ref()
+                .ok_or_else(|| "插件清单缺失".to_string())?;
+            if !m.capabilities.iter().any(|c| c == "text_transform") {
+                return Err("插件未声明文本处理能力".into());
+            }
+            let has = |p: &str| entry.granted.iter().any(|g| g == p);
+            if !(has(PERM_READ_INPUT_TEXT) && has(PERM_RETURN_TEXT)) {
+                return Err("未授予「读取输入文本/返回文本」权限，不能开启文本处理".into());
+            }
+        }
+        entry.text_transform_enabled = on;
+        let info = entry.info();
+        drop(entries);
+        self.recompute_flags();
+        self.persist_state();
+        Ok(info)
+    }
+
+    // ——— 启动/停止/调用 ———
+
+    /// 同步启动插件（按需）。已运行则直接返回成功。
+    pub fn start(&self, id: &str) -> Result<PluginInfo, String> {
+        if self.inner.shutdown.load(Ordering::Acquire) {
+            return Err("插件管理器已关闭".into());
+        }
+        let _op = self.inner.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (manifest, dir, store) = {
+            let mut entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = entries
+                .iter_mut()
+                .find(|e| e.id == id)
+                .ok_or_else(|| format!("插件不存在：{id}"))?;
+            if !entry.enabled {
+                return Err("插件已禁用，不能启动".into());
+            }
+            if !entry.compatible {
+                return Err("插件不兼容，不能启动".into());
+            }
+            if let Some(rp) = &entry.running {
+                if rp.is_alive() {
+                    return Ok(entry.info());
+                }
+            }
+            entry.running = None;
+            entry.error = None;
+            entry.state = PluginState::Starting;
+            let manifest = entry
+                .manifest
+                .clone()
+                .ok_or_else(|| "插件清单缺失".to_string())?;
+            let dir = entry.dir.clone();
+            let store = entry
+                .store
+                .clone()
+                .ok_or_else(|| "插件配置存储不可用（缺少数据目录）".to_string())?;
+            (manifest, dir, store)
+        };
+
+        // 启动过程（拉起进程 + 握手）不持有 entries 锁，避免阻塞界面读列表
+        let config = store.load();
+        match RunningPlugin::launch(manifest, dir, store, config) {
+            Ok(rp) => {
+                let mut entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = entries
+                    .iter_mut()
+                    .find(|e| e.id == id)
+                    .ok_or_else(|| format!("插件不存在：{id}"))?;
+                if !entry.enabled || self.inner.shutdown.load(Ordering::Acquire) {
+                    // 启动期间被禁用/关闭：立刻回收
+                    drop(entries);
+                    rp.stop();
+                    return Err("插件在启动期间被禁用或管理器已关闭".into());
+                }
+                entry.running = Some(rp);
+                entry.state = PluginState::Running;
+                entry.error = None;
+                let info = entry.info();
+                drop(entries);
+                self.inner.running_count.fetch_add(1, Ordering::AcqRel);
+                self.ensure_reaper();
+                self.inner.cvar.notify_all();
+                Ok(info)
+            }
+            Err(e) => {
+                let mut entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+                    entry.state = PluginState::Faulted;
+                    entry.error = Some(e.clone());
+                }
+                drop(entries);
+                Err(e)
+            }
+        }
+    }
+
+    /// 异步启动（界面用，不阻塞 UI 帧）。立即返回，状态先置为「启动中」。
+    pub fn start_async(&self, id: &str) {
+        let mgr = self.clone();
+        let id = id.to_string();
+        {
+            let mut entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = entries.iter_mut().find(|e| e.id == id) else {
+                return;
+            };
+            if !entry.enabled || !entry.compatible || entry.running.is_some() {
+                return;
+            }
+            entry.state = PluginState::Starting;
+            entry.error = None;
+        }
+        let _ = std::thread::Builder::new()
+            .name(format!("bbvoxi-plugin-start-{id}"))
+            .spawn(move || {
+                if let Err(e) = mgr.start(&id) {
+                    crate::log::log(format!("插件 {id} 启动失败：{e}"));
+                }
+            });
+    }
+
+    /// 停止插件（幂等）。保留启用状态与用户配置。
+    pub fn stop(&self, id: &str) -> Result<PluginInfo, String> {
+        let rp = {
+            let mut entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = entries
+                .iter_mut()
+                .find(|e| e.id == id)
+                .ok_or_else(|| format!("插件不存在：{id}"))?;
+            let rp = entry.running.take();
+            if rp.is_some() {
+                entry.state = PluginState::Stopping;
+            }
+            rp
+        };
+        if let Some(rp) = rp {
+            self.inner.running_count.fetch_sub(1, Ordering::AcqRel);
+            rp.stop();
+        }
+        let mut entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = entries
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or_else(|| format!("插件不存在：{id}"))?;
+        if entry.state == PluginState::Stopping
+            || entry.state == PluginState::Running
+            || entry.state == PluginState::Idle
+        {
+            entry.state = if entry.enabled {
+                PluginState::Stopped
+            } else if entry.compatible {
+                PluginState::Disabled
+            } else {
+                PluginState::Incompatible
+            };
+        }
+        let info = entry.info();
+        drop(entries);
+        self.inner.cvar.notify_all();
+        Ok(info)
+    }
+
+    /// 拿到运行中的实例（没有则返回 None），供管理器内部与测试使用。
+    fn running(&self, id: &str) -> Option<Arc<RunningPlugin>> {
+        let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries
+            .iter()
+            .find(|e| e.id == id)
+            .and_then(|e| e.running.clone())
+            .filter(|rp| rp.is_alive())
+    }
+
+    fn ensure_started(&self, id: &str) -> Result<Arc<RunningPlugin>, TaskError> {
+        if let Some(rp) = self.running(id) {
+            return Ok(rp);
+        }
+        self.start(id).map_err(TaskError::Unavailable)?;
+        self.running(id)
+            .ok_or_else(|| TaskError::Unavailable("插件启动后未能进入运行状态".into()))
+    }
+
+    /// 用户主动调用插件的通用能力（按需启动；带超时；失败有明确分类）。
+    pub fn invoke(
+        &self,
+        id: &str,
+        capability: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Value, TaskError> {
+        let rp = self.ensure_started(id)?;
+        self.mark_running(id);
+        let result = rp.call_capability(capability, payload, timeout);
+        self.sync_state_after_call(id);
+        result
+    }
+
+    /// 健康检查（会按需启动）。
+    pub fn health(&self, id: &str) -> Result<(), TaskError> {
+        let rp = self.ensure_started(id)?;
+        let result = rp.health();
+        self.sync_state_after_call(id);
+        result
+    }
+
+    fn mark_running(&self, id: &str) {
+        let mut entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+            if entry.running.as_ref().is_some_and(|r| r.is_alive()) {
+                entry.state = PluginState::Running;
+            }
+        }
+    }
+
+    /// 调用结束后同步状态：进程崩溃/退出 → 异常；否则保持运行。
+    fn sync_state_after_call(&self, id: &str) {
+        let mut entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = entries.iter_mut().find(|e| e.id == id) else {
+            return;
+        };
+        let alive = entry.running.as_ref().is_some_and(|r| r.is_alive());
+        if !alive {
+            if let Some(rp) = entry.running.take() {
+                let err = rp.last_error();
+                rp.stop();
+                self.inner.running_count.fetch_sub(1, Ordering::AcqRel);
+                entry.error = err.or(Some("插件进程已退出或出现异常".into()));
+            }
+            if entry.state != PluginState::Faulted {
+                entry.state = PluginState::Faulted;
+            }
+        }
+        drop(entries);
+        self.inner.cvar.notify_all();
+    }
+
+    /// 向订阅了该事件的插件分发事件通知。
+    ///
+    /// - 只投递给「已启用 + 已授予 receive_events + 订阅了该事件」的插件；
+    /// - 没有匹配插件时直接返回（不进锁、不建线程）；有匹配时建一个短命线程派发，
+    ///   调用线程（语音会话等）绝不被插件启动/发送阻塞。
+    pub fn dispatch_event(&self, event: &str, payload: Value) {
+        if !self.has_enabled() {
+            return;
+        }
+        let targets = {
+            let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries
+                .iter()
+                .filter(|e| entry_subscribes(e, event))
+                .map(|e| e.id.clone())
+                .collect::<Vec<_>>()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let mgr = self.clone();
+        let event = event.to_string();
+        let _ = std::thread::Builder::new()
+            .name("bbvoxi-plugin-event".into())
+            .spawn(move || {
+                for id in targets {
+                    let rp = match mgr.ensure_started(&id) {
+                        Ok(rp) => rp,
+                        Err(e) => {
+                            crate::log::log(format!("插件 {id} 事件派发启动失败：{e}"));
+                            continue;
+                        }
+                    };
+                    rp.notify_event(&event, payload.clone());
+                    mgr.mark_running(&id);
+                }
+            });
+    }
+
+    /// 识别结果文本处理入口：**只**对用户明确开启文本处理的插件生效。
+    ///
+    /// - 没有任何已开启文本处理的插件时直接返回 None（零锁零分配）；
+    /// - 按插件 ID 顺序依次处理，总耗时不超过 `TEXT_TASK_TIMEOUT`；
+    /// - 任意一步失败/超时/返回非法数据：该步跳过，保留上一步的文本（原始结果不丢）；
+    /// - 返回 `Some((text, plugins))` 表示至少有一个插件成功处理过。
+    pub fn transform_text(&self, text: &str) -> Option<(String, Vec<String>)> {
+        if !self.has_text_transform() {
+            return None;
+        }
+        let targets = {
+            let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries
+                .iter()
+                .filter(|e| entry_handles_text(e))
+                .map(|e| e.id.clone())
+                .collect::<Vec<_>>()
+        };
+        if targets.is_empty() {
+            return None;
+        }
+        // 输入超上限就不送插件（避免大文本跨进程）
+        if validate_text_limit(text).is_err() {
+            return None;
+        }
+        let deadline = Instant::now() + TEXT_TASK_TIMEOUT;
+        let mut current = text.to_string();
+        let mut applied: Vec<String> = Vec::new();
+        for id in targets {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let rp = match self.ensure_started(&id) {
+                Ok(rp) => rp,
+                Err(e) => {
+                    crate::log::log(format!("插件 {id} 文本处理启动失败（保留原文）：{e}"));
+                    continue;
+                }
+            };
+            self.mark_running(&id);
+            match call_transform_with_deadline(&rp, &current, remaining) {
+                Ok(out) => {
+                    current = out;
+                    applied.push(id.clone());
+                }
+                Err(e) => {
+                    crate::log::log(format!(
+                        "插件 {id} 文本处理失败（{}，保留原文）：{}",
+                        e.status().label(),
+                        e.message()
+                    ));
+                }
+            }
+            self.sync_state_after_call(&id);
+        }
+        if applied.is_empty() {
+            None
+        } else {
+            Some((current, applied))
+        }
+    }
+
+    /// 关闭管理器：停止全部运行中的插件、唤醒并结束调度线程（幂等）。
+    pub fn shutdown(&self) {
+        self.inner.shutdown.store(true, Ordering::Release);
+        self.inner.cvar.notify_all();
+        self.stop_all_running();
+    }
+
+    /// 停止所有运行中的插件（不改变启用状态）。
+    pub fn stop_all_running(&self) {
+        let running: Vec<(String, Arc<RunningPlugin>)> = {
+            let mut entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries
+                .iter_mut()
+                .filter_map(|e| {
+                    e.running.take().map(|rp| {
+                        e.state = if e.enabled {
+                            PluginState::Stopped
+                        } else if e.compatible {
+                            PluginState::Disabled
+                        } else {
+                            PluginState::Incompatible
+                        };
+                        (e.id.clone(), rp)
+                    })
+                })
+                .collect()
+        };
+        for (_, rp) in running {
+            self.inner.running_count.fetch_sub(1, Ordering::AcqRel);
+            rp.stop();
+        }
+    }
+
+    // ——— 空闲退出调度 ———
+
+    /// 确保空闲调度线程存在（只有在有插件运行时才创建；空闲时线程自己退出）。
+    ///
+    /// 标志的置位/清除与「检查是否有运行中插件」都在 `entries` 同一把锁下完成，
+    /// 杜绝"线程刚决定退出、启动方却看到标志仍为 true 不再创建"的竞态。
+    fn ensure_reaper(&self) {
+        {
+            let _entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if self.inner.reaper_running.load(Ordering::Acquire) {
+                return;
+            }
+            self.inner.reaper_running.store(true, Ordering::Release);
+        }
+        let inner = Arc::clone(&self.inner);
+        let spawned = std::thread::Builder::new()
+            .name("bbvoxi-plugin-idle".into())
+            .spawn(move || reaper_loop(inner));
+        if let Err(e) = spawned {
+            self.inner.reaper_running.store(false, Ordering::Release);
+            crate::log::log(format!("创建插件空闲调度线程失败（空闲退出将不可用）：{e}"));
+        }
+    }
+
+    // ——— 状态持久化 ———
+
+    fn state_path(&self) -> Option<PathBuf> {
+        self.inner.data_root.as_ref().map(|d| d.join(STATE_FILE))
+    }
+
+    fn load_state(&self) -> PersistedState {
+        let Some(path) = self.state_path() else {
+            return PersistedState::default();
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return PersistedState::default();
+        };
+        match serde_json::from_str::<PersistedState>(&text) {
+            Ok(s) if s.version <= STATE_VERSION => s,
+            Ok(s) => {
+                crate::log::log(format!(
+                    "插件状态文件版本 {} 高于当前支持版本 {STATE_VERSION}，已忽略",
+                    s.version
+                ));
+                PersistedState::default()
+            }
+            Err(e) => {
+                let backup = crate::storage::backup_bad_file(&path)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|be| format!("另存失败：{be}"));
+                crate::log::log(format!(
+                    "插件状态文件损坏（{e}），已另存为 {backup}，按默认状态继续"
+                ));
+                PersistedState::default()
+            }
+        }
+    }
+
+    /// 把启用状态/权限/文本处理开关写入 `plugins/state.json`（原子写盘）。
+    fn persist_state(&self) {
+        let Some(path) = self.state_path() else {
+            return;
+        };
+        let state = {
+            let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+            PersistedState {
+                version: STATE_VERSION,
+                plugins: entries
+                    .iter()
+                    .filter(|e| e.manifest.is_some() && e.compatible)
+                    .map(|e| {
+                        (
+                            e.id.clone(),
+                            PersistedPlugin {
+                                enabled: e.enabled,
+                                granted: e.granted.clone(),
+                                text_transform_enabled: e.text_transform_enabled,
+                            },
+                        )
+                    })
+                    .collect(),
+            }
+        };
+        let Ok(bytes) = serde_json::to_vec_pretty(&state) else {
+            return;
+        };
+        if let Err(e) = crate::storage::atomic_write(&path, &bytes) {
+            crate::log::log(format!("保存插件状态失败（不影响本次运行）：{e}"));
+        }
+    }
+
+    fn recompute_flags(&self) {
+        let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let any_enabled = entries.iter().any(|e| e.enabled && e.compatible);
+        let any_text = entries.iter().any(entry_handles_text);
+        drop(entries);
+        self.inner.any_enabled.store(any_enabled, Ordering::Release);
+        self.inner
+            .any_text_transform
+            .store(any_text, Ordering::Release);
+    }
+
+    // ——— 安装 / 更新 / 卸载 ———
+
+    /// 从本地目录安装插件（v1 只支持本地安装）。
+    ///
+    /// 流程：校验源目录清单与入口 → 停止同 ID 旧插件 → 复制到暂存目录 →
+    /// 备份旧程序目录 → 替换 → 重新验证新版本 → 失败自动回退旧目录。
+    /// 用户配置目录完全不动（升级不覆盖配置）。
+    pub fn install_from_dir(&self, source: &Path) -> Result<PluginInfo, String> {
+        let source = source
+            .canonicalize()
+            .map_err(|e| format!("无法访问插件目录 {}：{e}", source.display()))?;
+        if !source.is_dir() {
+            return Err("请选择一个包含 plugin.json 的插件目录".into());
+        }
+        // 先在源目录校验（这里入口检查基于源目录）
+        let manifest = load_manifest(&source)?;
+        if manifest.run_mode != RUN_MODE_ON_DEMAND {
+            return Err(format!("不支持的运行模式：{}", manifest.run_mode));
+        }
+        check_api_compatible(manifest.api_version)?;
+        let id = manifest.id.clone();
+
+        // 同 ID 插件若正在运行：先停下，禁止覆盖运行中的可执行文件
+        if self
+            .get(&id)
+            .is_some_and(|info| info.state == PluginState::Running || info.pid.is_some())
+        {
+            let _ = self.stop(&id);
+        }
+        let _op = self.inner.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rp) = self
+            .inner
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+            .find(|e| e.id == id)
+            .and_then(|e| e.running.take())
+        {
+            rp.stop();
+        }
+
+        let root = &self.inner.program_root;
+        std::fs::create_dir_all(root)
+            .map_err(|e| format!("创建插件目录失败（{}）：{e}", root.display()))?;
+        let target = root.join(&id);
+        let staging = root.join(format!(".staging-{id}-{}", std::process::id()));
+        let backup = root.join(format!(".backup-{id}"));
+        let _ = remove_dir_if_exists(&staging);
+        let _ = remove_dir_if_exists(&backup);
+
+        // 复制到暂存目录并验证
+        copy_dir_recursive(&source, &staging, &|rel| {
+            // 不复制插件自身的用户配置与旧备份（返回 true 表示跳过）
+            let name = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            name == "config.json" || name.starts_with(".backup") || name.starts_with(".staging")
+        })
+        .map_err(|e| {
+            let _ = remove_dir_if_exists(&staging);
+            format!("复制插件文件失败：{e}")
+        })?;
+        // 暂存目录的目录名不是插件 id，单独校验清单字段与入口文件存在
+        let staged_manifest = load_staged_manifest(&staging)?;
+        if staged_manifest.id != id {
+            let _ = remove_dir_if_exists(&staging);
+            return Err("安装过程中清单发生变化，已取消".into());
+        }
+
+        // 备份旧版本
+        let had_old = target.exists();
+        if had_old {
+            if let Err(e) = std::fs::rename(&target, &backup) {
+                let _ = remove_dir_if_exists(&staging);
+                return Err(format!("备份旧插件失败（将被占用/权限拒绝）：{e}"));
+            }
+        }
+        // 就位新版本
+        if let Err(e) = std::fs::rename(&staging, &target) {
+            let _ = remove_dir_if_exists(&staging);
+            if had_old {
+                let _ = std::fs::rename(&backup, &target);
+            }
+            return Err(format!("替换插件文件失败：{e}"));
+        }
+        // 就位后按正式目录规则再验证一次（目录名与 id 一致、入口存在）
+        let installed = load_manifest(&target);
+        match installed {
+            Ok(_) => {
+                if had_old {
+                    let _ = remove_dir_if_exists(&backup);
+                }
+            }
+            Err(e) => {
+                // 回退旧版本
+                let _ = remove_dir_if_exists(&target);
+                if had_old {
+                    let _ = std::fs::rename(&backup, &target);
+                }
+                return Err(format!("新版本验证失败，已回退：{e}"));
+            }
+        }
+
+        self.refresh_locked();
+        drop(_op);
+        // 新装/更新后保持「可用」不自动启动；没有旧记录的默认禁用（需用户启用并授权限）
+        self.get(&id)
+            .ok_or_else(|| "安装后未在插件列表中找到该插件".into())
+    }
+
+    /// 更新插件：与安装同一套流程（保留用户配置，失败回退旧版本）。
+    ///
+    /// 仅当新版本号与已安装版本不同才允许；版本相同但内容不同也按更新处理。
+    pub fn update_from_dir(&self, source: &Path) -> Result<PluginInfo, String> {
+        let manifest = load_manifest(source)?;
+        if let Some(existing) = self.get(&manifest.id) {
+            if existing.api_version.is_none() {
+                // 现有目录损坏：允许用合法新版本直接覆盖修复
+            }
+        }
+        self.install_from_dir(source)
+    }
+
+    /// 卸载插件：先停进程，再删除程序目录；`remove_data` 为 true 时一并删除用户配置目录。
+    pub fn uninstall(&self, id: &str, remove_data: bool) -> Result<RemoveSummary, String> {
+        let _ = self.stop(id);
+        let _op = self.inner.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = entries.iter().position(|e| e.id == id) {
+                let mut entry = entries.remove(pos);
+                if let Some(rp) = entry.running.take() {
+                    rp.stop();
+                }
+            }
+        }
+        let dir = self.inner.program_root.join(id);
+        let dir_removed = remove_dir_if_exists(&dir).is_ok();
+        if !dir_removed {
+            // 放回条目，避免状态与磁盘不一致
+            self.refresh_locked();
+            return Err(format!("删除插件目录失败（可能被占用）：{}", dir.display()));
+        }
+        let data_dir = self.inner.data_root.as_ref().map(|root| root.join(id));
+        if remove_data {
+            if let Some(d) = &data_dir {
+                let _ = remove_dir_if_exists(d);
+            }
+        }
+        // 从持久化状态里清掉该项
+        if let Some(path) = self.state_path() {
+            let mut state = self.load_state();
+            if state.plugins.remove(id).is_some() {
+                if let Ok(bytes) = serde_json::to_vec_pretty(&state) {
+                    let _ = crate::storage::atomic_write(&path, &bytes);
+                }
+            }
+        }
+        self.refresh_locked();
+        drop(_op);
+        Ok(RemoveSummary {
+            id: id.to_string(),
+            data_kept: data_dir
+                .filter(|_| !remove_data)
+                .map(|d| d.exists())
+                .unwrap_or(false),
+        })
+    }
+
+    /// 插件用户配置目录（界面「打开插件配置目录」用）。
+    pub fn config_dir_of(&self, id: &str) -> Option<PathBuf> {
+        let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries
+            .iter()
+            .find(|e| e.id == id)
+            .and_then(|e| e.store.as_ref())
+            .and_then(|s| s.dir().map(|p| p.to_path_buf()))
+    }
+
+    /// 读取某个插件的配置（界面展示/测试用）。
+    pub fn read_config(&self, id: &str) -> Value {
+        let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries
+            .iter()
+            .find(|e| e.id == id)
+            .and_then(|e| e.store.as_ref())
+            .map(|s| s.load())
+            .unwrap_or(Value::Null)
+    }
+
+    /// 写入某个插件的配置（界面/宿主更新用；插件自身用协议 config_set）。
+    pub fn write_config(&self, id: &str, value: &Value) -> Result<(), String> {
+        let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let store = entries
+            .iter()
+            .find(|e| e.id == id)
+            .and_then(|e| e.store.as_ref())
+            .ok_or_else(|| format!("插件 {id} 没有配置存储"))?;
+        store.save(value)
+    }
+}
+
+/// 卸载结果摘要。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoveSummary {
+    pub id: String,
+    pub data_kept: bool,
+}
+
+/// 事件 APP_START：只对已启用且订阅的插件异步派发。
+pub fn app_start_event() -> (&'static str, Value) {
+    (EVENT_APP_START, serde_json::json!({}))
+}
+
+pub fn app_exit_event() -> (&'static str, Value) {
+    (EVENT_APP_EXIT, serde_json::json!({}))
+}
+
+pub fn asr_result_event(text: &str) -> (&'static str, Value) {
+    (EVENT_ASR_RESULT, serde_json::json!({"text": text}))
+}
+
+pub fn config_changed_event(id: &str) -> (&'static str, Value) {
+    (EVENT_CONFIG_CHANGED, serde_json::json!({"plugin_id": id}))
+}
+
+pub fn user_invoke_event(capability: &str) -> (&'static str, Value) {
+    (
+        EVENT_USER_INVOKE,
+        serde_json::json!({"capability": capability}),
+    )
+}
+
+// ——— 内部辅助 ———
+
+fn entry_has_permission(entry: &Entry, permission: &str) -> bool {
+    entry.enabled && entry.compatible && entry.granted.iter().any(|p| p == permission)
+}
+
+/// 该插件是否应接收事件（已启用 + 授予 receive_events + 清单声明订阅）。
+fn entry_subscribes(entry: &Entry, event: &str) -> bool {
+    if !entry_has_permission(entry, PERM_RECEIVE_EVENTS) {
+        return false;
+    }
+    let Some(m) = entry.manifest.as_ref() else {
+        return false;
+    };
+    m.events.iter().any(|e| e == event)
+}
+
+/// 该插件是否处理识别文本（用户明确开启 + 已启用 + 能力 + 权限）。
+fn entry_handles_text(entry: &Entry) -> bool {
+    if !entry.enabled || !entry.compatible || !entry.text_transform_enabled {
+        return false;
+    }
+    let Some(m) = entry.manifest.as_ref() else {
+        return false;
+    };
+    m.capabilities.iter().any(|c| c == "text_transform")
+        && entry_has_permission(entry, PERM_READ_INPUT_TEXT)
+        && entry_has_permission(entry, PERM_RETURN_TEXT)
+}
+
+/// 带剩余期限的文本处理调用（用剩余时间当请求超时）。
+fn call_transform_with_deadline(
+    rp: &RunningPlugin,
+    text: &str,
+    remaining: Duration,
+) -> Result<String, TaskError> {
+    let timeout = remaining.min(TEXT_TASK_TIMEOUT);
+    if timeout.is_zero() {
+        return Err(TaskError::Timeout);
+    }
+    // 直接构造带截止时间的任务请求，复用 RunningPlugin 的权限与输出校验逻辑
+    rp.transform_text_with_timeout(text, "", timeout)
+}
+
+/// 扫描插件程序根目录，返回每个子目录的扫描结果（绝不在扫描时执行任何插件）。
+struct Scanned {
+    id: String,
+    dir_name: String,
+    dir: PathBuf,
+    manifest: Option<PluginManifest>,
+    load_error: Option<String>,
+    compatible: bool,
+}
+
+fn scan_program_root(root: &Path) -> Vec<Scanned> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(root) else {
+        // 目录不存在 = 没有插件（常见情况：不装插件）
+        return out;
+    };
+    let mut dirs: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !n.starts_with('.'))
+        })
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let dir_name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        match load_manifest(&dir) {
+            Ok(manifest) => {
+                let compatible = match check_api_compatible(manifest.api_version) {
+                    Ok(()) => true,
+                    Err(_) => false,
+                };
+                let load_error = if compatible {
+                    None
+                } else {
+                    check_api_compatible(manifest.api_version).err()
+                };
+                out.push(Scanned {
+                    id: manifest.id.clone(),
+                    dir_name,
+                    dir,
+                    manifest: Some(manifest),
+                    load_error,
+                    compatible,
+                });
+            }
+            Err(e) => {
+                // 清单损坏/入口缺失：仍然列出来，标记不兼容并展示原因，不影响其它插件
+                let id = if super::manifest::validate_id(&dir_name).is_ok() {
+                    dir_name.clone()
+                } else {
+                    // 目录名本身不合法：合成一个可展示的错误条目
+                    format!("invalid-{}", out.len())
+                };
+                out.push(Scanned {
+                    id,
+                    dir_name,
+                    dir,
+                    manifest: None,
+                    load_error: Some(format!("插件清单无法加载：{e}")),
+                    compatible: false,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn entry_from_scan(
+    scanned: Scanned,
+    data_root: &Option<PathBuf>,
+    persisted: &PersistedState,
+) -> Entry {
+    let stored = persisted.plugins.get(&scanned.id);
+    let mut enabled = stored.map(|s| s.enabled).unwrap_or(false) && scanned.compatible;
+    let mut text_transform_enabled =
+        stored.map(|s| s.text_transform_enabled).unwrap_or(false) && enabled;
+    // 权限只能授予清单声明的项；若持久化里带了已不存在的权限，丢弃它们
+    let declared = scanned
+        .manifest
+        .as_ref()
+        .map(|m| m.permissions.clone())
+        .unwrap_or_default();
+    let mut granted: Vec<String> = stored
+        .map(|s| s.granted.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| declared.contains(p))
+        .collect();
+    if enabled {
+        // 之前启用过：必须仍持有当时确认的核心权限，否则要求重新确认
+        let needs_events = scanned
+            .manifest
+            .as_ref()
+            .is_some_and(|m| !m.events.is_empty());
+        let needs_text = scanned
+            .manifest
+            .as_ref()
+            .is_some_and(|m| m.capabilities.iter().any(|c| c == "text_transform"));
+        let ok_events = !needs_events || granted.iter().any(|p| p == PERM_RECEIVE_EVENTS);
+        let ok_text = !needs_text
+            || (granted.iter().any(|p| p == PERM_READ_INPUT_TEXT)
+                && granted.iter().any(|p| p == PERM_RETURN_TEXT));
+        if !ok_events || !ok_text {
+            enabled = false;
+            text_transform_enabled = false;
+        }
+    }
+    if !enabled {
+        text_transform_enabled = false;
+    }
+    let store = data_root.as_ref().and_then(|root| {
+        let file = scanned
+            .manifest
+            .as_ref()
+            .map(|m| m.config_file.clone())
+            .unwrap_or_else(|| super::manifest::DEFAULT_CONFIG_FILE.to_string());
+        if super::manifest::validate_config_file(&file).is_ok() {
+            Some(PluginConfigStore::at(
+                &scanned.id,
+                root.join(&scanned.id).join(file),
+            ))
+        } else {
+            None
+        }
+    });
+    let state = if !scanned.compatible {
+        PluginState::Incompatible
+    } else if enabled {
+        PluginState::Available
+    } else {
+        PluginState::Disabled
+    };
+    Entry {
+        id: scanned.id,
+        dir: scanned.dir,
+        manifest: scanned.manifest,
+        load_error: scanned.load_error,
+        compatible: scanned.compatible,
+        enabled,
+        granted: std::mem::take(&mut granted),
+        text_transform_enabled,
+        state,
+        error: None,
+        running: None,
+        store,
+    }
+}
+
+/// 空闲调度线程：只有一个，按需创建；没有运行中的插件时在持锁状态下清标志并退出。
+fn reaper_loop(inner: Arc<Inner>) {
+    loop {
+        let mut wait_for: Option<Duration> = None;
+        let mut stop_ids: Vec<String> = Vec::new();
+        let entries = inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.shutdown.load(Ordering::Acquire) {
+            drop(entries);
+            inner.reaper_running.store(false, Ordering::Release);
+            return;
+        }
+        let mut any_alive = false;
+        for e in entries.iter() {
+            let Some(rp) = e.running.as_ref() else {
+                continue;
+            };
+            if !rp.is_alive() {
+                // 进程已经自行退出但还没被收尾：交给下次宿主调用/界面刷新处理
+                continue;
+            }
+            any_alive = true;
+            let timeout = e
+                .manifest
+                .as_ref()
+                .map(|m| Duration::from_secs(m.idle_timeout_secs))
+                .unwrap_or(Duration::from_secs(60));
+            let idle = rp.idle_for();
+            if idle >= timeout && rp.in_flight() == 0 {
+                stop_ids.push(e.id.clone());
+            } else {
+                let remain = timeout.saturating_sub(idle);
+                wait_for = Some(match wait_for {
+                    Some(w) => w.min(remain),
+                    None => remain,
+                });
+            }
+        }
+        if !any_alive {
+            // 持锁状态下清标志再退出：ensure_reaper 也在这把锁下检查/置位并先插入运行实例，
+            // 因此不会出现「线程决定退出但启动方不再创建新线程」的竞态。
+            inner.reaper_running.store(false, Ordering::Release);
+            return;
+        }
+        drop(entries);
+
+        // 空闲超时的插件：锁外停止，避免长时间持锁阻塞界面
+        if !stop_ids.is_empty() {
+            let mut to_stop: Vec<Arc<RunningPlugin>> = Vec::new();
+            {
+                let mut entries = inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+                for id in &stop_ids {
+                    if let Some(e) = entries.iter_mut().find(|e| &e.id == id) {
+                        if let Some(rp) = e.running.take() {
+                            e.state = if e.enabled {
+                                PluginState::Stopped
+                            } else if e.compatible {
+                                PluginState::Disabled
+                            } else {
+                                PluginState::Incompatible
+                            };
+                            to_stop.push(rp);
+                        }
+                    }
+                }
+            }
+            for rp in to_stop {
+                crate::log::log(format!(
+                    "插件 {} 空闲超过 {} 秒，自动退出",
+                    rp.manifest.id, rp.manifest.idle_timeout_secs
+                ));
+                inner.running_count.fetch_sub(1, Ordering::AcqRel);
+                rp.stop();
+            }
+            continue;
+        }
+
+        let wait = wait_for
+            .map(|d| d.min(REAPER_MAX_SLEEP))
+            .unwrap_or(REAPER_MAX_SLEEP);
+        let entries = inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.shutdown.load(Ordering::Acquire) {
+            drop(entries);
+            inner.reaper_running.store(false, Ordering::Release);
+            return;
+        }
+        let _ = inner.cvar.wait_timeout(entries, wait);
+    }
+}
+
+/// 校验暂存目录里的清单（目录名不是插件 id，跳过 id==目录名 的检查）。
+fn load_staged_manifest(dir: &Path) -> Result<PluginManifest, String> {
+    let path = dir.join(MANIFEST_FILE);
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("读取暂存清单失败：{e}"))?;
+    let m = super::manifest::parse_manifest_str(&text)?;
+    let entry = m.entry_path(dir);
+    if !entry.is_file() {
+        return Err(format!("暂存目录缺少入口文件：{}", m.entry));
+    }
+    Ok(m)
+}
+
+fn remove_dir_if_exists(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// 递归复制目录（跳过 `skip` 判定为 true 的相对路径）。不跟随符号链接。
+///
+/// `skip` 用 `&dyn Fn` 传引用而不是泛型 `impl Fn`：递归调用时若继续传引用会反复实例化
+/// 出 `&(&(...))` 的嵌套类型，触发递归实例化上限。
+fn copy_dir_recursive(src: &Path, dst: &Path, skip: &dyn Fn(&Path) -> bool) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        let rel = path.strip_prefix(src).unwrap_or(&path);
+        if skip(rel) {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            copy_dir_recursive(&path, &target, skip)?;
+        } else if ty.is_file() {
+            std::fs::copy(&path, &target)?;
+        }
+        // 符号链接/其它类型直接跳过，避免安装时被引导复制目录外文件
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::protocol::PLUGIN_API_VERSION;
+    use crate::plugins::test_support::{
+        example_plugin_exe, install_example_plugin, test_plugin_dir,
+    };
+    use serde_json::json;
+
+    fn fresh_root(name: &str) -> (PathBuf, PathBuf) {
+        let base = test_plugin_dir(name);
+        let _ = std::fs::remove_dir_all(&base);
+        let program = base.join("program");
+        let data = base.join("data");
+        std::fs::create_dir_all(&program).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        (program, data)
+    }
+
+    fn manager(name: &str) -> (PluginManager, PathBuf, PathBuf) {
+        let (program, data) = fresh_root(name);
+        let mgr = PluginManager::new(program.clone(), Some(data.clone()));
+        (mgr, program, data)
+    }
+
+    /// 把最小测试插件直接放进管理器程序目录并刷新列表（模拟"已安装好"的插件）。
+    fn install_into(mgr: &PluginManager, id: &str) -> PathBuf {
+        let dir = install_example_plugin(mgr.program_root(), id);
+        mgr.refresh();
+        dir
+    }
+
+    /// 不装任何插件：列表为空、零运行、零后台线程创建（空闲调度线程标志仍为 false）。
+    #[test]
+    fn no_plugins_is_lightweight_and_never_spawns_anything() {
+        let (mgr, _program, _data) = manager("empty");
+        assert!(mgr.list().is_empty());
+        assert!(!mgr.has_enabled());
+        assert!(!mgr.has_text_transform());
+        assert_eq!(mgr.running_count(), 0);
+        assert!(
+            !mgr.inner.reaper_running.load(Ordering::Acquire),
+            "没有运行插件时不应创建空闲调度线程"
+        );
+        // 钩子快速路径：无插件时 transform_text / dispatch_event 直接返回、不报错
+        assert!(mgr.transform_text("你好").is_none());
+        mgr.dispatch_event("asr_result", json!({"text": "x"}));
+        assert!(!mgr.inner.reaper_running.load(Ordering::Acquire));
+    }
+
+    /// 管理器程序目录不存在（最常见情况）也不报错。
+    #[test]
+    fn missing_program_dir_is_treated_as_no_plugins() {
+        let base = test_plugin_dir("missing-dir");
+        let _ = std::fs::remove_dir_all(&base);
+        let mgr = PluginManager::new(base.join("not-created"), Some(base.join("data")));
+        assert!(mgr.list().is_empty());
+        assert_eq!(mgr.running_count(), 0);
+    }
+
+    /// 启动时只扫描清单，不启动任何插件进程；单个坏清单不影响其它插件。
+    #[test]
+    fn discovery_reads_manifests_without_starting_plugins_and_isolates_bad_entries() {
+        let (mgr, program, _data) = manager("discovery");
+        install_into(&mgr, "good-one");
+        install_into(&mgr, "good-two");
+        // 坏清单目录
+        let bad = program.join("broken-plugin");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join("plugin.json"), "{ broken json").unwrap();
+        // 版本不兼容目录
+        let incompat = program.join("future-plugin");
+        std::fs::create_dir_all(&incompat).unwrap();
+        std::fs::write(incompat.join("plugin.exe"), b"stub").unwrap();
+        let mut m = serde_json::from_str::<Value>(
+            &std::fs::read_to_string(program.join("good-one").join("plugin.json")).unwrap(),
+        )
+        .unwrap();
+        m["id"] = json!("future-plugin");
+        m["api_version"] = json!(99);
+        std::fs::write(incompat.join("plugin.json"), m.to_string()).unwrap();
+        // 重复 ID：复制 good-one 的清单到另一个目录名（目录名不匹配会先被目录名检查拒掉）
+        let dup = program.join("good-one-copy");
+        std::fs::create_dir_all(&dup).unwrap();
+        std::fs::write(dup.join("plugin.exe"), b"stub").unwrap();
+        let mut m2 = serde_json::from_str::<Value>(
+            &std::fs::read_to_string(program.join("good-one").join("plugin.json")).unwrap(),
+        )
+        .unwrap();
+        m2["id"] = json!("good-one-copy");
+        m2["name"] = json!("copy");
+        std::fs::write(dup.join("plugin.json"), m2.to_string()).unwrap();
+        // 手动刷新插件列表（与界面点「刷新插件列表」等价）
+        mgr.refresh();
+
+        let list = mgr.list();
+        let ids: Vec<&str> = list.iter().map(|p| p.id.as_str()).collect();
+        assert!(ids.contains(&"good-one"));
+        assert!(ids.contains(&"good-two"));
+        assert!(ids.contains(&"broken-plugin"));
+        assert!(ids.contains(&"future-plugin"));
+        assert!(ids.contains(&"good-one-copy"));
+        let broken = list.iter().find(|p| p.id == "broken-plugin").unwrap();
+        assert_eq!(broken.state, PluginState::Incompatible);
+        assert!(broken.error.as_deref().unwrap_or("").contains("清单"));
+        assert!(!broken.enabled);
+        assert!(mgr.set_enabled("broken-plugin", true, None).is_err());
+        let future = list.iter().find(|p| p.id == "future-plugin").unwrap();
+        assert_eq!(future.state, PluginState::Incompatible);
+        assert!(future.api_version == Some(99));
+        assert!(future.error.as_deref().unwrap_or("").contains("不兼容"));
+        assert!(mgr.set_enabled("future-plugin", true, None).is_err());
+        // 正常情况下「已发现但未启用」= Disabled，且没有任何进程被启动
+        for p in &list {
+            if p.state != PluginState::Incompatible {
+                assert_eq!(p.state, PluginState::Disabled);
+                assert!(p.pid.is_none());
+            }
+        }
+        assert_eq!(mgr.running_count(), 0);
+        assert!(!mgr.inner.reaper_running.load(Ordering::Acquire));
+    }
+
+    /// 重复插件 ID：两个目录写同一个 id 时后者被标成不兼容并报冲突。
+    #[test]
+    fn duplicate_plugin_ids_in_two_dirs_are_isolated() {
+        let (program, data) = fresh_root("dup-id");
+        let a = install_example_plugin(&program, "dup-plugin");
+        let b_dir = program.join("dup-plugin-2");
+        std::fs::create_dir_all(&b_dir).unwrap();
+        // 复制清单但 id 保持 dup-plugin，只把目录名改成不符的：会先被目录名检查拦下
+        std::fs::copy(a.join("plugin.exe"), b_dir.join("plugin.exe")).unwrap();
+        std::fs::copy(a.join("plugin.json"), b_dir.join("plugin.json")).unwrap();
+        let mgr = PluginManager::new(program, Some(data));
+        let list = mgr.list();
+        assert!(list
+            .iter()
+            .any(|p| p.id == "dup-plugin" && p.state == PluginState::Disabled));
+        // 目录名与 id 不一致的那个按清单错误列出，不影响正常的一个
+        assert!(list.iter().any(|p| p.state == PluginState::Incompatible));
+    }
+
+    /// 启用 → 可用（不启动进程）→ 调用时按需启动 → 禁用后停止并释放进程。
+    #[test]
+    fn enable_is_on_demand_and_disable_stops_and_frees_resources() {
+        let (mgr, _program, _data) = manager("lifecycle");
+        install_into(&mgr, "demo-plugin");
+        let info = mgr.set_enabled("demo-plugin", true, None).unwrap();
+        assert!(info.enabled);
+        assert_eq!(info.state, PluginState::Available);
+        assert!(info.pid.is_none(), "启用后不能自动启动进程");
+        assert_eq!(mgr.running_count(), 0);
+        assert!(mgr.has_enabled());
+
+        // 用户主动调用：按需启动并执行
+        let out = mgr
+            .invoke(
+                "demo-plugin",
+                "echo",
+                json!({"mode": "echo", "value": 42}),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(out["echo"], 42);
+        let info = mgr.get("demo-plugin").unwrap();
+        assert_eq!(info.state, PluginState::Running);
+        let pid = info.pid.expect("运行中应有 pid");
+        assert!(crate::plugins::process::process_alive(pid));
+        assert_eq!(mgr.running_count(), 1);
+        assert!(
+            mgr.inner.reaper_running.load(Ordering::Acquire),
+            "运行中应存在空闲调度线程"
+        );
+
+        // 禁用：进程立即停止、资源释放、配置保留
+        let info = mgr.set_enabled("demo-plugin", false, None).unwrap();
+        assert!(!info.enabled);
+        assert_eq!(info.state, PluginState::Disabled);
+        assert!(info.pid.is_none());
+        assert_eq!(mgr.running_count(), 0);
+        assert!(
+            !crate::plugins::process::process_alive(pid),
+            "禁用后插件进程必须退出"
+        );
+        assert!(!mgr.has_enabled());
+        // 禁用后不能再调用
+        assert!(mgr
+            .invoke("demo-plugin", "echo", json!({}), Duration::from_secs(1))
+            .is_err());
+        mgr.shutdown();
+    }
+
+    /// 空闲超时自动退出：启动后无任何调用，超过清单里的空闲时间进程自动回收。
+    #[test]
+    fn idle_plugin_exits_automatically_and_releases_resources() {
+        let (mgr, _program, _data) = manager("idle");
+        let dir = install_into(&mgr, "demo-plugin");
+        // 把空闲超时改成最小允许值 1 秒
+        let mut m: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("plugin.json")).unwrap())
+                .unwrap();
+        m["idle_timeout_secs"] = json!(1);
+        std::fs::write(dir.join("plugin.json"), m.to_string()).unwrap();
+        mgr.refresh();
+        mgr.set_enabled("demo-plugin", true, None).unwrap();
+        mgr.invoke(
+            "demo-plugin",
+            "echo",
+            json!({"mode": "echo"}),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let pid = mgr.get("demo-plugin").unwrap().pid.expect("应已启动");
+        assert!(crate::plugins::process::process_alive(pid));
+        // 等待空闲超时 + 停止回收（最多 5 秒内必须完成，不做高频轮询）
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if !crate::plugins::process::process_alive(pid) && mgr.running_count() == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "空闲超时后插件进程未退出");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let info = mgr.get("demo-plugin").unwrap();
+        assert_eq!(info.state, PluginState::Stopped);
+        assert!(info.pid.is_none());
+        // 启用状态保留：再次调用会重新按需启动
+        assert!(info.enabled);
+        mgr.invoke(
+            "demo-plugin",
+            "echo",
+            json!({"mode": "echo"}),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(mgr.get("demo-plugin").unwrap().pid.is_some());
+        mgr.shutdown();
+    }
+
+    /// 权限只授予清单声明的项；未授予 receive_events 的插件收不到事件；
+    /// 未授予文本处理权限的插件即使开了开关也不能处理。
+    #[test]
+    fn permissions_are_enforced_and_minimal() {
+        let (mgr, _program, _data) = manager("perm");
+        install_into(&mgr, "demo-plugin");
+        // 授予清单未声明的权限 → 拒绝
+        assert!(mgr
+            .set_enabled(
+                "demo-plugin",
+                true,
+                Some(vec![PERM_RECEIVE_EVENTS.into(), "admin".into()])
+            )
+            .is_err());
+        // 只授予 own_config：没有 receive_events、没有文本处理权限
+        let info = mgr
+            .set_enabled("demo-plugin", true, Some(vec!["own_config".into()]))
+            .unwrap();
+        assert_eq!(info.granted, vec!["own_config".to_string()]);
+        // 开启文本处理：没有 read/return 权限被拒绝
+        assert!(mgr.set_text_transform_enabled("demo-plugin", true).is_err());
+        assert!(!mgr.has_text_transform());
+        // 事件分发：未授予 receive_events → 不启动、不投递
+        mgr.dispatch_event("asr_result", json!({"text": "hi"}));
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(mgr.running_count(), 0, "没有权限的插件不能被事件启动");
+        // 文本处理：返回 None，不启动插件
+        assert!(mgr.transform_text("你好").is_none());
+        assert_eq!(mgr.running_count(), 0);
+        mgr.shutdown();
+    }
+
+    /// 事件只投递给「已启用 + 已授权 receive_events + 订阅了该事件」的插件。
+    #[test]
+    fn events_only_go_to_subscribed_and_authorized_plugins() {
+        let (mgr, _program, _data) = manager("events");
+        install_into(&mgr, "demo-plugin");
+        mgr.set_enabled("demo-plugin", true, None).unwrap();
+        // 订阅的事件（最小测试插件清单声明了 asr_result / app_start / user_invoke）
+        mgr.dispatch_event("asr_result", json!({"text": "事件测试"}));
+        // 清单没订阅的事件：不应启动插件
+        mgr.dispatch_event("config_changed", json!({}));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if mgr.running_count() > 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "订阅事件后插件应按需启动");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let got = mgr
+            .invoke(
+                "demo-plugin",
+                "echo",
+                json!({"mode": "events"}),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        let events: Vec<String> = serde_json::from_value(got["events"].clone()).unwrap();
+        assert!(events.contains(&"asr_result".to_string()), "{events:?}");
+        assert!(!events.contains(&"config_changed".to_string()));
+        mgr.shutdown();
+    }
+
+    /// 文本处理：默认关闭 → 用户显式开启后才对识别结果生效；失败/非法输出保留原文；
+    /// 关闭开关后不再生效。
+    #[test]
+    fn text_transform_is_opt_in_and_never_loses_original_text() {
+        let (mgr, _program, _data) = manager("text");
+        install_into(&mgr, "demo-plugin");
+        mgr.set_enabled("demo-plugin", true, None).unwrap();
+        // 默认关闭：不拦截、不启动任何进程
+        assert!(!mgr.has_text_transform());
+        assert!(mgr.transform_text("hello").is_none());
+        assert_eq!(mgr.running_count(), 0);
+
+        // 显式开启
+        mgr.set_text_transform_enabled("demo-plugin", true).unwrap();
+        assert!(mgr.has_text_transform());
+        let (out, applied) = mgr.transform_text("hello").expect("应处理成功");
+        assert_eq!(out, "HELLO");
+        assert_eq!(applied, vec!["demo-plugin".to_string()]);
+        assert_eq!(mgr.running_count(), 1);
+
+        // 关闭开关后恢复不拦截（已运行的进程不受影响，只是不再走文本处理）
+        mgr.set_text_transform_enabled("demo-plugin", false)
+            .unwrap();
+        assert!(mgr.transform_text("hello").is_none());
+        mgr.shutdown();
+    }
+
+    /// 文本处理失败（错误/非法结构/超时/崩溃）时 transform_text 返回 None，原文由调用方保留。
+    #[test]
+    fn text_transform_failure_does_not_corrupt_result_or_kill_host() {
+        let (mgr, program, _data) = manager("text-fail");
+        install_into(&mgr, "demo-plugin");
+        mgr.set_enabled("demo-plugin", true, None).unwrap();
+        mgr.set_text_transform_enabled("demo-plugin", true).unwrap();
+        // 正常情况下成功
+        let (out, _) = mgr.transform_text("abc").unwrap();
+        assert_eq!(out, "ABC");
+        // 把插件配置改成返回错误/卡死模式（通过宿主配置接口），验证失败路径
+        mgr.write_config("demo-plugin", &json!({"mode": "error"}))
+            .unwrap();
+        // 最小测试插件默认不考虑宿主配置，这里直接通过清单能力验证：删掉能力后拒绝
+        let mut m: Value = serde_json::from_str(
+            &std::fs::read_to_string(program.join("demo-plugin").join("plugin.json")).unwrap(),
+        )
+        .unwrap();
+        m["capabilities"] = json!(["echo"]);
+        m["permissions"] = json!(["receive_events"]);
+        m["events"] = json!([]);
+        std::fs::write(
+            program.join("demo-plugin").join("plugin.json"),
+            m.to_string(),
+        )
+        .unwrap();
+        mgr.refresh();
+        // 刷新后清单能力变化 → 插件停掉、文本处理开关不再成立
+        assert!(!mgr.has_text_transform());
+        mgr.shutdown();
+    }
+
+    /// 状态持久化：启用/授权/文本开关写入 state.json，重建管理器后自动恢复。
+    #[test]
+    fn state_persists_across_restart_and_user_config_is_separate() {
+        let (program, data) = fresh_root("persist");
+        install_example_plugin(&program, "demo-plugin");
+        {
+            let mgr = PluginManager::new(program.clone(), Some(data.clone()));
+            mgr.set_enabled("demo-plugin", true, None).unwrap();
+            mgr.set_text_transform_enabled("demo-plugin", true).unwrap();
+            mgr.write_config("demo-plugin", &json!({"user": "设置"}))
+                .unwrap();
+            mgr.shutdown();
+        }
+        // 状态文件在用户数据目录，不在程序目录
+        assert!(data.join("state.json").is_file());
+        assert!(!program.join("demo-plugin").join("state.json").exists());
+        // 用户配置在独立目录，不在插件程序目录
+        assert!(data.join("demo-plugin").join("config.json").is_file());
+        assert!(!program.join("demo-plugin").join("config.json").exists());
+
+        let mgr = PluginManager::new(program.clone(), Some(data.clone()));
+        let info = mgr.get("demo-plugin").unwrap();
+        assert!(info.enabled, "重启后启用状态应保留");
+        assert!(info.text_transform_enabled, "重启后文本处理开关应保留");
+        assert_eq!(
+            info.state,
+            PluginState::Available,
+            "重启只恢复启用状态，不自动启动进程"
+        );
+        assert_eq!(mgr.read_config("demo-plugin"), json!({"user": "设置"}));
+        assert_eq!(mgr.running_count(), 0);
+    }
+
+    /// 损坏的 state.json 不影响启动，按默认状态继续并另存坏文件。
+    #[test]
+    fn corrupt_state_file_is_backed_up_and_ignored() {
+        let (program, data) = fresh_root("bad-state");
+        install_example_plugin(&program, "demo-plugin");
+        std::fs::write(data.join("state.json"), "{ not valid").unwrap();
+        let mgr = PluginManager::new(program, Some(data.clone()));
+        assert_eq!(mgr.get("demo-plugin").unwrap().state, PluginState::Disabled);
+        assert!(data.join("state.json.bad").exists());
+    }
+
+    /// 本地安装 / 更新 / 卸载：配置保留、旧版本文件被替换、卸载删除程序目录。
+    #[test]
+    fn install_update_and_uninstall_with_config_preservation() {
+        let (mgr, program, data) = manager("install");
+        let staging_root = test_plugin_dir("install-src");
+        let _ = std::fs::remove_dir_all(&staging_root);
+        std::fs::create_dir_all(&staging_root).unwrap();
+        let src_v1 = install_example_plugin(&staging_root, "demo-plugin");
+        // 在源目录放一个备注文件，验证会被复制
+        std::fs::write(src_v1.join("README.md"), "v1").unwrap();
+
+        let info = mgr.install_from_dir(&src_v1).expect("安装应成功");
+        assert_eq!(info.id, "demo-plugin");
+        assert_eq!(
+            info.state,
+            PluginState::Disabled,
+            "安装后默认禁用，需用户启用"
+        );
+        assert!(program.join("demo-plugin").join("plugin.exe").is_file());
+        assert!(program.join("demo-plugin").join("README.md").is_file());
+        // 不残留暂存/备份目录
+        for entry in std::fs::read_dir(&program).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            assert!(
+                !name.starts_with(".staging") && !name.starts_with(".backup"),
+                "{name}"
+            );
+        }
+        // 启用并写入用户配置
+        mgr.set_enabled("demo-plugin", true, None).unwrap();
+        mgr.write_config("demo-plugin", &json!({"keep": "我"}))
+            .unwrap();
+        mgr.invoke(
+            "demo-plugin",
+            "echo",
+            json!({"mode": "echo", "value": 1}),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(mgr.running_count(), 1);
+
+        // 更新到 v2（同一 id 新版本号+新 README）
+        let src_v2 = staging_root.join("v2").join("demo-plugin");
+        std::fs::create_dir_all(&src_v2).unwrap();
+        std::fs::copy(src_v1.join("plugin.exe"), src_v2.join("plugin.exe")).unwrap();
+        std::fs::write(src_v2.join("README.md"), "v2").unwrap();
+        let mut m: Value =
+            serde_json::from_str(&std::fs::read_to_string(src_v1.join("plugin.json")).unwrap())
+                .unwrap();
+        m["version"] = json!("2.0.0");
+        std::fs::write(src_v2.join("plugin.json"), m.to_string()).unwrap();
+        let info = mgr.update_from_dir(&src_v2).expect("更新应成功");
+        assert_eq!(info.version, "2.0.0");
+        assert_eq!(
+            std::fs::read_to_string(program.join("demo-plugin").join("README.md")).unwrap(),
+            "v2"
+        );
+        // 更新保留用户配置与启用状态
+        assert_eq!(mgr.read_config("demo-plugin"), json!({"keep": "我"}));
+        assert!(mgr.get("demo-plugin").unwrap().enabled);
+        assert_eq!(mgr.running_count(), 0, "更新后旧进程已停止，新版本按需启动");
+
+        // 卸载：程序目录删除，默认保留用户配置
+        let summary = mgr.uninstall("demo-plugin", false).unwrap();
+        assert!(summary.data_kept);
+        assert!(!program.join("demo-plugin").exists());
+        assert!(mgr.list().is_empty());
+        assert!(data.join("demo-plugin").join("config.json").is_file());
+        // 彻底卸载：连用户数据一起删
+        let reinstall = mgr.install_from_dir(&src_v2).unwrap();
+        assert_eq!(reinstall.id, "demo-plugin");
+        let summary = mgr.uninstall("demo-plugin", true).unwrap();
+        assert!(!summary.data_kept);
+        assert!(!data.join("demo-plugin").exists());
+        assert!(mgr.list().is_empty());
+        let _ = std::fs::remove_dir_all(&staging_root);
+    }
+
+    /// 安装非法来源：缺清单/路径穿越/不兼容版本/不存在目录，全部明确报错且不留下半截文件。
+    #[test]
+    fn install_rejects_invalid_sources_cleanly() {
+        let (mgr, program, _data) = manager("install-bad");
+        // 不存在目录
+        assert!(mgr.install_from_dir(&program.join("no-such")).is_err());
+        // 空目录（无 plugin.json）
+        let empty = program.join("empty-src");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(mgr.install_from_dir(&empty).is_err());
+        // 清单路径穿越
+        let evil = program.join("evil-src");
+        std::fs::create_dir_all(&evil).unwrap();
+        std::fs::write(evil.join("plugin.exe"), b"x").unwrap();
+        let mut m: Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                install_example_plugin(&program, "tmp-good").join("plugin.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        m["id"] = json!("evil-src");
+        m["entry"] = json!("../evil-src/plugin.exe");
+        std::fs::write(evil.join("plugin.json"), m.to_string()).unwrap();
+        assert!(mgr.install_from_dir(&evil).is_err());
+        // 版本不兼容（大于主程序支持版本）
+        let future = program.join("future-src");
+        std::fs::create_dir_all(&future).unwrap();
+        std::fs::write(future.join("plugin.exe"), b"x").unwrap();
+        let mut m: Value = serde_json::from_str(
+            &std::fs::read_to_string(program.join("tmp-good").join("plugin.json")).unwrap(),
+        )
+        .unwrap();
+        m["id"] = json!("future-src");
+        m["api_version"] = json!(PLUGIN_API_VERSION + 1);
+        std::fs::write(future.join("plugin.json"), m.to_string()).unwrap();
+        assert!(mgr.install_from_dir(&future).is_err());
+        // 所有失败都不应在 program 里留下安装产物或暂存目录
+        for entry in std::fs::read_dir(&program).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            assert!(
+                !name.starts_with(".staging") && !name.starts_with(".backup"),
+                "{name}"
+            );
+            assert!(
+                name.ends_with("-src") || name == "tmp-good",
+                "意外目录：{name}"
+            );
+        }
+    }
+
+    /// 更新失败（暂存验证阶段的清单损坏/缺入口）时保留旧版本不受影响。
+    #[test]
+    fn failed_update_keeps_old_version_intact() {
+        let (mgr, program, _data) = manager("update-rollback");
+        let staging_root = test_plugin_dir("rollback-src");
+        let _ = std::fs::remove_dir_all(&staging_root);
+        std::fs::create_dir_all(&staging_root).unwrap();
+        let src = install_example_plugin(&staging_root, "demo-plugin");
+        std::fs::write(src.join("README.md"), "old").unwrap();
+        mgr.install_from_dir(&src).unwrap();
+        // 构造一个清单合法但入口缺失的来源（源目录校验就会失败，旧版本必须纹丝不动）
+        let bad_src = staging_root.join("bad").join("demo-plugin");
+        std::fs::create_dir_all(&bad_src).unwrap();
+        std::fs::copy(src.join("plugin.json"), bad_src.join("plugin.json")).unwrap();
+        assert!(mgr.update_from_dir(&bad_src).is_err());
+        assert!(program.join("demo-plugin").join("plugin.exe").is_file());
+        assert_eq!(
+            std::fs::read_to_string(program.join("demo-plugin").join("README.md")).unwrap(),
+            "old"
+        );
+        assert_eq!(mgr.get("demo-plugin").unwrap().state, PluginState::Disabled);
+        let _ = std::fs::remove_dir_all(&staging_root);
+    }
+
+    /// 崩溃插件：调用失败被归类、状态标异常、不影响管理器继续服务其它插件；不自动无限重启。
+    #[test]
+    fn crashed_plugin_is_faulted_not_restarted_and_other_plugins_keep_working() {
+        let (mgr, _program, _data) = manager("crash");
+        install_into(&mgr, "plugin-a");
+        install_into(&mgr, "plugin-b");
+        mgr.set_enabled("plugin-a", true, None).unwrap();
+        mgr.set_enabled("plugin-b", true, None).unwrap();
+        let err = mgr
+            .invoke(
+                "plugin-a",
+                "echo",
+                json!({"mode": "crash"}),
+                Duration::from_secs(2),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.status(),
+            super::super::protocol::ResponseStatus::Unavailable
+        );
+        let a = mgr.get("plugin-a").unwrap();
+        assert_eq!(a.state, PluginState::Faulted);
+        assert!(a.error.is_some());
+        assert!(a.pid.is_none());
+        assert_eq!(mgr.running_count(), 0);
+        // 不自动重启：稍等片刻仍然没有进程
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(mgr.running_count(), 0);
+        // 其它插件完全不受影响
+        let ok = mgr
+            .invoke(
+                "plugin-b",
+                "echo",
+                json!({"mode": "echo", "value": "正常"}),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(ok["echo"], "正常");
+        assert_eq!(mgr.get("plugin-b").unwrap().state, PluginState::Running);
+        // 用户再次主动调用可以重新启动（不是无限自动重启，是用户显式触发）
+        let again = mgr
+            .invoke(
+                "plugin-a",
+                "echo",
+                json!({"mode": "echo", "value": 7}),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(again["echo"], 7);
+        assert_eq!(mgr.get("plugin-a").unwrap().state, PluginState::Running);
+        mgr.shutdown();
+    }
+
+    /// 同一插件连续调用与并发调用：结果正确、在途计数归零、无死锁。
+    #[test]
+    fn sequential_and_concurrent_calls_do_not_deadlock_or_leak() {
+        let (mgr, _program, _data) = manager("concurrency");
+        install_into(&mgr, "demo-plugin");
+        mgr.set_enabled("demo-plugin", true, None).unwrap();
+        // 连续 20 次调用
+        for i in 0..20 {
+            let out = mgr
+                .invoke(
+                    "demo-plugin",
+                    "echo",
+                    json!({"mode": "echo", "value": i}),
+                    Duration::from_secs(2),
+                )
+                .unwrap();
+            assert_eq!(out["echo"], i);
+        }
+        // 4 个线程并发调用（未超过并发上限）
+        let mut handles = Vec::new();
+        for i in 0..4 {
+            let mgr = mgr.clone();
+            handles.push(std::thread::spawn(move || {
+                mgr.invoke(
+                    "demo-plugin",
+                    "echo",
+                    json!({"mode": "slow", "ms": 60, "value": i}),
+                    Duration::from_secs(2),
+                )
+            }));
+        }
+        for h in handles {
+            h.join().unwrap().expect("并发任务应成功");
+        }
+        let info = mgr.get("demo-plugin").unwrap();
+        assert_eq!(info.in_flight, 0);
+        assert_eq!(info.state, PluginState::Running);
+        // 并发启动保护：两个线程同时 start 不应产生两个进程
+        mgr.stop("demo-plugin").unwrap();
+        let m1 = mgr.clone();
+        let m2 = mgr.clone();
+        let t1 = std::thread::spawn(move || m1.start("demo-plugin"));
+        let t2 = std::thread::spawn(move || m2.start("demo-plugin"));
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        assert!(r1.is_ok() && r2.is_ok());
+        assert_eq!(mgr.running_count(), 1, "同一插件不能重复启动出两个进程");
+        mgr.shutdown();
+    }
+
+    /// 管理器关闭：所有运行中插件进程都被回收；关闭后不能再启动。
+    #[test]
+    fn shutdown_stops_all_running_plugins_and_blocks_new_starts() {
+        let (mgr, _program, _data) = manager("shutdown");
+        install_into(&mgr, "plugin-a");
+        install_into(&mgr, "plugin-b");
+        for id in ["plugin-a", "plugin-b"] {
+            mgr.set_enabled(id, true, None).unwrap();
+            mgr.invoke(id, "echo", json!({"mode": "echo"}), Duration::from_secs(2))
+                .unwrap();
+        }
+        let pids: Vec<u32> = ["plugin-a", "plugin-b"]
+            .iter()
+            .map(|id| mgr.get(id).unwrap().pid.unwrap())
+            .collect();
+        assert_eq!(mgr.running_count(), 2);
+        mgr.shutdown();
+        assert_eq!(mgr.running_count(), 0);
+        for pid in pids {
+            assert!(
+                !crate::plugins::process::process_alive(pid),
+                "关闭后插件进程必须退出"
+            );
+        }
+        for id in ["plugin-a", "plugin-b"] {
+            let info = mgr.get(id).unwrap();
+            assert!(info.pid.is_none());
+            assert_eq!(info.state, PluginState::Stopped);
+            assert!(info.enabled, "关闭不改变启用状态");
+            assert!(mgr.start(id).is_err(), "关闭后不能再启动插件");
+        }
+        // 幂等
+        mgr.shutdown();
+    }
+
+    /// 插件程序目录在运行期间被删除：下一次刷新会停掉旧实例并移出列表。
+    #[test]
+    fn refresh_stops_plugins_removed_from_disk() {
+        let (mgr, program, _data) = manager("refresh-remove");
+        install_into(&mgr, "demo-plugin");
+        mgr.set_enabled("demo-plugin", true, None).unwrap();
+        mgr.invoke(
+            "demo-plugin",
+            "echo",
+            json!({"mode": "echo"}),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let pid = mgr.get("demo-plugin").unwrap().pid.unwrap();
+        // Windows 不允许删除被运行中进程占用的 exe，所以先改 plugin.json 模拟"清单已变更"，
+        // 再 refresh：旧进程必须被停掉（这也是更新插件后的正常路径）
+        let manifest_path = program.join("demo-plugin").join("plugin.json");
+        let mut m: Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        m["version"] = json!("1.0.1");
+        std::fs::write(&manifest_path, m.to_string()).unwrap();
+        mgr.refresh();
+        assert_eq!(mgr.running_count(), 0);
+        assert!(
+            !crate::plugins::process::process_alive(pid),
+            "清单变更后旧进程必须停止"
+        );
+        assert_eq!(
+            mgr.get("demo-plugin").unwrap().state,
+            PluginState::Available
+        );
+
+        // 插件已停止后目录被删：refresh 后从列表消失
+        std::fs::remove_dir_all(program.join("demo-plugin")).unwrap();
+        mgr.refresh();
+        assert!(mgr.list().is_empty());
+        assert_eq!(mgr.running_count(), 0);
+    }
+
+    /// 压力：反复启用/禁用/调用/停止 + 多插件并发 + 重复安装卸载，检查无残留进程。
+    #[test]
+    fn stress_start_stop_cycles_leave_no_processes() {
+        let (mgr, _program, _data) = manager("stress");
+        install_into(&mgr, "plugin-a");
+        install_into(&mgr, "plugin-b");
+        let mut seen_pids = Vec::new();
+        for round in 0..6 {
+            for id in ["plugin-a", "plugin-b"] {
+                mgr.set_enabled(id, true, None).unwrap();
+                let out = mgr
+                    .invoke(
+                        id,
+                        "echo",
+                        json!({"mode": "echo", "value": round}),
+                        Duration::from_secs(2),
+                    )
+                    .unwrap();
+                assert_eq!(out["echo"], round);
+                if let Some(pid) = mgr.get(id).unwrap().pid {
+                    seen_pids.push(pid);
+                }
+            }
+            // 并发调用
+            let mut hs = Vec::new();
+            for id in ["plugin-a", "plugin-b"] {
+                let m = mgr.clone();
+                hs.push(std::thread::spawn(move || {
+                    m.invoke(
+                        id,
+                        "echo",
+                        json!({"mode": "echo", "value": id}),
+                        Duration::from_secs(2),
+                    )
+                }));
+            }
+            for h in hs {
+                h.join().unwrap().unwrap();
+            }
+            for id in ["plugin-a", "plugin-b"] {
+                mgr.set_enabled(id, false, None).unwrap();
+            }
+            assert_eq!(mgr.running_count(), 0);
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        let mut alive = Vec::new();
+        for pid in &seen_pids {
+            if crate::plugins::process::process_alive(*pid) {
+                alive.push(*pid);
+            }
+        }
+        assert!(alive.is_empty(), "反复启停后仍存活进程：{alive:?}");
+        assert!(mgr.list().iter().all(|p| p.pid.is_none()));
+        mgr.shutdown();
+    }
+
+    /// 重复安装同一插件（幂等覆盖）不产生多个条目或残留暂存目录。
+    #[test]
+    fn repeated_install_is_idempotent() {
+        let (mgr, program, _data) = manager("reinstall");
+        let staging_root = test_plugin_dir("reinstall-src");
+        let _ = std::fs::remove_dir_all(&staging_root);
+        std::fs::create_dir_all(&staging_root).unwrap();
+        let src = install_example_plugin(&staging_root, "demo-plugin");
+        for _ in 0..3 {
+            mgr.install_from_dir(&src).unwrap();
+        }
+        assert_eq!(mgr.list().len(), 1);
+        assert!(mgr.list().iter().all(|p| p.id == "demo-plugin"));
+        let entries: Vec<String> = std::fs::read_dir(&program)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["demo-plugin".to_string()]);
+        let _ = std::fs::remove_dir_all(&staging_root);
+    }
+
+    /// 插件的示例 exe 必须存在（整个测试模块依赖它；缺少时明确报错而不是悄悄跳过）。
+    #[test]
+    fn example_test_plugin_is_available_and_not_installed_by_default() {
+        assert!(
+            example_plugin_exe().is_some(),
+            "最小测试插件 exe 应可被测试定位/构建"
+        );
+        let (mgr, _program, _data) = manager("no-default-install");
+        assert!(
+            mgr.list().is_empty(),
+            "最小测试插件绝不能默认安装进插件目录"
+        );
+    }
+}

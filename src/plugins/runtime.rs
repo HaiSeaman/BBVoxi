@@ -460,6 +460,16 @@ impl RunningPlugin {
 
     /// 文本处理：校验权限、输入长度与输出格式；超时 1.5 秒，失败由调用方决定是否保留原文。
     pub fn transform_text(&self, text: &str, mode: &str) -> Result<String, TaskError> {
+        self.transform_text_with_timeout(text, mode, TEXT_TASK_TIMEOUT)
+    }
+
+    /// 同 [`Self::transform_text`]，但由调用方指定超时（管理器按总时限分配剩余时间）。
+    pub fn transform_text_with_timeout(
+        &self,
+        text: &str,
+        mode: &str,
+        timeout: Duration,
+    ) -> Result<String, TaskError> {
         self.check_text_permissions()?;
         if !self.has_capability(CAP_TEXT_TRANSFORM) {
             return Err(TaskError::Failed {
@@ -473,8 +483,9 @@ impl RunningPlugin {
                 message: e,
             });
         }
+        let timeout = timeout.min(TEXT_TASK_TIMEOUT);
         let payload = serde_json::json!({"text": text, "mode": mode});
-        let data = self.call_capability(CAP_TEXT_TRANSFORM, payload, TEXT_TASK_TIMEOUT)?;
+        let data = self.call_capability(CAP_TEXT_TRANSFORM, payload, timeout)?;
         let out: TextTransformOutput = serde_json::from_value(data)
             .map_err(|e| TaskError::ProtocolError(format!("插件返回的文本处理结果不合法：{e}")))?;
         if let Err(e) = super::protocol::validate_text_limit(&out.text) {
@@ -585,12 +596,8 @@ fn reader_loop(stdout: ChildStdout, shared: Arc<Shared>) {
                     return;
                 }
                 let Some(p) = shared.remove_pending(&resp.id) else {
-                    // 未知任务 ID（通常是超时后才到的迟到响应）：忽略并记录，不影响其他任务
-                    crate::log::log(format!(
-                        "插件 {} 返回了未知任务「{}」的响应，已忽略",
-                        shared.manifest.id,
-                        resp.id.chars().take(40).collect::<String>()
-                    ));
+                    // 未知任务 ID（超时后才到的迟到响应、shutdown 确认等）：静默忽略，
+                    // 绝不影响其它在途任务（写日志会形成无意义的噪音）
                     continue;
                 };
                 let _ = p.reply.send(response_to_result(resp));
