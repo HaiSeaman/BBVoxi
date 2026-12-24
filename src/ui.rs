@@ -2708,33 +2708,56 @@ impl SettingsApp {
                     "插件管理",
                     "独立进程运行的本地扩展（默认不启动；按需启动、空闲自动退出；插件异常不影响主程序）",
                 );
-                // 顶部说明 + 操作按钮两行（窄窗口也不挤）
                 wrap_label(
                     ui,
                     small("插件程序放在程序目录的 plugins\\<插件ID>\\，用户配置独立存在 %APPDATA%\\BBVoxi\\plugins\\<插件ID>\\（更新不覆盖配置）。")
                         .color(p.muted),
                 );
-                ui.add_space(4.0);
+                ui.add_space(8.0);
+                // 操作行：左边两个等宽按钮、右边统计摘要，整行垂直居中；太窄时统计自动换到下一行
+                let summary = format!(
+                    "共 {} 个 · 已启用 {} · 运行中 {}",
+                    list.len(),
+                    enabled_count,
+                    running
+                );
+                let summary_w = text_width(ui, &summary, egui::TextStyle::Small);
+                let row_w = ui.available_width();
+                let buttons_w = PLUGIN_TOP_BTN_W * 2.0 + ui.spacing().item_spacing.x;
+                let inline_summary = row_w >= buttons_w + 12.0 + summary_w;
                 ui.horizontal(|ui| {
-                    if secondary_button(ui, p, "刷新插件列表", 112.0, FORM_CTRL_H).clicked() {
+                    if secondary_button(ui, p, "刷新插件列表", PLUGIN_TOP_BTN_W, FORM_CTRL_H)
+                        .clicked()
+                    {
                         action = Some(PluginsAction::Refresh);
                     }
-                    if primary_button(ui, p, "安装本地插件", 112.0, FORM_CTRL_H).clicked() {
+                    if primary_button(ui, p, "安装本地插件", PLUGIN_TOP_BTN_W, FORM_CTRL_H)
+                        .clicked()
+                    {
                         action = Some(PluginsAction::Install);
                     }
-                    let summary = format!(
-                        "共 {} 个 · 已启用 {} · 运行中 {}",
-                        list.len(),
-                        enabled_count,
-                        running
-                    );
-                    ui.label(small(summary).color(p.muted));
+                    if inline_summary {
+                        push_to_end(ui, summary_w);
+                        ui.label(small(&summary).color(p.muted));
+                    }
                 });
-                if let Some(msg) = &self.plugin_notice {
-                    ui.add_space(4.0);
-                    wrap_label(ui, small(msg).color(p.accent));
+                if !inline_summary {
+                    ui.add_space(2.0);
+                    ui.label(small(&summary).color(p.muted));
                 }
-                ui.add_space(4.0);
+                if let Some(msg) = &self.plugin_notice {
+                    ui.add_space(8.0);
+                    egui::Frame::new()
+                        .fill(blend_over(p.card, p.accent, 0.08))
+                        .stroke(Stroke::new(1.0, blend_over(p.border, p.accent, 0.35)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            wrap_label(ui, small(msg).color(p.accent));
+                        });
+                }
+                ui.add_space(8.0);
                 wrap_label(
                     ui,
                     small("权限在启用插件时由你确认授予；插件只能接收自己订阅并获授权的事件。独立进程只是故障隔离，不是操作系统级安全沙箱。")
@@ -2759,18 +2782,18 @@ impl SettingsApp {
                     return;
                 }
                 ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.spacing_mut().item_spacing.y = 10.0;
                     for info in &list {
                         ui.push_id(("plugin_row", &info.id), |ui| {
                             egui::Frame::new()
                                 .fill(p.field)
                                 .stroke(Stroke::new(1.0, p.border))
                                 .corner_radius(CornerRadius::same(10))
-                                .inner_margin(Margin::symmetric(12, 8))
+                                .inner_margin(Margin::symmetric(12, 10))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.spacing_mut().item_spacing.y = 4.0;
-                                    // 标题行：名称 + 版本 + 状态胶囊（右侧）
+                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                    // 标题行：名称 + 版本在左，状态胶囊靠右，整行垂直居中
                                     let (state_color, state_text) =
                                         plugin_state_view(&info.state, p);
                                     ui.horizontal(|ui| {
@@ -2785,57 +2808,12 @@ impl SettingsApp {
                                     if !info.description.is_empty() {
                                         wrap_label(ui, small(&info.description).color(p.muted));
                                     }
-                                    // 元信息：ID / 作者 / 接口版本 / 空闲超时（文本处理等待只在声明了文本能力时显示）
-                                    let mut meta = format!(
-                                        "ID：{} ｜ 作者：{} ｜ 接口版本：{} ｜ 空闲退出：{} 秒",
-                                        info.id,
-                                        if info.author.is_empty() {
-                                            "—"
-                                        } else {
-                                            &info.author
-                                        },
-                                        info.api_version
-                                            .map(|v| v.to_string())
-                                            .unwrap_or_else(|| "—".into()),
-                                        info.idle_timeout_secs,
-                                    );
-                                    if info.capabilities.iter().any(|c| c == "text_transform") {
-                                        meta.push_str(&format!(
-                                            " ｜ 文本处理等待：{:.1} 秒",
-                                            info.text_transform_timeout_ms as f64 / 1000.0
-                                        ));
-                                    }
-                                    wrap_label(ui, small(meta).color(p.muted));
-                                    // 能力与事件
-                                    if !info.capabilities.is_empty() || !info.events.is_empty() {
-                                        let mut parts = Vec::new();
-                                        if !info.capabilities.is_empty() {
-                                            parts.push(format!(
-                                                "能力：{}",
-                                                info.capabilities.join("、")
-                                            ));
-                                        }
-                                        if !info.events.is_empty() {
-                                            parts.push(format!("事件：{}", info.events.join("、")));
-                                        }
-                                        wrap_label(ui, small(parts.join(" ｜ ")).color(p.muted));
-                                    }
-                                    // 权限：声明与已授予
+                                    ui.add_space(2.0);
+                                    // 元信息：键值两色对齐、两列排布
+                                    plugin_meta_grid(ui, p, info);
+                                    // 权限：中文权限标签 + 授予状态（已授予绿色、未授权灰色）
                                     if !info.permissions.is_empty() {
-                                        let granted = if info.granted.is_empty() {
-                                            "尚未授权".to_string()
-                                        } else {
-                                            info.granted.join("、")
-                                        };
-                                        wrap_label(
-                                            ui,
-                                            small(format!(
-                                                "权限：{}（已授予：{}）",
-                                                info.permissions.join("、"),
-                                                granted
-                                            ))
-                                            .color(p.muted),
-                                        );
+                                        plugin_permissions_row(ui, p, info);
                                     }
                                     if let Some(err) = &info.error {
                                         wrap_label(
@@ -2854,14 +2832,31 @@ impl SettingsApp {
                                             .color(p.muted),
                                         );
                                     }
-                                    ui.add_space(2.0);
-                                    // 操作按钮行（超过一行自动换行）
-                                    ui.horizontal_wrapped(|ui| {
+                                    ui.add_space(4.0);
+                                    // 信息区与操作区之间用细线分隔，层次更清楚
+                                    let (line_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width(), 1.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        line_rect,
+                                        CornerRadius::same(0),
+                                        p.border,
+                                    );
+                                    ui.add_space(4.0);
+                                    // 第一行：运行状态相关操作（等宽对齐）
+                                    ui.horizontal(|ui| {
                                         let can_toggle =
                                             info.state != crate::plugins::PluginState::Incompatible;
                                         if info.enabled {
-                                            if secondary_button(ui, p, "禁用", 64.0, FORM_CTRL_H)
-                                                .clicked()
+                                            if secondary_button(
+                                                ui,
+                                                p,
+                                                "禁用",
+                                                PLUGIN_STATE_BTN_W,
+                                                FORM_CTRL_H,
+                                            )
+                                            .clicked()
                                             {
                                                 action = Some(PluginsAction::Toggle(
                                                     info.id.clone(),
@@ -2870,19 +2865,19 @@ impl SettingsApp {
                                             }
                                         } else if ui
                                             .add_enabled_ui(can_toggle, |ui| {
-                                                primary_button(ui, p, "启用…", 64.0, FORM_CTRL_H)
+                                                primary_button(
+                                                    ui,
+                                                    p,
+                                                    "启用…",
+                                                    PLUGIN_STATE_BTN_W,
+                                                    FORM_CTRL_H,
+                                                )
                                             })
                                             .inner
                                             .clicked()
                                         {
                                             action =
                                                 Some(PluginsAction::Toggle(info.id.clone(), true));
-                                        }
-                                        if secondary_button(ui, p, "详情", 56.0, FORM_CTRL_H)
-                                            .clicked()
-                                        {
-                                            action =
-                                                Some(PluginsAction::OpenDetail(info.id.clone()));
                                         }
                                         let live = info.enabled
                                             && matches!(
@@ -2891,8 +2886,14 @@ impl SettingsApp {
                                                     | crate::plugins::PluginState::Idle
                                             );
                                         if live
-                                            && secondary_button(ui, p, "停止", 64.0, FORM_CTRL_H)
-                                                .clicked()
+                                            && secondary_button(
+                                                ui,
+                                                p,
+                                                "停止",
+                                                PLUGIN_STATE_BTN_W,
+                                                FORM_CTRL_H,
+                                            )
+                                            .clicked()
                                         {
                                             action = Some(PluginsAction::Stop(info.id.clone()));
                                         }
@@ -2903,8 +2904,14 @@ impl SettingsApp {
                                                     | crate::plugins::PluginState::Stopped
                                                     | crate::plugins::PluginState::Faulted
                                             )
-                                            && secondary_button(ui, p, "启动", 64.0, FORM_CTRL_H)
-                                                .clicked()
+                                            && secondary_button(
+                                                ui,
+                                                p,
+                                                "启动",
+                                                PLUGIN_STATE_BTN_W,
+                                                FORM_CTRL_H,
+                                            )
+                                            .clicked()
                                         {
                                             action = Some(PluginsAction::Start(info.id.clone()));
                                         }
@@ -2913,19 +2920,34 @@ impl SettingsApp {
                                                 ui,
                                                 p,
                                                 "健康检查",
-                                                80.0,
+                                                PLUGIN_STATE_BTN_W,
                                                 FORM_CTRL_H,
                                             )
                                             .clicked()
                                         {
                                             action = Some(PluginsAction::Health(info.id.clone()));
                                         }
+                                        if secondary_button(
+                                            ui,
+                                            p,
+                                            "详情",
+                                            PLUGIN_STATE_BTN_W,
+                                            FORM_CTRL_H,
+                                        )
+                                        .clicked()
+                                        {
+                                            action =
+                                                Some(PluginsAction::OpenDetail(info.id.clone()));
+                                        }
+                                    });
+                                    // 第二行：设置/目录靠左，「卸载…」危险按钮单独靠右
+                                    ui.horizontal(|ui| {
                                         if info.has_settings
                                             && secondary_button(
                                                 ui,
                                                 p,
                                                 "插件设置",
-                                                80.0,
+                                                PLUGIN_TOOL_BTN_W,
                                                 FORM_CTRL_H,
                                             )
                                             .clicked()
@@ -2937,7 +2959,7 @@ impl SettingsApp {
                                             ui,
                                             p,
                                             "打开配置目录",
-                                            96.0,
+                                            PLUGIN_TOOL_BTN_W,
                                             FORM_CTRL_H,
                                         )
                                         .clicked()
@@ -2945,11 +2967,12 @@ impl SettingsApp {
                                             action =
                                                 Some(PluginsAction::OpenConfigDir(info.id.clone()));
                                         }
+                                        push_to_end(ui, PLUGIN_DANGER_BTN_W);
                                         if soft_danger_button(
                                             ui,
                                             p,
                                             "卸载…",
-                                            64.0,
+                                            PLUGIN_DANGER_BTN_W,
                                             FORM_CTRL_H,
                                             true,
                                         )
@@ -6367,6 +6390,218 @@ fn hotkey_caps(ui: &mut egui::Ui, p: &Palette, display: &str) -> egui::Response 
         );
     }
     resp.on_hover_text(display)
+}
+
+// —— 插件管理页排版辅助（v1.10.1）：让按键与文字对齐、分组清晰 ——
+
+/// 「插件管理」卡片顶部两个操作按钮的统一宽度
+const PLUGIN_TOP_BTN_W: f32 = 112.0;
+/// 已安装插件操作区第一行（启用/停止/健康检查/详情）按钮的统一宽度
+const PLUGIN_STATE_BTN_W: f32 = 76.0;
+/// 已安装插件操作区第二行（插件设置/打开配置目录）按钮的统一宽度
+const PLUGIN_TOOL_BTN_W: f32 = 104.0;
+/// 已安装插件操作区「卸载…」危险按钮宽度（单独靠右摆放）
+const PLUGIN_DANGER_BTN_W: f32 = 76.0;
+
+/// 插件能力代码 → 中文说明（主人看不懂英文代码，界面一律显示中文）。
+fn plugin_capability_label(code: &str) -> &str {
+    match code {
+        "text_transform" => "文本处理",
+        "echo" => "回声测试",
+        other => other,
+    }
+}
+
+/// 插件事件代码 → 中文说明。
+fn plugin_event_label(code: &str) -> &str {
+    match code {
+        "app_start" => "程序启动",
+        "app_exit" => "程序退出",
+        "asr_result" => "识别结果",
+        "config_changed" => "配置变更",
+        "user_invoke" => "用户触发",
+        other => other,
+    }
+}
+
+/// 插件权限代码 → 中文说明。
+fn plugin_permission_label(code: &str) -> &str {
+    match code {
+        "receive_events" => "接收订阅事件",
+        "read_input_text" => "读取输入文本",
+        "return_text" => "返回处理文本",
+        "own_config" => "读写自身配置",
+        other => other,
+    }
+}
+
+/// 插件元信息的一对「标签：值」：标签次要色、值正文色，超出列宽自动截断并悬停看全文。
+fn plugin_kv_label(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str, width: f32) {
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &format!("{label}："),
+        0.0,
+        egui::TextFormat {
+            font_id: font.clone(),
+            color: p.muted,
+            ..Default::default()
+        },
+    );
+    job.append(
+        value,
+        0.0,
+        egui::TextFormat {
+            font_id: font,
+            color: p.text,
+            ..Default::default()
+        },
+    );
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 18.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_max_width(width);
+            ui.add(egui::Label::new(job).truncate());
+        },
+    );
+}
+
+/// 已安装插件的元信息网格：ID 独占一行，其余按两列对齐（标签/值左右边界一致）。
+fn plugin_meta_grid(ui: &mut egui::Ui, p: &Palette, info: &crate::plugins::manager::PluginInfo) {
+    const COLUMN_GAP: f32 = 16.0;
+    let total = ui.available_width();
+    let col_w = ((total - COLUMN_GAP) / 2.0).max(120.0);
+    let mut cells: Vec<(&str, String)> = vec![
+        (
+            "作者",
+            if info.author.trim().is_empty() {
+                "—".to_string()
+            } else {
+                info.author.clone()
+            },
+        ),
+        (
+            "接口版本",
+            info.api_version
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "—".into()),
+        ),
+        ("空闲退出", format!("{} 秒", info.idle_timeout_secs)),
+    ];
+    if info.capabilities.iter().any(|c| c == "text_transform") {
+        cells.push((
+            "文本处理等待",
+            format!("{:.1} 秒", info.text_transform_timeout_ms as f64 / 1000.0),
+        ));
+    }
+    if !info.capabilities.is_empty() {
+        let names: Vec<&str> = info
+            .capabilities
+            .iter()
+            .map(|c| plugin_capability_label(c))
+            .collect();
+        cells.push(("能力", names.join("、")));
+    }
+    if !info.events.is_empty() {
+        let names: Vec<&str> = info.events.iter().map(|e| plugin_event_label(e)).collect();
+        cells.push(("事件", names.join("、")));
+    }
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        plugin_kv_label(ui, p, "ID", &info.id, total);
+        for pair in cells.chunks(2) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                plugin_kv_label(ui, p, pair[0].0, &pair[0].1, col_w);
+                if let Some((label, value)) = pair.get(1) {
+                    ui.add_space(COLUMN_GAP);
+                    plugin_kv_label(ui, p, label, value, col_w);
+                }
+            });
+        }
+    });
+}
+
+/// 单个权限小标签：已授予为绿色浅底，尚未授权为灰底；悬停可看权限代码与授予状态。
+fn plugin_permission_chip(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    text: &str,
+    granted: bool,
+    hover: String,
+) {
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER)
+        .size()
+        .x;
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(text_w + 14.0, 20.0), egui::Sense::hover());
+    let (fill, border, color) = if granted {
+        (
+            blend_over(p.card, p.ok, 0.10),
+            blend_over(p.border, p.ok, 0.45),
+            p.ok,
+        )
+    } else {
+        (p.card, p.border, p.muted)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(6), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        font,
+        color,
+    );
+    resp.on_hover_text(hover);
+}
+
+/// 权限一行：`权限：` + 中文权限小标签（自动换行）+ 授予情况汇总。
+fn plugin_permissions_row(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    info: &crate::plugins::manager::PluginInfo,
+) {
+    let granted_count = info
+        .permissions
+        .iter()
+        .filter(|perm| info.granted.iter().any(|g| g == *perm))
+        .count();
+    let all_granted = granted_count == info.permissions.len();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+        ui.label(small("权限：").color(p.muted));
+        for perm in &info.permissions {
+            let granted = info.granted.iter().any(|g| g == perm);
+            let label = plugin_permission_label(perm);
+            let hover = format!(
+                "{label}（{perm}）· {}",
+                if granted { "已授予" } else { "尚未授予" }
+            );
+            plugin_permission_chip(ui, p, label, granted, hover);
+        }
+        let (summary, color) = if all_granted {
+            ("已全部授予".to_string(), p.ok)
+        } else if granted_count == 0 {
+            ("尚未授权".to_string(), p.muted)
+        } else {
+            (
+                format!("已授予 {granted_count}/{}", info.permissions.len()),
+                p.warn,
+            )
+        };
+        ui.label(small(summary).color(color));
+    });
 }
 
 /// 插件页状态胶囊的颜色与文字（与主界面状态胶囊同一套视觉）。
@@ -13507,12 +13742,54 @@ mod layout {
                 snap.texts.iter().any(|t| t.s.contains("权限：")),
                 "{w} 宽应显示声明权限"
             );
+            // 权限用中文标签 + 授予状态显示，不再堆英文权限代码
+            assert!(
+                snap.texts.iter().any(|t| t.s.contains("读取输入文本")),
+                "{w} 宽权限应显示中文说明"
+            );
+            assert!(
+                snap.texts.iter().any(|t| t.s.contains("尚未授权")),
+                "{w} 宽未启用插件应显示尚未授权"
+            );
+            assert!(
+                snap.texts
+                    .iter()
+                    .any(|t| t.s.contains("能力：回声测试、文本处理")),
+                "{w} 宽能力应显示中文说明"
+            );
+            assert!(
+                snap.texts
+                    .iter()
+                    .any(|t| t.s.contains("文本处理等待：1.5 秒")),
+                "{w} 宽应显示中文元信息标签"
+            );
             assert!(snap.text_y("启用…").is_some(), "{w} 宽应有启用按钮");
             assert!(snap.text_y("卸载…").is_some(), "{w} 宽应有卸载按钮");
             assert!(
                 snap.text_y("打开配置目录").is_some(),
                 "{w} 宽应有打开配置目录按钮"
             );
+            // 分组两行：状态操作（启用/详情）同一行，设置/目录与危险按钮在下一行且对齐
+            let enable = snap.texts.iter().find(|t| t.s == "启用…").unwrap();
+            let detail = snap.texts.iter().find(|t| t.s == "详情").unwrap();
+            let open_dir = snap.texts.iter().find(|t| t.s == "打开配置目录").unwrap();
+            let uninstall = snap.texts.iter().find(|t| t.s == "卸载…").unwrap();
+            assert!(
+                (enable.y - detail.y).abs() < 2.0,
+                "{w} 宽「启用…」与「详情」应在同一行（y={:.1} / {:.1}）",
+                enable.y,
+                detail.y
+            );
+            assert!(
+                (open_dir.y - uninstall.y).abs() < 2.0,
+                "{w} 宽「打开配置目录」与「卸载…」应在同一行（y={:.1} / {:.1}）",
+                open_dir.y,
+                uninstall.y
+            );
+            assert!(detail.y < open_dir.y - 10.0, "{w} 宽操作按钮应分成上下两行");
+            for t in [enable, detail, open_dir, uninstall] {
+                assert!(t.x + t.w <= w + 0.5, "{w} 宽按钮文字超出窗口：{:?}", t.s);
+            }
             assert!(
                 snap.text_y("处理识别结果").is_none(),
                 "{w} 宽未启用插件不应显示文本处理开关（默认不拦截）"
@@ -13535,6 +13812,52 @@ mod layout {
             assert!(!mgr.has_enabled());
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 插件管理页的提示条与统计摘要在最窄窗口也不撑宽、不丢失。
+    #[test]
+    fn plugins_page_notice_banner_and_summary_stay_inside_narrow_window() {
+        for w in [580.0, 520.0] {
+            let snap = probe_with(
+                Config::default(),
+                w,
+                1500.0,
+                |_| {},
+                Tab::Plugins,
+                |app| {
+                    app.plugin_notice = Some(
+                        "已打开插件 bbvoxi-ai-translator 的设置窗口（设置窗口独立运行，关闭它不会退出主程序）"
+                            .into(),
+                    );
+                },
+            );
+            let notice = snap
+                .texts
+                .iter()
+                .find(|t| t.s.contains("已打开插件"))
+                .unwrap_or_else(|| panic!("{w} 宽应显示插件提示"));
+            assert!(
+                notice.x + notice.w <= w + 0.5,
+                "{w} 宽提示文字超出窗口：right={:.1}",
+                notice.x + notice.w
+            );
+            assert!(
+                snap.texts
+                    .iter()
+                    .any(|t| t.s.contains("共 0 个 · 已启用 0 · 运行中 0")),
+                "{w} 宽应完整显示插件统计摘要"
+            );
+            let widest = snap.rects.iter().map(|r| r.w).fold(0.0f32, f32::max);
+            assert!(
+                widest <= w + 0.5,
+                "{w} 宽提示条把面板撑宽了：最宽控件 {widest:.1}"
+            );
+            assert_eq!(
+                snap.card_count([255, 255, 255, 255]),
+                2,
+                "{w} 宽仍应为 2 张卡片"
+            );
+        }
     }
 
     /// 启用后的插件：显示「禁用」「启动」「详情」等按钮；插件详情页包含通用

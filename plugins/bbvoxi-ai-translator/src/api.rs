@@ -7,8 +7,9 @@
 //! - 所有错误映射为可读中文，且绝不包含 API 密钥或原文/译文；
 //! - 不自动重试（避免增加等待时间与重复计费）。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -110,6 +111,9 @@ pub struct ChatResult {
     pub content: String,
     /// 网络请求耗时（从发出到读完响应体）。
     pub api_elapsed: Duration,
+    /// 服务端是否仍返回了思考内容（`reasoning_content` / `reasoning` / `<think>` 块）。
+    /// 用于「强制关闭 AI 思考」开启时检测关闭是否真的生效。
+    pub thinking_detected: bool,
 }
 
 /// 构造请求体：只包含必要字段与明确启用的可选参数。
@@ -141,9 +145,278 @@ pub fn build_request_body(
     body
 }
 
+/// 关闭模型思考的参数风格（各家 OpenAI Chat Completions 兼容服务的常见约定）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThinkingOffStyle {
+    /// 不附加关闭思考参数（兜底：服务端拒绝所有关闭参数时仍能正常翻译）。
+    None,
+    /// 顶层 `enable_thinking: false`（阿里云百炼、通义、硅基流动等）。
+    EnableThinking,
+    /// `chat_template_kwargs: {enable_thinking: false, thinking: false}`
+    /// （vLLM、SGLang、llama.cpp、LM Studio 等本地/局域网推理服务）。
+    ChatTemplateKwargs,
+    /// `reasoning_effort: "none"`（部分推理模型与 Ollama OpenAI 兼容端点）。
+    ReasoningEffort,
+    /// `thinking: {"type": "disabled"}`（火山方舟豆包、智谱 GLM、Kimi 等）。
+    ThinkingObject,
+    /// `reasoning: {"enabled": false}`（OpenRouter 等）。
+    ReasoningObject,
+    /// Ollama：`reasoning_effort: "none"` + `think: false`。
+    Ollama,
+    /// 本机/局域网通用组合：同时带上多种关闭思考开关，兼容性最好。
+    LocalCombo,
+}
+
+impl ThinkingOffStyle {
+    /// 把关闭思考参数写入请求体。
+    fn apply(self, body: &mut Value) {
+        match self {
+            Self::None => {}
+            Self::EnableThinking => {
+                body["enable_thinking"] = json!(false);
+            }
+            Self::ChatTemplateKwargs => {
+                body["chat_template_kwargs"] = json!({
+                    "enable_thinking": false,
+                    "thinking": false,
+                });
+            }
+            Self::ReasoningEffort => {
+                body["reasoning_effort"] = json!("none");
+            }
+            Self::ThinkingObject => {
+                body["thinking"] = json!({"type": "disabled"});
+            }
+            Self::ReasoningObject => {
+                body["reasoning"] = json!({"enabled": false});
+            }
+            Self::Ollama => {
+                body["reasoning_effort"] = json!("none");
+                body["think"] = json!(false);
+            }
+            Self::LocalCombo => {
+                body["enable_thinking"] = json!(false);
+                body["chat_template_kwargs"] = json!({
+                    "enable_thinking": false,
+                    "thinking": false,
+                });
+                body["reasoning_effort"] = json!("none");
+                body["think"] = json!(false);
+            }
+        }
+    }
+}
+
+/// 按 API 地址选择关闭思考的尝试顺序：已知服务商优先用它真正支持的参数，
+/// 本机/局域网服务优先用通用组合；每个候选失败且错误明确是参数被拒时再试下一个，
+/// 最后兜底 `None`（不带任何关闭参数）保证翻译本身不因关闭参数失败而不可用。
+fn thinking_off_styles_for(base_url: &str) -> Vec<ThinkingOffStyle> {
+    use ThinkingOffStyle::*;
+    let (host, port) = crate::config::base_url_host_port(base_url);
+    if host.ends_with("aliyuncs.com") || host.contains("dashscope") {
+        vec![
+            EnableThinking,
+            ThinkingObject,
+            ReasoningEffort,
+            ReasoningObject,
+            ChatTemplateKwargs,
+            None,
+        ]
+    } else if host == "openrouter.ai" || host.ends_with(".openrouter.ai") {
+        // OpenRouter 文档：reasoning.effort 支持 "none"（关闭推理），reasoning_effort 是它的简写
+        vec![
+            ReasoningEffort,
+            ReasoningObject,
+            EnableThinking,
+            ThinkingObject,
+            ChatTemplateKwargs,
+            None,
+        ]
+    } else if host.ends_with("volces.com") || host == "volcengineapi.com" {
+        vec![
+            ThinkingObject,
+            EnableThinking,
+            ReasoningEffort,
+            ReasoningObject,
+            ChatTemplateKwargs,
+            None,
+        ]
+    } else if host == "ollama.com" || host.ends_with(".ollama.com") || port == Some(11434) {
+        vec![
+            Ollama,
+            LocalCombo,
+            ChatTemplateKwargs,
+            EnableThinking,
+            ThinkingObject,
+            ReasoningObject,
+            None,
+        ]
+    } else if crate::config::is_local_or_lan_host(&host) {
+        vec![
+            LocalCombo,
+            ChatTemplateKwargs,
+            EnableThinking,
+            Ollama,
+            ThinkingObject,
+            ReasoningObject,
+            ReasoningEffort,
+            None,
+        ]
+    } else {
+        vec![
+            EnableThinking,
+            ThinkingObject,
+            ReasoningObject,
+            ReasoningEffort,
+            ChatTemplateKwargs,
+            None,
+        ]
+    }
+}
+
+/// 关闭思考参数风格的进程内缓存：同一「API 地址 + 模型」上次成功用哪种参数，
+/// 下次直接先用它，避免每次翻译都重新试错被拒的参数。
+fn thinking_style_cache() -> &'static Mutex<HashMap<String, ThinkingOffStyle>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, ThinkingOffStyle>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn thinking_cache_key(config: &Config) -> String {
+    format!(
+        "{}|{}",
+        config.api.base_url.trim().to_ascii_lowercase(),
+        config.api.model.trim()
+    )
+}
+
+fn cached_thinking_style(key: &str) -> Option<ThinkingOffStyle> {
+    thinking_style_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(key).copied())
+}
+
+fn remember_thinking_style(key: &str, style: ThinkingOffStyle) {
+    if let Ok(mut map) = thinking_style_cache().lock() {
+        // 正常只会用到少数几个配置；超过上限直接清空，避免长期运行无限增长
+        if map.len() >= 16 && !map.contains_key(key) {
+            map.clear();
+        }
+        map.insert(key.to_string(), style);
+    }
+}
+
+/// 服务端的 400/422 错误是否像是在拒绝关闭思考的附加参数。
+///
+/// 只在错误明确指向这些参数（或"多余字段/未知参数"类）时才换下一种参数重试；
+/// 像 `invalid parameter max_tokens` 这种与思考无关的错误不会触发重试。
+fn looks_like_thinking_param_rejection(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    let knobs = [
+        "enable_thinking",
+        "chat_template_kwargs",
+        "reasoning_effort",
+        "thinking",
+        "reasoning",
+        "think",
+    ];
+    if knobs.iter().any(|k| lower.contains(k)) {
+        return true;
+    }
+    [
+        "extra inputs",
+        "extra fields",
+        "extra_forbidden",
+        "additional properties",
+        "unknown parameter",
+        "unexpected parameter",
+        "unrecognized request argument",
+        "未知参数",
+        "多余字段",
+        "未识别",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+}
+
+/// 去掉内容里的 `<think>...</think>` 思考块（部分服务端不解析思考标签，会直接塞进 content）。
+fn strip_think_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let Some(start) = rest.find("<think>") else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "<think>".len()..];
+        if let Some(end) = after.find("</think>") {
+            rest = &after[end + "</think>".len()..];
+        } else {
+            // 没有闭合标签（被截断/未完成的思考）：后面全部丢弃
+            break;
+        }
+    }
+    out
+}
+
+/// 文本里是否存在非空 `<think>...</think>` 思考块。
+fn has_nonempty_think_block(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(start) = rest.find("<think>") {
+        let after = &rest[start + "<think>".len()..];
+        if let Some(end) = after.find("</think>") {
+            if !after[..end].trim().is_empty() {
+                return true;
+            }
+            rest = &after[end + "</think>".len()..];
+        } else {
+            return !after.trim().is_empty();
+        }
+    }
+    false
+}
+
+/// 响应里是否仍带有思考内容（独立字段或 content 内的 `<think>` 块）。
+fn response_has_thinking(value: &Value) -> bool {
+    let Some(message) = value
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|first| first.get("message"))
+    else {
+        return false;
+    };
+    for key in ["reasoning_content", "reasoning", "thinking"] {
+        let Some(v) = message.get(key) else {
+            continue;
+        };
+        let present = match v {
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(o) => !o.is_empty(),
+            _ => false,
+        };
+        if present {
+            return true;
+        }
+    }
+    let raw = match message.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    };
+    has_nonempty_think_block(&raw)
+}
+
 /// 从 Chat Completions JSON 响应里提取 `choices[0].message.content`。
 ///
-/// 兼容两种形态：content 是字符串，或是由 `{"type":"text","text":"..."}` 组成的数组。
+/// 兼容两种形态：content 是字符串，或是由 `{"type":"text","text":"..."}` 组成的数组；
+/// 若内容里混入了模型未解析的 `<think>...</think>` 思考块，会先剥离再返回。
 pub fn extract_content(value: &Value) -> Result<String, ApiError> {
     let choices = value
         .get("choices")
@@ -175,6 +448,7 @@ pub fn extract_content(value: &Value) -> Result<String, ApiError> {
             ))
         }
     };
+    let text = strip_think_blocks(&text);
     if text.trim().is_empty() {
         return Err(ApiError::EmptyContent);
     }
@@ -248,7 +522,8 @@ fn map_transport_error(err: ureq::Error, api_key: &str) -> ApiError {
 
 /// 发送一次非流式 Chat Completions 请求。
 ///
-/// - `timeout`：总超时（覆盖 DNS、连接、发送、等待响应与读取响应体）；
+/// - `timeout`：总超时（覆盖 DNS、连接、发送、等待响应与读取响应体；开启「强制关闭 AI 思考」
+///   需要降级重试时按所有尝试合计的总时限计算）；
 /// - `cancel`：取消标记，发出前与返回后都会检查，置位后返回 [`ApiError::Cancelled`]；
 /// - 返回的文本未做业务校验（可能为空，由 [`crate::translate`] 统一校验）。
 pub fn chat_completion(
@@ -280,32 +555,99 @@ pub fn chat_completion(
         return Err(ApiError::Config(e));
     }
     let url = chat_completions_url(&config.api.base_url);
-    let body_value = build_request_body(
-        config.api.model.trim(),
-        system_prompt,
-        user_message,
-        config
-            .api
-            .temperature_enabled
-            .then_some(config.api.temperature),
-        config
-            .api
-            .max_tokens_enabled
-            .then_some(config.api.max_tokens),
-    );
-    let body_bytes = serde_json::to_vec(&body_value)
-        .map_err(|e| ApiError::InvalidResponse(format!("请求序列化失败：{e}")))?;
-
     let started = Instant::now();
+    let deadline = started + timeout;
+    let authorization = (!key.is_empty()).then(|| format!("Bearer {key}"));
+    let cache_key = config
+        .api
+        .disable_thinking
+        .then(|| thinking_cache_key(config));
+    let mut styles = if config.api.disable_thinking {
+        thinking_off_styles_for(&config.api.base_url)
+    } else {
+        vec![ThinkingOffStyle::None]
+    };
+    // 上次成功的关闭思考参数放到最前面，避免每次都重试被服务端拒绝的参数
+    if let Some(cached) = cache_key.as_deref().and_then(cached_thinking_style) {
+        styles.retain(|s| *s != cached);
+        styles.insert(0, cached);
+    }
+    let mut last_error: Option<ApiError> = None;
+    for (index, style) in styles.iter().enumerate() {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(ApiError::Cancelled);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ApiError::Timeout);
+        }
+        let mut body_value = build_request_body(
+            config.api.model.trim(),
+            system_prompt,
+            user_message,
+            config
+                .api
+                .temperature_enabled
+                .then_some(config.api.temperature),
+            config
+                .api
+                .max_tokens_enabled
+                .then_some(config.api.max_tokens),
+        );
+        style.apply(&mut body_value);
+        let body_bytes = serde_json::to_vec(&body_value)
+            .map_err(|e| ApiError::InvalidResponse(format!("请求序列化失败：{e}")))?;
+        match send_chat_request(
+            &url,
+            body_bytes,
+            authorization.as_deref(),
+            remaining,
+            cancel,
+            api_key,
+            started,
+        ) {
+            Ok(result) => {
+                if let Some(key) = cache_key.as_deref() {
+                    remember_thinking_style(key, *style);
+                }
+                return Ok(result);
+            }
+            Err(err) => {
+                // 只有服务端明确拒绝关闭思考参数时才换下一种参数；其余错误原样返回，避免无谓重试
+                let retryable = matches!(
+                    &err,
+                    ApiError::BadRequest(detail) if looks_like_thinking_param_rejection(detail)
+                ) && styles.len() > index + 1;
+                last_error = Some(err);
+                if !retryable {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_error.unwrap_or(ApiError::Cancelled))
+}
+
+/// 发送一次已经构造好的请求体并解析响应。
+#[allow(clippy::too_many_arguments)]
+fn send_chat_request(
+    url: &str,
+    body_bytes: Vec<u8>,
+    authorization: Option<&str>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    api_key: &str,
+    started: Instant,
+) -> Result<ChatResult, ApiError> {
     let mut request = agent()
-        .post(&url)
+        .post(url)
         .config()
         .timeout_global(Some(timeout))
         .build()
         .header("Content-Type", "application/json")
         .header("Accept", "application/json");
-    if !key.is_empty() {
-        request = request.header("Authorization", &format!("Bearer {key}"));
+    if let Some(auth) = authorization {
+        request = request.header("Authorization", auth);
     }
     let mut resp = match request.send(body_bytes) {
         Ok(r) => r,
@@ -347,13 +689,15 @@ pub fn chat_completion(
                 let detail = extract_error_detail(&raw_body, api_key);
                 return Err(ApiError::BadRequest(detail));
             }
+            let thinking_detected = response_has_thinking(&value);
             let content = extract_content(&value)?;
             Ok(ChatResult {
                 content,
                 api_elapsed,
+                thinking_detected,
             })
         }
-        400 => {
+        400 | 422 => {
             let detail = extract_error_detail(&raw_body, api_key);
             // 400 里也有模型不存在的常见情况
             let lower = detail.to_ascii_lowercase();
@@ -531,5 +875,152 @@ mod tests {
         let err =
             chat_completion(&no_model, "k", "s", "u", Duration::from_secs(1), None).unwrap_err();
         assert!(err.user_message().contains("模型"), "{err:?}");
+    }
+
+    #[test]
+    fn thinking_off_plan_picks_provider_specific_style_first_and_always_ends_with_none() {
+        let cases: [(&str, ThinkingOffStyle); 6] = [
+            (
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                ThinkingOffStyle::EnableThinking,
+            ),
+            (
+                "https://openrouter.ai/api/v1",
+                ThinkingOffStyle::ReasoningEffort,
+            ),
+            (
+                "https://ark.cn-beijing.volces.com/api/v3",
+                ThinkingOffStyle::ThinkingObject,
+            ),
+            ("http://localhost:11434/v1", ThinkingOffStyle::Ollama),
+            ("http://192.168.1.8:17864/v1", ThinkingOffStyle::LocalCombo),
+            (
+                "https://api.example.com/v1",
+                ThinkingOffStyle::EnableThinking,
+            ),
+        ];
+        for (url, first) in cases {
+            let plan = thinking_off_styles_for(url);
+            assert_eq!(plan.first(), Some(&first), "{url} 首选风格不对：{plan:?}");
+            assert_eq!(
+                plan.last(),
+                Some(&ThinkingOffStyle::None),
+                "{url} 必须以 None 兜底"
+            );
+            // 不能有连续重复
+            for w in plan.windows(2) {
+                assert_ne!(w[0], w[1], "{url} 尝试序列存在重复：{plan:?}");
+            }
+        }
+        // Ollama 的 11434 端口即使换主机也识别为 Ollama
+        assert_eq!(
+            thinking_off_styles_for("http://192.168.1.8:11434/v1").first(),
+            Some(&ThinkingOffStyle::Ollama)
+        );
+    }
+
+    #[test]
+    fn thinking_off_styles_write_the_expected_request_fields() {
+        let mut body = json!({"model": "m"});
+        ThinkingOffStyle::EnableThinking.apply(&mut body);
+        assert_eq!(body["enable_thinking"], false);
+
+        let mut body = json!({"model": "m"});
+        ThinkingOffStyle::ChatTemplateKwargs.apply(&mut body);
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(body["chat_template_kwargs"]["thinking"], false);
+
+        let mut body = json!({"model": "m"});
+        ThinkingOffStyle::ThinkingObject.apply(&mut body);
+        assert_eq!(body["thinking"]["type"], "disabled");
+
+        let mut body = json!({"model": "m"});
+        ThinkingOffStyle::ReasoningObject.apply(&mut body);
+        assert_eq!(body["reasoning"]["enabled"], false);
+
+        let mut body = json!({"model": "m"});
+        ThinkingOffStyle::ReasoningEffort.apply(&mut body);
+        assert_eq!(body["reasoning_effort"], "none");
+
+        let mut body = json!({"model": "m"});
+        ThinkingOffStyle::Ollama.apply(&mut body);
+        assert_eq!(body["reasoning_effort"], "none");
+        assert_eq!(body["think"], false);
+
+        let mut body = json!({"model": "m"});
+        ThinkingOffStyle::LocalCombo.apply(&mut body);
+        assert_eq!(body["enable_thinking"], false);
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(body["chat_template_kwargs"]["thinking"], false);
+        assert_eq!(body["reasoning_effort"], "none");
+        assert_eq!(body["think"], false);
+
+        let mut body = json!({"model": "m"});
+        ThinkingOffStyle::None.apply(&mut body);
+        assert_eq!(body, json!({"model": "m"}));
+    }
+
+    #[test]
+    fn only_thinking_related_400_errors_trigger_fallback_retry() {
+        for detail in [
+            "Unrecognized request argument supplied: enable_thinking",
+            "Extra inputs are not permitted",
+            "unsupported parameter: reasoning_effort",
+            "Unknown field chat_template_kwargs",
+            "未知参数 thinking",
+            "多余字段 reasoning",
+        ] {
+            assert!(
+                looks_like_thinking_param_rejection(detail),
+                "应识别为关闭思考参数被拒：{detail}"
+            );
+        }
+        for detail in [
+            "",
+            "invalid parameter max_tokens",
+            "The model `x` does not exist",
+            "Invalid temperature value",
+            "insufficient quota",
+        ] {
+            assert!(
+                !looks_like_thinking_param_rejection(detail),
+                "与思考参数无关的错误不应重试：{detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn think_blocks_are_stripped_from_content_and_detected_in_response() {
+        let ok = json!({"choices":[{"message":{"content":"<think>先想一下</think>Hello"}}]});
+        assert_eq!(extract_content(&ok).unwrap(), "Hello");
+        let multi =
+            json!({"choices":[{"message":{"content":"A<think>x</think>B<think>y</think>C"}}]});
+        assert_eq!(extract_content(&multi).unwrap(), "ABC");
+        // 只有思考块没有正文：按空内容拒绝，不能把思考过程当译文
+        let only_think = json!({"choices":[{"message":{"content":"<think>想了很多</think>  "}}]});
+        assert_eq!(
+            extract_content(&only_think).unwrap_err(),
+            ApiError::EmptyContent
+        );
+        // 未闭合的 think 块（被截断）：丢弃后面的思考内容
+        let unclosed = json!({"choices":[{"message":{"content":"<think>还没想完"}}]});
+        assert_eq!(
+            extract_content(&unclosed).unwrap_err(),
+            ApiError::EmptyContent
+        );
+
+        assert!(response_has_thinking(&ok));
+        assert!(response_has_thinking(
+            &json!({"choices":[{"message":{"content":"Hello","reasoning_content":"思考中"}}]})
+        ));
+        assert!(response_has_thinking(
+            &json!({"choices":[{"message":{"content":"Hello","reasoning":"思考中"}}]})
+        ));
+        assert!(!response_has_thinking(
+            &json!({"choices":[{"message":{"content":"Hello","reasoning_content":""}}]})
+        ));
+        assert!(!response_has_thinking(
+            &json!({"choices":[{"message":{"content":"Hello"}}]})
+        ));
     }
 }

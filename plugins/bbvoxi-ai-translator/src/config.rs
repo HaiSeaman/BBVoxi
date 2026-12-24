@@ -106,6 +106,9 @@ pub struct ApiConfig {
     pub max_tokens_enabled: bool,
     /// max_tokens 值，范围 `MAX_TOKENS_MIN..=MAX_TOKENS_MAX`。
     pub max_tokens: u32,
+    /// 强制关闭模型思考（默认开启）：请求时附带服务商支持的关闭思考参数，
+    /// 让模型直接输出译文而不是先写一大段思考过程，缩短翻译等待时间。
+    pub disable_thinking: bool,
 }
 
 impl Default for ApiConfig {
@@ -119,6 +122,7 @@ impl Default for ApiConfig {
             temperature: TEMPERATURE_DEFAULT,
             max_tokens_enabled: true,
             max_tokens: MAX_TOKENS_DEFAULT,
+            disable_thinking: true,
         }
     }
 }
@@ -351,9 +355,11 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
-/// 校验 API Base URL：仅允许标准 `https://`；本地模型服务可显式使用 `http://`
-/// 指向回环地址（localhost / 127.0.0.1 / [::1]）。不允许其它明文 HTTP、携带凭据（`@`）、
-/// 查询串/片段（`?`/`#`）或用户名密码的 URL。
+/// 校验 API Base URL：允许 `https://` 任意合法主机；`http://` 仅允许本机或局域网内网地址
+/// （localhost / 127.x / 10.x / 172.16~31.x / 192.168.x / 169.254.x / 100.64~127.x /
+/// `[::1]`、IPv6 唯一本地 `fc00::/7` 与链路本地 `fe80::/10`、`*.local` 等内网域名、
+/// 单段内网主机名如 `http://nas:8000/v1`），方便接入局域网里的本地模型服务。
+/// 公网地址仍必须使用 `https://`；一律不允许携带凭据（`@`）、查询串/片段（`?`/`#`）。
 pub fn validate_base_url(url: &str) -> Result<(), String> {
     let u = url.trim();
     if u.is_empty() {
@@ -376,44 +382,167 @@ pub fn validate_base_url(url: &str) -> Result<(), String> {
         let rest = &u["https://".len()..];
         let host = url_host(rest);
         if host.is_empty() || host.starts_with('/') {
-            return Err("API 地址缺少主机名，例如 https://api.example.com/v1".into());
+            return Err(
+                "API 地址缺少主机名，例如 https://api.example.com/v1 或 http://192.168.1.8:11434/v1"
+                    .into(),
+            );
         }
         return Ok(());
     }
     if lower.strip_prefix("http://").is_some() {
         let rest = &u["http://".len()..];
         let host = url_host(rest);
-        let loopback = host == "localhost" || host == "[::1]" || is_ipv4_loopback(&host);
-        if !loopback {
+        if host.is_empty() || host.starts_with('/') {
             return Err(
-                "出于安全考虑，API 地址必须使用 https://；只有本机模型服务才允许 http://localhost 或 http://127.0.0.1"
+                "API 地址缺少主机名，例如 https://api.example.com/v1 或 http://192.168.1.8:11434/v1"
+                    .into(),
+            );
+        }
+        if !is_local_or_lan_host(&host) {
+            return Err(
+                "出于安全考虑，公网 API 地址必须使用 https://；本机或局域网模型可用 http://localhost、http://127.0.0.1 或 http://192.168.x.x 等内网地址"
                     .into(),
             );
         }
         return Ok(());
     }
-    Err("API 地址必须以 https:// 开头（本机服务可用 http://localhost 或 http://127.0.0.1）".into())
+    Err(
+        "API 地址必须以 https:// 开头（本机或局域网模型可用 http://localhost、http://192.168.x.x 等内网地址）"
+            .into(),
+    )
 }
 
-/// 是否是 127.0.0.0/8 的回环 IPv4 地址（四段 0~255 的十进制数且第一段为 127）。
-fn is_ipv4_loopback(host: &str) -> bool {
+/// 是否是本机或局域网地址（小写主机名，不含端口与路径）。
+///
+/// `http://` 明文只对这类主机放行；公网域名（含 `localhost.evil.com` 这种伪装）一律拒绝。
+pub(crate) fn is_local_or_lan_host(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    if let Some(v6) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return is_ipv6_lan_or_loopback(v6);
+    }
+    if host.contains('.') {
+        if is_ipv4_lan_or_loopback(host) {
+            return true;
+        }
+        // 局域网常见保留域名（mDNS `.local`、路由器常用 `.lan` 等）
+        return [
+            "local",
+            "lan",
+            "home",
+            "internal",
+            "intranet",
+            "localdomain",
+        ]
+        .iter()
+        .any(|suffix| host.ends_with(&format!(".{suffix}")));
+    }
+    // 单段主机名（如 http://nas:8000/v1、http://gpu-server:8000/v1）
+    is_single_label_hostname(host)
+}
+
+/// 取完整 URL 的主机名（小写，IPv6 保留方括号）与端口（没有或解析失败为 None）。
+/// 用于按服务类型选择关闭模型思考的请求参数。
+pub(crate) fn base_url_host_port(url: &str) -> (String, Option<u16>) {
+    let u = url.trim();
+    let lower = u.to_ascii_lowercase();
+    let rest = if lower.starts_with("https://") {
+        &u["https://".len()..]
+    } else if lower.starts_with("http://") {
+        &u["http://".len()..]
+    } else {
+        ""
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    if let Some(stripped) = host_port.strip_prefix('[') {
+        let mut parts = stripped.splitn(2, ']');
+        let host = parts.next().unwrap_or("");
+        let after = parts.next().unwrap_or("");
+        let port = after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+        (format!("[{}]", host.to_ascii_lowercase()), port)
+    } else {
+        let (host, port) = match host_port.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') => (h, p.parse::<u16>().ok()),
+            _ => (host_port, None),
+        };
+        (host.to_ascii_lowercase(), port)
+    }
+}
+
+/// 解析点分十进制 IPv4；格式不合法（段数不对、空段、>255 等）返回 None。
+fn parse_ipv4(host: &str) -> Option<[u8; 4]> {
     let parts: Vec<&str> = host.split('.').collect();
-    parts.len() == 4
-        && parts[0] == "127"
-        && parts.iter().all(|p| {
-            !p.is_empty()
-                && p.len() <= 3
-                && p.chars().all(|c| c.is_ascii_digit())
-                && p.parse::<u8>().is_ok()
-        })
+    if parts.len() != 4 {
+        return None;
+    }
+    let mut out = [0u8; 4];
+    for (i, p) in parts.iter().enumerate() {
+        if p.is_empty() || p.len() > 3 || !p.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        out[i] = p.parse::<u8>().ok()?;
+    }
+    Some(out)
 }
 
-/// 取 URL `host[:port]` 部分的主机名（小写化，IPv6 保留方括号）。
+/// IPv4 回环 / 私有 / 链路本地 / CGNAT 网段。
+fn is_ipv4_lan_or_loopback(host: &str) -> bool {
+    let Some([a, b, ..]) = parse_ipv4(host) else {
+        return false;
+    };
+    match a {
+        127 => true,                    // 127.0.0.0/8 回环
+        10 => true,                     // 10.0.0.0/8 私有
+        172 => (16..=31).contains(&b),  // 172.16.0.0/12 私有
+        192 => b == 168,                // 192.168.0.0/16 私有
+        169 => b == 254,                // 169.254.0.0/16 链路本地
+        100 => (64..=127).contains(&b), // 100.64.0.0/10 运营商级 NAT / 组网工具
+        _ => false,
+    }
+}
+
+/// IPv6 回环 / 唯一本地（fc00::/7）/ 链路本地（fe80::/10）/ 私有 IPv4 映射地址。
+fn is_ipv6_lan_or_loopback(addr: &str) -> bool {
+    let a = addr.trim().to_ascii_lowercase();
+    if a == "::1" || a == "0:0:0:0:0:0:0:1" {
+        return true;
+    }
+    if let Some(v4) = a.strip_prefix("::ffff:") {
+        return is_ipv4_lan_or_loopback(v4);
+    }
+    let first = a.split(':').next().unwrap_or("");
+    let Ok(hextet) = u16::from_str_radix(first, 16) else {
+        return false;
+    };
+    (0xfc00..=0xfdff).contains(&hextet) || (0xfe80..=0xfebf).contains(&hextet)
+}
+
+/// 单段内网主机名：至少含一个字母（排除纯数字/十六进制 IP 写法），只允许字母、数字、`-`、`_`。
+fn is_single_label_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 63 || host.starts_with('-') || host.ends_with('-') {
+        return false;
+    }
+    let mut has_alpha = false;
+    for c in host.chars() {
+        if c.is_ascii_alphabetic() {
+            has_alpha = true;
+        } else if !(c.is_ascii_digit() || c == '-' || c == '_') {
+            return false;
+        }
+    }
+    has_alpha
+}
+
+/// 取 URL `host[:port]` 部分的主机名（小写化，IPv6 保留方括号；方括号没闭合返回空串）。
 fn url_host(rest: &str) -> String {
     let host_port = rest.split('/').next().unwrap_or("");
     if let Some(stripped) = host_port.strip_prefix('[') {
-        match stripped.split(']').next() {
-            Some(h) => format!("[{}]", h.to_ascii_lowercase()),
+        match stripped.split_once(']') {
+            Some((h, _)) => format!("[{}]", h.to_ascii_lowercase()),
             None => String::new(),
         }
     } else {
@@ -613,6 +742,7 @@ mod tests {
         assert!(c.api.base_url.is_empty());
         assert!(c.api.api_key_enc.is_empty());
         assert!(c.api.model.is_empty());
+        assert!(c.api.disable_thinking, "默认强制关闭 AI 思考");
     }
 
     #[test]
@@ -632,6 +762,7 @@ mod tests {
                 temperature_enabled: true,
                 max_tokens_enabled: true,
                 api_key_enc: "ENC".into(),
+                disable_thinking: false,
             },
             glossary: vec![
                 GlossaryItem {
@@ -658,6 +789,7 @@ mod tests {
         assert_eq!(c.api.timeout_ms, TIMEOUT_MAX_MS);
         assert_eq!(c.api.temperature, TEMPERATURE_MAX);
         assert_eq!(c.api.max_tokens, MAX_TOKENS_MIN);
+        assert!(!c.api.disable_thinking, "bool 配置不能被 normalize 改掉");
         assert_eq!(c.api.api_key_enc, "ENC", "密文不能被动到");
         assert_eq!(c.glossary.len(), 1);
         assert_eq!(c.glossary[0].source, "A");
@@ -686,7 +818,7 @@ mod tests {
     }
 
     #[test]
-    fn base_url_validation_allows_https_and_loopback_http_only() {
+    fn base_url_validation_allows_https_and_local_or_lan_http_only() {
         for good in [
             "https://api.deepseek.com/v1",
             "https://dashscope.aliyuncs.com/compatible-mode/v1",
@@ -695,6 +827,19 @@ mod tests {
             "http://127.0.0.1:8000/v1",
             "http://127.0.0.2:8000/v1",
             "http://[::1]:8080/v1",
+            // 局域网内网地址：主人常用 http://192.168.1.8:17864/v1 这类格式
+            "http://192.168.1.8:17864/v1",
+            "http://10.0.0.5:8000/v1",
+            "http://172.16.0.1:8080/v1",
+            "http://172.31.255.254/v1",
+            "http://169.254.10.20:11434/v1",
+            "http://100.64.0.1:11434/v1",
+            "http://[fd12:3456::1]:8080/v1",
+            "http://[fe80::1]:8080/v1",
+            "http://[::ffff:192.168.1.8]:8080/v1",
+            "http://nas:8000/v1",
+            "http://gpu-server.local:8000/v1",
+            "http://router.lan/v1",
         ] {
             assert!(validate_base_url(good).is_ok(), "应允许：{good}");
         }
@@ -705,8 +850,14 @@ mod tests {
             "http://api.example.com/v1",
             "https://",
             "https://bad url/v1",
-            "http://10.0.0.5:8000/v1",
+            "http://[::1/v1",
+            "http://192.168.1.8.evil.com/v1",
+            "http://172.32.0.1:8000/v1",
+            "http://192.169.1.1/v1",
+            "http://8.8.8.8/v1",
+            "http://[2001:db8::1]/v1",
             "https://user:pass@api.example.com/v1",
+            "http://user:pass@192.168.1.8:17864/v1",
             "http://localhost.evil.com/v1",
             "http://127.evil.com/v1",
             "http://127.0.0.999:8000/v1",
@@ -715,6 +866,26 @@ mod tests {
             let err = validate_base_url(bad).unwrap_err();
             assert!(!err.is_empty(), "应拒绝：{bad}");
         }
+    }
+
+    #[test]
+    fn base_url_host_port_extracts_host_and_port_for_provider_planning() {
+        assert_eq!(
+            base_url_host_port("http://192.168.1.8:17864/v1"),
+            ("192.168.1.8".to_string(), Some(17864))
+        );
+        assert_eq!(
+            base_url_host_port("HTTPS://DashScope.Aliyuncs.com/compatible-mode/v1"),
+            ("dashscope.aliyuncs.com".to_string(), None)
+        );
+        assert_eq!(
+            base_url_host_port("http://[::1]:11434/v1"),
+            ("[::1]".to_string(), Some(11434))
+        );
+        assert_eq!(
+            base_url_host_port("http://localhost/v1"),
+            ("localhost".to_string(), None)
+        );
     }
 
     #[test]
@@ -846,6 +1017,9 @@ mod tests {
         assert!(c.validate_for_translate().contains("API 地址"));
         c.api.base_url = "http://evil.example.com".into();
         assert!(c.validate_for_translate().contains("https"));
+        // 局域网地址通过校验（只有缺模型才会报模型错误）
+        c.api.base_url = "http://192.168.1.8:17864/v1".into();
+        assert!(c.validate_for_translate().contains("模型"));
         c.api.base_url = "https://api.example.com/v1".into();
         assert!(c.validate_for_translate().contains("模型"));
         c.api.model = "m".into();

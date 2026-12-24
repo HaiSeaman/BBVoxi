@@ -24,7 +24,7 @@ pub const PLUGIN_ID: &str = "bbvoxi-ai-translator";
 /// 插件名称。
 pub const PLUGIN_NAME: &str = "AI 翻译";
 /// 插件版本。
-pub const PLUGIN_VERSION: &str = "1.0.0";
+pub const PLUGIN_VERSION: &str = "1.0.1";
 /// 插件实现的宿主协议接口版本。
 pub const API_VERSION: u32 = 1;
 /// 插件声明的能力（仅文本处理）。

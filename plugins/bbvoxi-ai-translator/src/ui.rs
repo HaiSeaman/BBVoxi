@@ -34,6 +34,7 @@ pub struct Palette {
     pub accent: Color32,
     pub primary: Color32,
     pub ok: Color32,
+    pub warn: Color32,
     pub danger: Color32,
     /// 主按钮上的文字色
     pub on_primary: Color32,
@@ -52,6 +53,7 @@ impl Palette {
                 accent: Color32::from_rgb(0x9D, 0x9B, 0xFA),
                 primary: Color32::from_rgb(0x5B, 0x5B, 0xE8),
                 ok: Color32::from_rgb(0x4F, 0xE3, 0xA1),
+                warn: Color32::from_rgb(0xF5, 0xC2, 0x6B),
                 danger: Color32::from_rgb(0xFF, 0x8A, 0x94),
                 on_primary: Color32::WHITE,
             }
@@ -66,6 +68,7 @@ impl Palette {
                 accent: Color32::from_rgb(0x4F, 0x46, 0xE5),
                 primary: Color32::from_rgb(0x4F, 0x46, 0xE5),
                 ok: Color32::from_rgb(0x0B, 0x7A, 0x4B),
+                warn: Color32::from_rgb(0x9A, 0x5B, 0x00),
                 danger: Color32::from_rgb(0xB4, 0x23, 0x3A),
                 on_primary: Color32::WHITE,
             }
@@ -523,6 +526,8 @@ fn mode_selector(ui: &mut egui::Ui, p: &Palette, mode: &mut String) {
 /// 测试连接结果。
 struct TestStatus {
     ok: bool,
+    /// 连接成功但需要提醒（例如模型仍返回思考内容）
+    warning: bool,
     text: String,
 }
 
@@ -681,17 +686,25 @@ impl SettingsApp {
                 BgResult::TestConnection(out) => {
                     self.test_running.store(false, Ordering::Release);
                     if out.ok {
+                        let mut text = format!(
+                            "连接成功 · 耗时 {} ms · 模型：{}",
+                            out.elapsed.as_millis(),
+                            out.model
+                        );
+                        if out.thinking_still_on {
+                            text.push_str(
+                                " · 注意：模型仍返回了思考内容，当前服务或模型可能无法关闭思考",
+                            );
+                        }
                         self.test_result = Some(TestStatus {
                             ok: true,
-                            text: format!(
-                                "连接成功 · 耗时 {} ms · 模型：{}",
-                                out.elapsed.as_millis(),
-                                out.model
-                            ),
+                            warning: out.thinking_still_on,
+                            text,
                         });
                     } else {
                         self.test_result = Some(TestStatus {
                             ok: false,
+                            warning: false,
                             text: format!("连接失败：{}", out.message),
                         });
                     }
@@ -729,12 +742,17 @@ impl SettingsApp {
         let key = self.api_key_input.trim().to_string();
         // 本地配置明显不完整时直接给出中文原因，不启动线程、不发请求
         if let Err(e) = crate::config::validate_base_url(&cfg.api.base_url) {
-            self.test_result = Some(TestStatus { ok: false, text: e });
+            self.test_result = Some(TestStatus {
+                ok: false,
+                warning: false,
+                text: e,
+            });
             return;
         }
         if cfg.api.model.is_empty() {
             self.test_result = Some(TestStatus {
                 ok: false,
+                warning: false,
                 text: "尚未配置模型名称，请在下方「模型名称」填写".into(),
             });
             return;
@@ -742,6 +760,7 @@ impl SettingsApp {
         self.test_running.store(true, Ordering::Release);
         self.test_result = Some(TestStatus {
             ok: true,
+            warning: false,
             text: "正在测试连接…".into(),
         });
         let tx = self.bg_tx.clone();
@@ -757,6 +776,7 @@ impl SettingsApp {
             self.test_running.store(false, Ordering::Release);
             self.test_result = Some(TestStatus {
                 ok: false,
+                warning: false,
                 text: "无法启动测试线程".into(),
             });
         }
@@ -1020,7 +1040,7 @@ impl SettingsApp {
             wrap_label(ui, section_title("API 服务").color(p.text));
             wrap_label(
                 ui,
-                small("支持任何 OpenAI Chat Completions 兼容接口：阿里云百炼、DeepSeek、OpenRouter 或本地模型服务。")
+                small("支持任何 OpenAI Chat Completions 兼容接口：阿里云百炼、DeepSeek、OpenRouter 或本机/局域网模型服务。")
                     .color(p.muted),
             );
             ui.add_space(6.0);
@@ -1028,11 +1048,11 @@ impl SettingsApp {
                 ui,
                 p,
                 "API 地址",
-                "请填写服务商提供的 Base URL，例如 https://api.example.com/v1（本机模型可用 http://localhost:端口/v1）",
+                "请填写服务商提供的 Base URL，例如 https://api.example.com/v1；本机或局域网模型可用 http://localhost:端口/v1、http://192.168.x.x:端口/v1（http 仅限可信内网，密钥会明文传输）",
                 |ui, w| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.edit.api.base_url)
-                            .hint_text("https://api.example.com/v1")
+                            .hint_text("https://api.example.com/v1 或 http://192.168.1.8:11434/v1")
                             .desired_width(w),
                     );
                 },
@@ -1086,6 +1106,17 @@ impl SettingsApp {
                     );
                 },
             );
+            let mut disable_thinking = self.edit.api.disable_thinking;
+            if toggle_row(
+                ui,
+                p,
+                "强制关闭 AI 思考",
+                "开启后请求会要求模型跳过思考、直接输出译文（更快），支持阿里云百炼、vLLM、SGLang、llama.cpp、Ollama、OpenRouter、豆包、智谱等；若模型本身强制思考则无法关闭。",
+                &mut disable_thinking,
+            ) {
+                self.edit.api.disable_thinking = disable_thinking;
+            }
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let running = self.test_running.load(Ordering::Acquire);
                 if running {
@@ -1095,7 +1126,13 @@ impl SettingsApp {
                     self.start_test_connection();
                 }
                 if let Some(status) = &self.test_result {
-                    let color = if status.ok { p.ok } else { p.danger };
+                    let color = if status.warning {
+                        p.warn
+                    } else if status.ok {
+                        p.ok
+                    } else {
+                        p.danger
+                    };
                     wrap_label(ui, small(&status.text).color(color));
                 }
             });
@@ -1718,6 +1755,10 @@ mod tests {
                 assert!(snap.has("API 地址"));
                 assert!(snap.has("API 密钥"));
                 assert!(snap.has("模型名称"));
+                assert!(
+                    snap.has("强制关闭 AI 思考"),
+                    "API 服务区要有强制关闭 AI 思考开关"
+                );
                 assert!(snap.has("测试连接"));
                 assert!(snap.has("保存配置"));
                 // 翻译测试区
@@ -1915,6 +1956,10 @@ mod tests {
                 ratio(p.on_primary, p.primary) >= 3.0,
                 "dark={dark} 主按钮文字对比度不足"
             );
+            assert!(
+                ratio(p.warn, p.card) >= 4.5,
+                "dark={dark} 警告文字对比度不足"
+            );
         }
     }
 
@@ -2008,6 +2053,66 @@ mod tests {
         let saved3: Config =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(saved3.api.api_key_enc.is_empty(), "清空后密文应被清除");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn disable_thinking_is_on_by_default_and_persists_when_toggled_off() {
+        let path = temp_config("thinking");
+        let mut app = SettingsApp::new(path.clone());
+        assert!(app.edit.api.disable_thinking, "默认开启强制关闭 AI 思考");
+        let ctx = new_ctx(false);
+        let snap = render(&ctx, &mut app, 720.0, 2400.0, vec![]);
+        assert!(snap.has("强制关闭 AI 思考"), "设置界面应显示该开关");
+        // 关闭后保存、重新加载：设置保留
+        app.edit.api.disable_thinking = false;
+        assert!(app.has_unsaved_changes());
+        app.save().unwrap();
+        let saved: Config = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(!saved.api.disable_thinking);
+        let reopened = SettingsApp::new(path.clone());
+        assert!(!reopened.edit.api.disable_thinking);
+        // 旧版本配置缺少该字段：按默认开启处理（向后兼容）
+        std::fs::write(
+            &path,
+            r#"{"api":{"base_url":"https://api.example.com/v1","model":"m"}}"#,
+        )
+        .unwrap();
+        let legacy = SettingsApp::new(path.clone());
+        assert!(
+            legacy.edit.api.disable_thinking,
+            "旧配置缺少字段时应默认开启"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn connection_warning_status_wraps_inside_narrow_window() {
+        let path = temp_config("warn-status");
+        let ctx = new_ctx(false);
+        let mut app = SettingsApp::new(path.clone());
+        app.test_result = Some(TestStatus {
+            ok: true,
+            warning: true,
+            text: "连接成功 · 耗时 123 ms · 模型：qwen3-32b · 注意：模型仍返回了思考内容，当前服务或模型可能无法关闭思考".into(),
+        });
+        for w in [560.0f32, 720.0] {
+            let snap = render(&ctx, &mut app, w, 2400.0, vec![]);
+            assert!(snap.has("模型仍返回了思考内容"), "w={w} 应显示关闭思考提醒");
+            for (text, x, _y, tw) in &snap.texts {
+                assert!(
+                    *x + *tw <= w + 0.5,
+                    "w={w} 文字溢出：{text:?} right={}",
+                    x + tw
+                );
+            }
+            for (x, _y, rw, _rh) in &snap.rects {
+                if *rw > w - 30.0 {
+                    continue;
+                }
+                assert!(*x + *rw <= w + 1.0, "w={w} 控件溢出：x={x:.1} w={rw:.1}");
+            }
+        }
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

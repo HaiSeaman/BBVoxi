@@ -6,7 +6,7 @@ BBVoxi 是一个 Windows 桌面语音输入工具：**按住快捷键说话，�
 
 > **当前版本**：v1.10.0（2026-12-25）　|　**运行平台**：Windows 10 1809+ / Windows 11（x86_64）　|　**许可**：GPL-3.0-or-later（内置计时字体为 SIL OFL 1.1）
 >
-> **v1.10.0 更新**：**普通语音输入与插件语音输入彻底分离**（普通 `Ctrl + Win` 永远只输出识别原文、不再被任何翻译插件拦截；修复此前启用 AI 翻译插件后普通输入随机输出中文原文/英文译文的问题）+ **通用插件语音快捷键**（默认 `Win + Alt`，在「插件管理 → 已安装插件 → 详情 → 插件语音输入」里可启用/修改/恢复默认/选择单个文本处理插件，不绑定翻译插件 ID）+ **通用插件系统正式版**（独立子进程 NDJSON + Job Object + 权限授权 + 按需启动/空闲退出 + 插件管理页）+ **第一个正式业务插件 AI 翻译 `bbvoxi-ai-translator` 1.0.0**（OpenAI Chat Completions 兼容接口、12 种语言/3 种模式/5 种风格/术语表、DPAPI 密钥保护、失败/超时/取消一律保留原文）。详见 [版本简介](./docs/v1.10.0-版本简介.md)｜[发布说明](./docs/RELEASE_v1.10.0.md)。
+> **v1.10.0 更新**：**普通语音输入与插件语音输入彻底分离**（普通 `Ctrl + Win` 永远只输出识别原文、不再被任何翻译插件拦截；修复此前启用 AI 翻译插件后普通输入随机输出中文原文/英文译文的问题）+ **通用插件语音快捷键**（默认 `Win + Alt`，在「插件管理 → 已安装插件 → 详情 → 插件语音输入」里可启用/修改/恢复默认/选择单个文本处理插件，不绑定翻译插件 ID）+ **通用插件系统正式版**（独立子进程 NDJSON + Job Object + 权限授权 + 按需启动/空闲退出 + 插件管理页）+ **第一个正式业务插件 AI 翻译 `bbvoxi-ai-translator` 1.0.1**（OpenAI Chat Completions 兼容接口、12 种语言/3 种模式/5 种风格/术语表、DPAPI 密钥保护、失败/超时/取消一律保留原文；**默认开启「强制关闭 AI 思考」**按服务商发送关闭参数并支持 400/422 自动降级与成功风格缓存，**支持 `http://192.168.1.8:17864/v1` 这类局域网 API 地址**）+ **插件管理页两卡排版精修**（按钮等宽分组两行、元信息两列键值对齐、权限中文小标签、提示条与统计摘要对齐）。详见 [版本简介](./docs/v1.10.0-版本简介.md)｜[发布说明](./docs/RELEASE_v1.10.0.md)。
 
 ---
 
@@ -97,10 +97,10 @@ BBVoxi 是一个 Windows 桌面语音输入工具：**按住快捷键说话，�
 - **独立进程 + 标准输入输出 NDJSON 通信 + Windows Job Object 回收**：插件是独立 exe，主程序崩溃/被强杀也不会留下孤儿进程；未安装任何插件时零子进程、零额外线程、零定时器（实测空管理器私有内存 +12KB、句柄 +0）。
 - **按需启动与空闲退出**：启用插件只变为「可用」不启动进程；用户点启动、按插件语音快捷键（识别完成后交给选定的文本处理插件）、或框架调用时才拉起；空闲超过清单配置的秒数（默认 60 秒）自动退出并回收。
 - **权限与授权**：`receive_events / read_input_text / return_text / own_config` 四项最小权限，启用时弹窗确认授权；插件配置由宿主代理读写到独立目录；独立进程仅提供故障隔离与协议权限，不是操作系统级安全沙箱。
-- **插件管理页**：查看已安装插件（名称/版本/状态/描述/作者/接口版本/能力/事件/权限/错误/PID 与在途任务），启用（授权确认）/ 禁用 / 启动 / 停止 / 健康检查 / 详情（通用「插件语音输入」设置：启用开关、当前快捷键与默认徽章、修改快捷键录制→确认→保存、恢复默认、当前使用的文本处理插件下拉框）/ 安装本地插件（Windows 原生文件夹选择器，先展示清单摘要再确认）/ 卸载（默认保留用户配置，可勾选一并删除）/ 打开配置目录 / 刷新插件列表。v1.10.0 起原来的「处理识别结果」全局开关已移除：普通输入不再被任何插件拦截，只有插件语音快捷键才会调用选定的单个插件。
+- **插件管理页**：查看已安装插件（名称/版本/状态/描述/作者/接口版本/能力/事件/权限/错误/PID 与在途任务），启用（授权确认）/ 禁用 / 启动 / 停止 / 健康检查 / 详情（通用「插件语音输入」设置：启用开关、当前快捷键与默认徽章、修改快捷键录制→确认→保存、恢复默认、当前使用的文本处理插件下拉框）/ 安装本地插件（Windows 原生文件夹选择器，先展示清单摘要再确认）/ 卸载（默认保留用户配置，可勾选一并删除）/ 打开配置目录 / 刷新插件列表。v1.10.0 起原来的「处理识别结果」全局开关已移除：普通输入不再被任何插件拦截，只有插件语音快捷键才会调用选定的单个插件。v1.10.0 修订：两张卡片排版精修——「插件管理」两按钮统一等宽、统计摘要右对齐、提示改浅紫圆角条；「已安装插件」元信息两列键值对齐、能力/事件/权限全部中文、权限改绿/灰小标签并汇总授予状态、操作按钮分组两行（状态操作一行，设置/配置目录靠左、卸载红色危险按钮靠右）。
 - **安装与更新**：本地目录校验、先停旧进程、暂存复制、备份旧版、替换、复验，失败自动回退旧版本；用户配置独立保存，更新不覆盖。第一版不支持在线插件市场与插件依赖系统。
 - **识别文本处理**：仅由插件语音快捷键触发，且只交给当前选定的单个插件；插件清单可用 `text_transform_timeout_ms` 声明超时（1500~15000ms，AI 翻译声明 10000ms）；失败/超时/非法输出一律保留原文；处理期间 Esc 取消即丢弃结果并取消本次识别。事件仅通知正在运行且已授权订阅的插件，不会因事件拉起未运行插件。
-- **第一个正式业务插件 AI 翻译（`bbvoxi-ai-translator` 1.0.0）**：把语音识别结果通过第三方大模型 API（OpenAI Chat Completions 兼容接口）翻译为目标语言后再输入；支持 12 种内置语言 + 自定义语言、固定目标/智能双向/智能语言识别 3 种模式、5 种翻译风格 + 自定义提示词、术语表、测试连接与独立翻译测试；API 密钥用 Windows DPAPI 加密保存（不写日志/错误/备份），独立设置窗口 `settings.exe` 由插件管理页「插件设置」拉起；翻译失败/超时/取消一律保留原文；不随主程序 exe 打包，放在 `dist/plugins/bbvoxi-ai-translator/`，在插件管理页选择本地目录安装。
+- **第一个正式业务插件 AI 翻译（`bbvoxi-ai-translator` 1.0.1）**：把语音识别结果通过第三方大模型 API（OpenAI Chat Completions 兼容接口）翻译为目标语言后再输入；支持 12 种内置语言 + 自定义语言、固定目标/智能双向/智能语言识别 3 种模式、5 种翻译风格 + 自定义提示词、术语表、测试连接与独立翻译测试；**API 地址公网必须 `https://`，本机/局域网支持 `http://`（如 `http://192.168.1.8:17864/v1`，支持私有网段、IPv6 内网、`.local`/`.lan` 与单段主机名；http 仅限可信内网、密钥明文传输）**；**「强制关闭 AI 思考」默认开启**（设置窗口模型名称下方可关：按 API 地址自动发送服务商关闭参数，400/422 拒绝时自动换兼容参数并缓存成功风格，全被拒兜底普通请求，响应 `<think>` 块自动剥离，测试连接检测到仍返回思考内容时黄色提醒）；API 密钥用 Windows DPAPI 加密保存（不写日志/错误/备份），独立设置窗口 `settings.exe` 由插件管理页「插件设置」拉起；翻译失败/超时/取消一律保留原文；不随主程序 exe 打包，放在 `dist/plugins/bbvoxi-ai-translator/`（压缩包 `dist/bbvoxi-ai-translator-1.0.1.zip`），在插件管理页选择本地目录安装。
 - **开发文档**：[插件系统开发文档](./docs/插件系统开发文档.md)｜[性能测试报告](./docs/插件系统性能测试报告.md)｜[开发测试报告](./docs/插件系统开发测试报告.md)｜[插件语音输入与自定义快捷键实现报告](./docs/插件语音输入与自定义快捷键实现报告.md)｜AI 翻译插件文档见 `plugins/bbvoxi-ai-translator/README.md` 与 `plugins/bbvoxi-ai-translator/docs/`；最小测试插件/模板位于 `examples/plugin-template.rs`（不随主程序发布、默认不安装）。
 
 ### 自动更新
@@ -221,7 +221,7 @@ BBVoxi 将数据保存在当前用户的 `%APPDATA%\BBVoxi\` 目录，配置备�
 
 ```powershell
 cargo build --release --locked   # 产物：target\release\bbvoxi.exe
-cargo test --locked              # 单元测试：660 通过 / 14 条需真机、真实剪贴板或真实麦克风的手动用例默认忽略
+cargo test --locked              # 单元测试：661 通过 / 14 条需真机、真实剪贴板或真实麦克风的手动用例默认忽略
 cargo clippy --all-targets --locked -- -D warnings
 ```
 
@@ -231,6 +231,7 @@ AI 翻译插件（`plugins/bbvoxi-ai-translator/`）为独立 Cargo 工程，按
 cd plugins\bbvoxi-ai-translator
 cargo test && cargo build --release --bins
 # 产物 plugin.exe / settings.exe 连同 plugin.json、README.md 复制到 dist\plugins\bbvoxi-ai-translator\
+# 分发包：将 dist\plugins\bbvoxi-ai-translator 压缩为 dist\bbvoxi-ai-translator-1.0.1.zip
 cd ..\..
 cargo test --bin bbvoxi -- --ignored ai_translator --nocapture   # 宿主 + 真实插件 Release 产物端到端（本地模拟 API）
 ```
@@ -248,7 +249,7 @@ cargo build --release --locked
 Copy-Item target\release\bbvoxi.exe dist\BBVoxi-1.10.0.exe -Force
 ```
 
-同时在 GitHub 同步 Release：标题 `BBVoxi 1.10.0`，上传 `dist\BBVoxi-1.10.0.exe`（只传这一个 exe；自动更新会精确匹配 `BBVoxi-<版本>.exe`）。Tag 推荐 `1.10.0`（不带 v：推送后会触发 `.github/workflows/release-windows.yml` 在 Windows runner 上自动构建并创建 / 更新 Release；用 `v1.10.0` 不会触发该工作流，需手动建 Release，两种 Tag 自动更新都认）。发布说明与版本简介可直接使用 `docs/RELEASE_v1.10.0.md`、`docs/v1.10.0-版本简介.md`，GitHub 发布正文可用 `docs/GITHUB发布文案-v1.10.0.md` / `docs/GITHUB_RELEASE_v1.10.0_EN.md`。AI 翻译插件产物另放 `dist\plugins\bbvoxi-ai-translator\`（可选随 Release 附件分发，主程序自动更新只匹配主 exe）。
+同时在 GitHub 同步 Release：标题 `BBVoxi 1.10.0`，上传 `dist\BBVoxi-1.10.0.exe`（自动更新会精确匹配 `BBVoxi-<版本>.exe`）与插件分发压缩包 `dist\bbvoxi-ai-translator-1.0.1.zip`。Tag 使用 `1.10.0`（不带 v：推送后会触发 `.github/workflows/release-windows.yml` 在 Windows runner 上自动构建并创建 / 更新 Release；用 `v1.10.0` 不会触发该工作流，需手动建 Release，两种 Tag 自动更新都认）。发布说明与版本简介可直接使用 `docs/RELEASE_v1.10.0.md`、`docs/v1.10.0-版本简介.md`，GitHub 发布正文可用 `docs/GITHUB发布文案-v1.10.0.md` / `docs/GITHUB_RELEASE_v1.10.0_EN.md`。AI 翻译插件产物另放 `dist\plugins\bbvoxi-ai-translator\`，主程序自动更新只匹配主 exe。提交说明规范：第一行只写版本号（如 `1.10.0`），详细说明放正文，详见 `docs/版本历史.md` §4。
 
 ---
 
@@ -276,12 +277,12 @@ src/            程序源码（含 v1.8.1 新增 webdav/ 子模块、v1.8.2 新�
   update.rs     自动更新
   autostart.rs  开机自启
   sound.rs      提示音合成与播放
-  ui.rs         设置界面（清爽紫调 / 真粗体 / 卡片分组标题 / 可见滚动条 / WebDAV 两行等宽按钮（测试连接·立即同步；立即备份·恢复备份·保存配置）与图片上限·拉取间隔同行对称 / v1.9.2 云端立即备份·恢复备份确认弹窗与 apply_cloud_restore、事件驱动调度辅助（update_polling_needed/status_remaining/needs_live_refresh/needs_immediate_logic_tick）、历史列表虚拟滚动（HISTORY_ROW_H=42/ROW_GAP=5）/ 性能统计页四张卡片、日周月全部时间范围与两张卡片各自「全部清除」 / 系统设置页签 / 设备互联两列对齐与配对·已配对设备紧凑排版 / v1.10.0 插件管理页「详情」与通用「插件语音输入」卡片：启用开关、当前快捷键键帽与默认徽章、修改快捷键录制→确认→保存、恢复默认、文本处理插件下拉框、冲突校验与写盘失败回滚、录制时钩子暂停、状态胶囊「插件处理中」）
+  ui.rs         设置界面（清爽紫调 / 真粗体 / 卡片分组标题 / 可见滚动条 / WebDAV 两行等宽按钮（测试连接·立即同步；立即备份·恢复备份·保存配置）与图片上限·拉取间隔同行对称 / v1.9.2 云端立即备份·恢复备份确认弹窗与 apply_cloud_restore、事件驱动调度辅助（update_polling_needed/status_remaining/needs_live_refresh/needs_immediate_logic_tick）、历史列表虚拟滚动（HISTORY_ROW_H=42/ROW_GAP=5）/ 性能统计页四张卡片、日周月全部时间范围与两张卡片各自「全部清除」 / 系统设置页签 / 设备互联两列对齐与配对·已配对设备紧凑排版 / v1.10.0 插件管理页「详情」与通用「插件语音输入」卡片：启用开关、当前快捷键键帽与默认徽章、修改快捷键录制→确认→保存、恢复默认、文本处理插件下拉框、冲突校验与写盘失败回滚、录制时钩子暂停、状态胶囊「插件处理中」；v1.10.0 修订插件管理页两卡排版精修：按钮等宽分组两行、统计摘要右对齐、浅紫提示条、元信息两列键值网格、中文能力/事件/权限与绿灰权限小标签）
   storage.rs    数据目录、原子写盘与坏文件 .bad 备份
   log.rs        滚动日志
   plugins/      v1.10.0 新增：通用插件系统（protocol 协议/清单 manifest/有界帧 transport/进程与 Job Object process/配置隔离 config/运行时 runtime/管理器 manager；perf_probe 与 test_support 仅测试；ai_translator_e2e 为宿主+真实插件端到端手动测试）
 examples/plugin-template.rs  最小测试插件 / 新插件开发模板（不默认安装、不随主程序发布）
-plugins/bbvoxi-ai-translator/  第一个正式业务插件 AI 翻译（独立 Cargo 工程：src/api.rs 兼容 OpenAI Chat Completions、config.rs 配置与归一化、secret.rs DPAPI 密钥、lang.rs 语言识别、prompt.rs 风格/术语表、translate.rs 翻译/校验/回退、protocol.rs 宿主 NDJSON 运行时 plugin.exe、ui.rs 独立设置窗口 settings.exe；tests/ 模拟 API 与真实协议端到端；docs/ 插件文档）
+plugins/bbvoxi-ai-translator/  第一个正式业务插件 AI 翻译（1.0.1，独立 Cargo 工程：src/api.rs 兼容 OpenAI Chat Completions 与强制关闭思考参数/降级/缓存、config.rs 配置与归一化及局域网地址校验、secret.rs DPAPI 密钥、lang.rs 语言识别、prompt.rs 风格/术语表、translate.rs 翻译/校验/回退、protocol.rs 宿主 NDJSON 运行时 plugin.exe、ui.rs 独立设置窗口 settings.exe 含「强制关闭 AI 思考」开关；tests/ 模拟 API 与真实协议端到端；docs/ 插件文档）
 assets/         图标、字体子集与许可
 scripts/        图标生成脚本
 docs/           发布说明、实现报告与历史版本文档

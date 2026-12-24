@@ -3,7 +3,7 @@
 > 目标：把三家语音识别服务**官方真实支持**的可调功能，做成软件里看得见、拨得动、拨了真生效的开关；
 > 同时把现在那些「拨了也不接线」的假开关修掉。
 >
-> 核对时间：2026-12-15；最新增补：2026-12-25（v1.10.0，见 §二十七；v1.9.2 见 §二十六；v1.9.1 见 §二十五；v1.9.0 见 §二十四；v1.8.2 见 §二十三；v1.8.1 见 §二十二；v1.8.0 见 §二十一）。官方文档随时会变，所有结论都标了来源链接（见文末）。
+> 核对时间：2026-12-15；最新增补：2026-12-25（v1.10.0 修订见 §二十八；v1.10.0 见 §二十七；v1.9.2 见 §二十六；v1.9.1 见 §二十五；v1.9.0 见 §二十四；v1.8.2 见 §二十三；v1.8.1 见 §二十二；v1.8.0 见 §二十一）。官方文档随时会变，所有结论都标了来源链接（见文末）。
 >
 > **状态：已实施，随 v1.5.0（2026-12-15）发布。** 实施结果与偏差记录见 §5.4 与 §7 的说明；
 > 实际测试为 258 条通过 / 0 失败 / 8 条标 `ignore` 的手动用例。
@@ -1272,5 +1272,17 @@ HMAC-SHA1 签名；而 **腾讯云 TokenHub 大模型服务平台**的语音识�
 - **第一个正式业务插件 AI 翻译（`plugins/bbvoxi-ai-translator/` 1.0.0）**：独立 Cargo 工程（`plugin.exe` 运行时 + `settings.exe` 独立设置窗口）；OpenAI Chat Completions 兼容接口、12 种内置语言 + 自定义、固定目标/智能双向/智能语言识别 3 种模式、5 种风格 + 自定义提示词、术语表（≤200 条）、测试连接、独立「翻译测试」、DPAPI 加密密钥、不打印原文/译文/密钥；失败/超时/取消一律保留原文；`text_transform_timeout_ms = 10000`、`settings_entry = "settings.exe"`；不随主程序 exe 发布，Release 产物在工作区 `dist\plugins\bbvoxi-ai-translator\`。
 - **验证（v1.10.0）**：`cargo test --bin bbvoxi` **660 passed / 0 failed / 14 ignored**（原 649 项 + 新增 11 项）；`cargo test --release --bin bbvoxi -- --ignored ai_translator` **2 passed**；`cargo clippy --bin bbvoxi --all-targets -- -D warnings` 零警告；`cargo fmt` 通过；AI 翻译插件工程单元 46 + 模拟 API 19 + 协议端到端 9 全部通过；`cargo build --release --locked` 成功（本机 Rust 1.100.1）；发布包 `dist\BBVoxi-1.10.0.exe`，大小与 SHA-256 见 [RELEASE_v1.10.0.md](./RELEASE_v1.10.0.md)。
 - **未实测项**：未做 GUI 真人点击测试（详情页/快捷键录制/悬浮条）；未用真实键盘验证 `Win + Alt` / 自定义组合手感及与 Windows `Win+Alt+*` 系统冲突；未用真实麦克风 + 真实语音服务做普通/插件快速交替；未用真实翻译 API 密钥联网测试（全部本地模拟服务）；14 条 ignored 手动用例未运行。
+
+---
+
+## 二十八、v1.10.0 修订补充：插件管理页排版、AI 翻译插件 1.0.1 与发布同步（2026-12-25）
+
+> 本节记录 v1.10.0 同日修订。**语音识别三家（千问 / 豆包 / 混元 (腾讯云)）协议、模型、参数、开关字段与请求构造没有任何变化**，`src/asr/` 本修订零改动；主程序配置版本仍为 3，`perf.json` 仍为 4；直接依赖仍 23 个无增删。完整描述见 [RELEASE_v1.10.0.md](./RELEASE_v1.10.0.md)、[版本简介](./v1.10.0-版本简介.md) 与 [版本历史](./版本历史.md)。
+
+- **主界面插件管理页排版（`src/ui.rs`）**：仅 UI 排版，不改识别/插件协议/管理器接口。新增 `plugin_kv_label`（标签灰 + 值正文色、单行截断）、`plugin_meta_grid`（ID 整行 + 两列键值网格）、`plugin_permission_chip`/`plugin_permissions_row`（中文权限小标签 + 绿/灰授予状态 + 已全部授予/尚未授权/已授予 n/m）、能力/事件/权限代码中文映射与按钮宽度常量（顶部 112、状态行 76、工具行 104、危险按钮 76）；「插件管理」统计摘要右对齐垂直居中并支持窄窗换行、`plugin_notice` 改浅紫圆角提示条；「已安装插件」操作按钮分组两行（状态操作等宽一行，设置/配置目录靠左、卸载危险按钮靠右）并加细分隔线。布局测试 520/580/640 不溢出，新增提示条/摘要窄窗口用例。
+- **AI 翻译插件 1.0.1（`plugins/bbvoxi-ai-translator/`）**：与 AI 模型开关无直接关联（属独立翻译插件），主要变化：①新增 `ApiConfig.disable_thinking`（默认 `true`）与「强制关闭 AI 思考」设置开关；`api.rs` 按 API 地址在 `enable_thinking:false` / `chat_template_kwargs` / `reasoning_effort:"none"` / `thinking:{"type":"disabled"}` / `reasoning:{"enabled":false}` / `think:false` / 本机组合等风格间选择，服务端 400/422 明确拒绝时降级重试并缓存成功风格，最终兜底无关闭参数的普通请求；响应 `<think>` 块剥离并检测思考内容，测试连接在仍返回思考时黄字提醒；②`validate_base_url` 支持本机/局域网内网 `http://`（`192.168.1.8:17864/v1` 等私有网段、IPv6 内网、`.local`/`.lan` 与单段主机名），公网仍强制 `https://` 并提示明文密钥风险；③插件版本号 1.0.1（`plugin.json`/`Cargo.toml`/`Cargo.lock`/`PLUGIN_VERSION`），协议与权限不变。
+- **提交说明与发布同步**：`docs/版本历史.md` 规范改为提交说明第一行只写版本号（如 `1.10.0`）、详细改动放正文（普通提交也写当前目标版本号）；Tag 示例改为不带 v、Release 标题只显示 `BBVoxi <版本号>`；`main` 最新提交、Tag `1.10.0` 与 GitHub Release `1.10.0` 对齐，Release 附件为重新打包的 `BBVoxi-1.10.0.exe` 与 `bbvoxi-ai-translator-1.0.1.zip`。
+- **验证（v1.10.0 最终）**：主程序 `cargo test --locked` **661 passed / 0 failed / 14 ignored**；插件 1.0.1 单元 **53** + 模拟 API **23** + 协议端到端 **9** = **85 passed**（1 个性能探针 ignored）；主程序与插件 clippy 零警告、fmt 通过；最终产物 `dist\BBVoxi-1.10.0.exe` **11,537,920 字节**，SHA-256 `EB3B19920128979B86A91FD0658D45E12250D8B68AC69770D3EF0C321B63CE98`；插件 `plugin.exe` 1,861,632 字节、`settings.exe` 7,848,448 字节。
+- **未实测项**：未连接真实局域网 `192.168.1.8:17864` AI 服务或真实第三方翻译 API 做联网实测；强制关闭思考是否真正生效取决于服务端/模型（测试连接黄字提醒辅助判断）；未做真机 GUI 点击验收。
 
 ---

@@ -3,18 +3,20 @@
 BBVoxi 的第一个正式业务插件：把语音识别结果通过**第三方大模型 API**（OpenAI Chat Completions 兼容接口）翻译为目标语言，再由 BBVoxi 按原有输入流程输出译文。
 
 - 插件 ID：`bbvoxi-ai-translator`
-- 版本：`1.0.0`
+- 版本：`1.0.1`
 - 类型：识别文本处理插件（`text_transform`）
 - 权限：`read_input_text`、`return_text`、`own_config`（不订阅事件、不读剪贴板/窗口/文件）
 - 运行方式：独立进程 + NDJSON（stdin/stdout）+ 按需启动 + 空闲 60 秒自动退出
 
 > 翻译成功使用译文，**任何失败/超时/取消都保留原始识别文字**——不会丢字、不会重复输入、不会在取消后突然输出。
 
+> **1.0.1 更新**：① API 地址支持局域网内网 `http://`（例如 `http://192.168.1.8:17864/v1`，支持 10.x / 172.16~31.x / 192.168.x / 169.254.x / 100.64~127.x、IPv6 唯一本地与链路本地、`.local`/`.lan` 内网域名与单段内网主机名；公网仍必须 `https://`，http 仅限可信内网、密钥会明文传输）；② 设置窗口新增「强制关闭 AI 思考」开关（**默认开启**）：按服务商发送关闭思考参数，服务端明确拒绝时自动换兼容参数并记住成功风格，全部被拒时兜底普通请求保证翻译可用，响应中的 `<think>` 块自动剥离，测试连接若仍收到思考内容会黄字提醒。
+
 ---
 
 ## 一、安装与启用
 
-1. 将 `dist/plugins/bbvoxi-ai-translator/` 整个目录（或 Release 包解压出的 `bbvoxi-ai-translator/` 文件夹）准备好，里面应包含：
+1. 将 `dist/plugins/bbvoxi-ai-translator/` 整个目录（或分发包 `bbvoxi-ai-translator-1.0.1.zip` 解压出的 `bbvoxi-ai-translator/` 文件夹）准备好，里面应包含：
    ```
    bbvoxi-ai-translator/
      plugin.json     # 插件清单
@@ -39,10 +41,11 @@ BBVoxi 的第一个正式业务插件：把语音识别结果通过**第三方�
 
 | 配置项 | 说明 |
 |---|---|
-| API 地址 | 服务商提供的 Base URL，例如 `https://api.example.com/v1`。必须 `https://`；本机模型服务可填 `http://localhost:端口/v1` 或 `http://127.0.0.1:端口/v1`。误填了完整的 `/chat/completions` 后缀也会自动识别，不会重复拼接 |
+| API 地址 | 服务商提供的 Base URL，例如 `https://api.example.com/v1`。公网地址必须 `https://`；本机或局域网模型服务可用 `http://`，例如 `http://localhost:端口/v1`、`http://127.0.0.1:端口/v1`、`http://192.168.1.8:17864/v1`（支持 10.x / 172.16~31.x / 192.168.x 等私有网段、`.local` 内网域名与 `nas` 这类单段内网主机名；http 仅限可信内网，密钥会明文传输）。误填了完整的 `/chat/completions` 后缀也会自动识别，不会重复拼接 |
 | API 密钥 | 密码输入框（默认隐藏，可点「显示」）。使用 Windows DPAPI 绑定当前 Windows 账户加密保存，配置文件中只存密文；日志、错误消息里绝不出现。留空并保存 = 清除已保存的密钥（本地模型服务可不填密钥） |
 | 模型名称 | 服务商提供的模型 ID（如 `deepseek-chat`、`qwen-plus`、`gpt-4o-mini`） |
-| 测试连接 | 在后台线程发送一条极短测试文本（不阻塞界面、不能重复点击），显示：连接是否成功、耗时（毫秒）、当前模型、失败原因（中文） |
+| 强制关闭 AI 思考 | **默认开启**（推荐）：请求时附带关闭思考的参数，让模型直接输出译文、缩短响应时间；按服务类型自动选择参数（阿里云百炼/通义：`enable_thinking:false`；vLLM/SGLang/llama.cpp/LM Studio 等本机/局域网服务：`enable_thinking:false` + `chat_template_kwargs`；Ollama：`reasoning_effort:"none"` + `think:false`；OpenRouter：`reasoning_effort:"none"`；火山方舟豆包/智谱等：`thinking:{"type":"disabled"}`）。若服务端拒绝某个参数会自动换下一个兼容参数，全部被拒时退回普通请求保证翻译仍可用；响应里混入的 `<think>…</think>` 会被剥离。若模型本身强制思考（如某些 thinking-only 模型），关闭无效，建议换用非思考模型 |
+| 测试连接 | 在后台线程发送一条极短测试文本（不阻塞界面、不能重复点击），显示：连接是否成功、耗时（毫秒）、当前模型、失败原因（中文）；若开启「强制关闭 AI 思考」但响应里仍返回思考内容，会用黄色提醒「当前服务或模型可能无法关闭思考」 |
 
 ### 常见兼容服务商（按 Base URL 填写）
 
@@ -51,10 +54,10 @@ BBVoxi 的第一个正式业务插件：把语音识别结果通过**第三方�
 | 阿里云百炼（DashScope 兼容模式） | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus` / `qwen-turbo` 等 |
 | DeepSeek | `https://api.deepseek.com/v1`（或 `https://api.deepseek.com`） | `deepseek-chat` 等 |
 | OpenRouter | `https://openrouter.ai/api/v1` | 以 OpenRouter 控制台为准 |
-| 本地模型（Ollama / LM Studio / vLLM 等） | `http://localhost:11434/v1` 等 | 本地服务提供的模型 ID |
+| 本地/局域网模型（vLLM / SGLang / llama.cpp / Ollama / LM Studio 等） | `http://localhost:11434/v1`、`http://192.168.1.8:17864/v1` 等 | 本地服务提供的模型 ID |
 | 其它兼容服务 | 服务商控制台提供的 Base URL | 服务商提供的模型 ID |
 
-> 说明：插件按 OpenAI Chat Completions 标准格式发送 `model`、`messages`、`stream:false` 与可选的 `temperature` / `max_tokens`；不同服务商的参数限制以各自文档为准。
+> 说明：插件按 OpenAI Chat Completions 标准格式发送 `model`、`messages`、`stream:false` 与可选的 `temperature` / `max_tokens`；开启「强制关闭 AI 思考」时还会附带对应服务商的关闭思考参数（见上表）。不同服务商的参数限制以各自文档为准。
 > **本次交付未使用真实密钥对上述任何服务商做联网实测**（任务要求不得伪造真实 API 测试成功），所有兼容性均通过本地模拟 OpenAI 兼容服务验证；接入真实服务时请用设置窗口的「测试连接」与「翻译测试」确认。
 
 ### 实测建议流程
@@ -114,7 +117,7 @@ BBVoxi 的第一个正式业务插件：把语音识别结果通过**第三方�
 | 调试日志 | 默认关闭。开启后向插件数据目录写 `debug.log`（≤256KB，自动重建），**只记录请求编号、耗时、状态与错误类型**，不记录原文、译文、API 密钥 |
 | 恢复默认设置 | 重置翻译模式、目标语言、风格、自定义提示词、超时/参数与术语表；**保留 API 地址、密钥与模型**（二次确认后生效，需点「保存配置」） |
 
-> 不支持的 API 参数不会发送：请求体只包含 `model`、`messages`、`stream:false` 以及明确启用的 `temperature` / `max_tokens`。
+> 不支持的 API 参数不会发送：请求体只包含 `model`、`messages`、`stream:false` 以及明确启用的 `temperature` / `max_tokens`（以及「强制关闭 AI 思考」对应的关闭思考参数）；被服务端明确拒绝的关闭参数会自动剔除并重试，成功后记住该参数组合，后续请求不再重复试错。
 
 ---
 
@@ -162,7 +165,8 @@ BBVoxi 的第一个正式业务插件：把语音识别结果通过**第三方�
     "temperature_enabled": false,
     "temperature": 0.3,
     "max_tokens_enabled": true,
-    "max_tokens": 1024
+    "max_tokens": 1024,
+    "disable_thinking": true
   },
   "glossary": [
     {"source": "语音输入法", "target": "Voice Input Method", "enabled": true},
@@ -196,7 +200,7 @@ BBVoxi 的第一个正式业务插件：把语音识别结果通过**第三方�
 | 网络连接失败：… | 检查网络/代理/DNS；地址是否可访问 |
 | API 返回了空内容 / 格式不正确 | 服务端异常或返回了非 Chat Completions 格式；检查 Base URL 是否指向兼容接口 |
 
-- **不会自动重试**（避免增加等待时间与重复费用）。
+- **不会自动重试失败请求**（避免增加等待时间与重复费用）；唯一例外是「强制关闭 AI 思考」时服务端明确拒绝关闭思考参数，会自动换一种兼容参数（不重复计费内容请求成功才返回），并记住成功的参数组合。
 - 插件语音输入处理期间按 Esc：宿主立即通知插件取消，本次不输出任何文字（不会在取消后突然输出）；下一次识别不受影响。
 - 文本处理最长等待由清单声明 `text_transform_timeout_ms: 10000`（宿主上限 15 秒）；超时宿主按协议保留原文，并在日志记录回退原因。
 - 插件异常不影响 BBVoxi 主程序：主程序按需重启插件或直接保留原文，无需重启 BBVoxi。
@@ -220,6 +224,7 @@ cargo build --release --bins
 
 # 暂存到 BBVoxi 的 dist 目录（供主程序插件管理器安装）
 # 复制 plugin.exe、settings.exe、plugin.json、README.md 到 ..\..\dist\plugins\bbvoxi-ai-translator\
+# 分发包：将 dist\plugins\bbvoxi-ai-translator 文件夹压缩为 dist\bbvoxi-ai-translator-1.0.1.zip
 
 # 性能实测（Release）
 cargo test --release --test perf_probe -- --ignored --nocapture

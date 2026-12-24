@@ -304,6 +304,8 @@ pub struct ConnectionOutcome {
     pub model: String,
     pub error: Option<ApiError>,
     pub message: String,
+    /// 已请求「强制关闭 AI 思考」但响应里仍带思考内容：说明当前服务/模型没真正关闭思考。
+    pub thinking_still_on: bool,
 }
 
 /// 测试连接（设置界面输入框里的明文密钥；不发往当前活动窗口，只展示结果）。
@@ -322,6 +324,7 @@ pub fn test_connection_with_key(
             model,
             message: error.user_message(),
             error: Some(error),
+            thinking_still_on: false,
         }
     };
     if let Err(e) = crate::config::validate_base_url(&config.api.base_url) {
@@ -357,6 +360,7 @@ pub fn test_connection_with_key(
             model,
             message: String::new(),
             error: None,
+            thinking_still_on: config.api.disable_thinking && res.thinking_detected,
         },
         Err(e) => fail(started, started.elapsed(), e, model),
     }

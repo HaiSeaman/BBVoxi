@@ -548,3 +548,182 @@ fn api_key_is_never_logged_or_embedded_in_errors() {
     // Out 结构里的文本是原文，不含密钥
     assert_eq!(out.text, "你好");
 }
+
+#[test]
+fn lan_http_base_url_is_supported_and_request_disables_thinking_by_default() {
+    // 主人常用的局域网格式：http://192.168.1.8:17864/v1 必须通过校验
+    for url in [
+        "http://192.168.1.8:17864/v1",
+        "http://192.168.1.8:17864/v1/chat/completions",
+        "http://10.0.0.5:8000/v1",
+        "http://nas:8000/v1",
+        "http://gpu-server.local:8000/v1",
+    ] {
+        assert!(
+            bbvoxi_ai_translator::config::validate_base_url(url).is_ok(),
+            "应接受局域网地址：{url}"
+        );
+    }
+    // 指向本地模拟服务（127.0.0.1 属于回环，同样走局域网/本机本地方案）
+    let api = MockApi::start(|_| MockResponse::ok_content("Hello"));
+    let cfg = config_for(&api.base_url());
+    assert!(cfg.validate_for_translate().is_empty());
+    let out = translate::translate_test_with_key(&cfg, "k", "你好", None);
+    assert!(out.translated, "{:?}", out.error);
+    let body = api.requests()[0].json();
+    assert_eq!(
+        body["enable_thinking"], false,
+        "应发送顶层 enable_thinking:false"
+    );
+    assert_eq!(
+        body["chat_template_kwargs"]["enable_thinking"], false,
+        "应发送 chat_template_kwargs.enable_thinking:false"
+    );
+    assert_eq!(body["chat_template_kwargs"]["thinking"], false);
+    assert_eq!(body["reasoning_effort"], "none");
+    assert_eq!(body["think"], false);
+
+    // 关闭开关后不发送任何关闭思考参数
+    let mut off = cfg.clone();
+    off.api.disable_thinking = false;
+    let out = translate::translate_test_with_key(&off, "k", "你好", None);
+    assert!(out.translated, "{:?}", out.error);
+    let body = api.requests()[1].json();
+    for key in [
+        "enable_thinking",
+        "chat_template_kwargs",
+        "reasoning_effort",
+        "think",
+        "thinking",
+        "reasoning",
+    ] {
+        assert!(
+            body.get(key).is_none(),
+            "关闭「强制关闭 AI 思考」后不能发送 {key}：{body}"
+        );
+    }
+}
+
+#[test]
+fn rejected_thinking_param_falls_back_to_next_style_and_succeeds() {
+    // 服务端不接受 reasoning_effort：首次本地组合请求 400，降级为只带 chat_template_kwargs 后成功
+    let api = MockApi::start(|req| {
+        let body = req.json();
+        if body.get("reasoning_effort").is_some() {
+            MockResponse::raw(
+                400,
+                r#"{"error":{"message":"Unsupported parameter: reasoning_effort"}}"#,
+            )
+        } else {
+            MockResponse::ok_content("Hello")
+        }
+    });
+    let cfg = config_for(&api.base_url());
+    let out = translate::translate_test_with_key(&cfg, "k", "你好", None);
+    assert!(out.translated, "降级后应成功：{:?}", out.error);
+    assert_eq!(out.text, "Hello");
+    let reqs = api.requests();
+    assert_eq!(reqs.len(), 2, "应先被拒一次再换参数成功");
+    assert!(reqs[0].json().get("reasoning_effort").is_some());
+    let second = reqs[1].json();
+    assert!(second.get("reasoning_effort").is_none());
+    assert_eq!(second["chat_template_kwargs"]["enable_thinking"], false);
+
+    // 第二次翻译：已记住成功风格（chat_template_kwargs），直接一次成功，不再先发被拒的组合
+    let out2 = translate::translate_test_with_key(&cfg, "k", "你好", None);
+    assert!(out2.translated, "{:?}", out2.error);
+    assert_eq!(
+        api.request_count(),
+        3,
+        "第二次应直接使用上次成功的参数，只发一次请求"
+    );
+    let third = api.requests()[2].json();
+    assert!(third.get("reasoning_effort").is_none());
+    assert_eq!(third["chat_template_kwargs"]["enable_thinking"], false);
+}
+
+#[test]
+fn when_all_thinking_params_are_rejected_translation_still_works_without_them() {
+    let api = MockApi::start(|req| {
+        let body = req.json();
+        let has_any = [
+            "enable_thinking",
+            "chat_template_kwargs",
+            "reasoning_effort",
+            "think",
+            "thinking",
+            "reasoning",
+        ]
+        .iter()
+        .any(|k| body.get(k).is_some());
+        if has_any {
+            MockResponse::raw(
+                400,
+                r#"{"error":{"message":"Extra inputs are not permitted"}}"#,
+            )
+        } else {
+            MockResponse::ok_content("Hello")
+        }
+    });
+    let cfg = config_for(&api.base_url());
+    let out = translate::translate_test_with_key(&cfg, "k", "你好", None);
+    assert!(
+        out.translated,
+        "关闭参数全被拒时仍要能翻译：{:?}",
+        out.error
+    );
+    assert_eq!(out.text, "Hello");
+    let reqs = api.requests();
+    assert!(reqs.len() >= 2, "应逐个尝试不同关闭参数");
+    let last = reqs.last().unwrap().json();
+    for key in [
+        "enable_thinking",
+        "chat_template_kwargs",
+        "reasoning_effort",
+        "think",
+        "thinking",
+        "reasoning",
+    ] {
+        assert!(last.get(key).is_none(), "兜底请求不应带 {key}：{last}");
+    }
+}
+
+#[test]
+fn think_blocks_are_stripped_and_connection_flags_unclosed_thinking() {
+    let api = MockApi::start(|_| MockResponse::ok_content("<think>先分析原文</think>Hello"));
+    let cfg = config_for(&api.base_url());
+    let out = translate::translate_test_with_key(&cfg, "k", "你好", None);
+    assert!(out.translated, "{:?}", out.error);
+    assert_eq!(out.text, "Hello", "思考块不能混进译文");
+    assert_eq!(api.request_count(), 1);
+
+    // 服务端返回 reasoning_content：说明没真正关闭思考，测试连接要标记提醒
+    let api2 = MockApi::start(|_| {
+        MockResponse::json(
+            200,
+            serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "Hello",
+                        "reasoning_content": "模型仍在思考"
+                    }
+                }]
+            }),
+        )
+    });
+    let cfg2 = config_for(&api2.base_url());
+    let conn = translate::test_connection_with_key(&cfg2, "k", None);
+    assert!(conn.ok, "{}", conn.message);
+    assert!(
+        conn.thinking_still_on,
+        "响应带思考内容时应标记 thinking_still_on 提醒用户"
+    );
+
+    // 关闭「强制关闭 AI 思考」后思考是模型默认行为，不再提示
+    let mut cfg3 = cfg2.clone();
+    cfg3.api.disable_thinking = false;
+    let conn = translate::test_connection_with_key(&cfg3, "k", None);
+    assert!(conn.ok);
+    assert!(!conn.thinking_still_on);
+}

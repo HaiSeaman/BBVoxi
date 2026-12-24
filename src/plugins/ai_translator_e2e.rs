@@ -199,7 +199,7 @@ fn ai_translator_e2e_install_translate_fail_cancel_disable_uninstall() {
     let info = mgr.install_from_dir(&dist).expect("安装应成功");
     assert_eq!(info.id, "bbvoxi-ai-translator");
     assert_eq!(info.name, "AI 翻译");
-    assert_eq!(info.version, "1.0.0");
+    assert_eq!(info.version, "1.0.1");
     assert!(!info.enabled, "安装后默认禁用");
     assert_eq!(info.state, PluginState::Disabled);
     assert!(info.has_settings, "应识别 settings_entry 并显示设置入口");
@@ -417,7 +417,7 @@ fn ai_translator_manifest_passes_host_validation() {
     let m = super::manifest::parse_manifest_str(&text).expect("正式插件清单必须通过宿主校验");
     assert_eq!(m.id, "bbvoxi-ai-translator");
     assert_eq!(m.name, "AI 翻译");
-    assert_eq!(m.version, "1.0.0");
+    assert_eq!(m.version, "1.0.1");
     assert_eq!(m.api_version, 1);
     assert_eq!(m.capabilities, vec!["text_transform"]);
     assert!(m.events.is_empty(), "不订阅事件（最小权限）");

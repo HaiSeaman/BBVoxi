@@ -196,7 +196,7 @@ fn handshake_health_shutdown_and_unknown_kind() {
     assert_eq!(hello["data"]["capabilities"], json!(["text_transform"]));
     assert_eq!(hello["data"]["events"], json!([]));
     assert_eq!(hello["data"]["name"], "AI 翻译");
-    assert_eq!(hello["data"]["version"], "1.0.0");
+    assert_eq!(hello["data"]["version"], "1.0.1");
 
     // health
     host.send(
