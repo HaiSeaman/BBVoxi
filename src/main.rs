@@ -491,6 +491,8 @@ enum TrayMenuState {
     Idle,
     Recording,
     Recognizing,
+    /// 插件语音输入已识别完、正在等选定插件处理结果（通用文案，不写「翻译中」）
+    PluginProcessing,
 }
 
 struct App {
@@ -599,6 +601,10 @@ impl App {
         ) {
             log::log(format!("启动全局快捷键失败：{e:#}"));
         }
+        // 插件语音快捷键（通用宿主能力，默认 Win+Alt）：独立于普通语音快捷键，
+        // 未启用时传 None（完全不参与匹配）。配置非法时回退默认，不改普通快捷键。
+        let plugin_hotkey = plugin_voice_hotkey_from_config(&mut cfg);
+        hotkey::set_plugin_current(plugin_hotkey);
 
         // 默认关闭；配置里已打开时由后台协调线程异步启动（不阻塞 UI）
         let clipboard_sync = clipboard_sync::ClipboardSync::new(cfg.clipboard_sync.enabled);
@@ -781,7 +787,7 @@ impl App {
         // 图标只有三档（就绪 / 录音中 / 出错）。「结果已放进剪贴板」借用"出错"那一档：
         // 它同样意味着"该看一眼提示"，而悬浮文字会把话说清楚 —— 不弹窗是主人的要求，
         // 托盘就成了唯一不打扰的提示通道。
-        let state = if snap.recording {
+        let state = if snap.recording || snap.plugin_processing {
             TrayState::Recording
         } else if snap.error.is_some() || snap.notice.is_some() {
             TrayState::Error
@@ -805,6 +811,8 @@ impl App {
         // 麦克风已释放、正在等服务端结果时显示「识别中…」，不能继续写成「停止录音」。
         let menu_state = if snap.recording {
             TrayMenuState::Recording
+        } else if snap.plugin_processing {
+            TrayMenuState::PluginProcessing
         } else if snap.recognizing {
             TrayMenuState::Recognizing
         } else {
@@ -813,6 +821,7 @@ impl App {
         if self.tray_menu_state != Some(menu_state) {
             self.record_item.set_text(match menu_state {
                 TrayMenuState::Recording => "停止录音",
+                TrayMenuState::PluginProcessing => "插件处理中…",
                 TrayMenuState::Recognizing => "识别中…",
                 TrayMenuState::Idle => "开始录音",
             });
@@ -837,6 +846,8 @@ impl App {
         // 出错时先报错误：旧提示（如"已自动结束本次录音"）不能盖住真正失败原因。
         let tooltip = if snap.recording {
             "BBVoxi · 正在录音，结束请再点一次或用快捷键".to_string()
+        } else if snap.plugin_processing {
+            "BBVoxi · 插件处理中…".to_string()
         } else if snap.recognizing {
             "BBVoxi · 正在识别，请稍候…".to_string()
         } else if snap.error.is_some() {
@@ -852,6 +863,39 @@ impl App {
                 let _ = tray.set_tooltip(Some(&tooltip));
                 self.tray_tooltip = Some(tooltip);
             }
+        }
+    }
+}
+
+/// 从配置解析插件语音快捷键：未启用返回 None；非法或与普通语音重号时回退默认 Win+Alt。
+fn plugin_voice_hotkey_from_config(cfg: &mut Config) -> Option<hotkey::Hotkey> {
+    if !cfg.plugin_voice.enabled {
+        return None;
+    }
+    let fallback = hotkey::parse(crate::config::DEFAULT_PLUGIN_VOICE_HOTKEY)
+        .expect("默认插件语音快捷键必须能解析");
+    match hotkey::parse(&cfg.plugin_voice.hotkey) {
+        Ok(hk) => {
+            // 手改配置可能把插件快捷键写得和普通语音一样：普通语音优先，避免一组合两义。
+            let normal = hotkey::parse(&cfg.hotkey).unwrap_or_default();
+            if hk.same_combo(&normal) {
+                log::log(format!(
+                    "插件语音快捷键「{}」与普通语音快捷键重复，已回退默认 Win+Alt",
+                    cfg.plugin_voice.hotkey
+                ));
+                cfg.plugin_voice.hotkey = fallback.to_config();
+                Some(fallback)
+            } else {
+                Some(hk)
+            }
+        }
+        Err(e) => {
+            log::log(format!(
+                "插件语音快捷键配置「{}」无法解析（{e}），已回退默认 Win+Alt",
+                cfg.plugin_voice.hotkey
+            ));
+            cfg.plugin_voice.hotkey = fallback.to_config();
+            Some(fallback)
         }
     }
 }
@@ -967,6 +1011,7 @@ impl eframe::App for App {
         }
 
         // 重复启动 exe：第二个实例已退出，后台等待线程收到命名事件并置位，这里弹窗
+        // 重复启动 exe：第二个实例已退出，后台等待线程收到命名事件并置位，这里弹窗
         let wake_triggered = self.wake.is_some() && self.wake_pending.swap(false, Ordering::AcqRel);
         if wake_triggered {
             log::log("收到重复启动请求，打开设置窗");
@@ -1033,18 +1078,20 @@ impl eframe::App for App {
                 self.show_settings(ctx);
             } else if event.id == self.record_item.id() {
                 let snap = self.shared.snapshot();
-                if snap.recognizing {
-                    log::log("托盘：正在识别，忽略开始/停止录音");
+                if snap.recognizing || snap.plugin_processing {
+                    log::log("托盘：正在识别或插件处理中，忽略开始/停止录音");
                 } else {
                     let recording = snap.recording;
                     log::log(if recording {
                         "托盘：停止录音"
                     } else {
-                        "托盘：开始录音"
+                        "托盘：开始录音（普通语音）"
                     });
-                    let _ = self
-                        .cmd_tx
-                        .send(if recording { Cmd::Stop } else { Cmd::Start });
+                    let _ = self.cmd_tx.send(if recording {
+                        Cmd::Stop
+                    } else {
+                        Cmd::Start(session::InputMode::Normal)
+                    });
                 }
             } else if event.id == self.lock_item.id() {
                 let locked = self

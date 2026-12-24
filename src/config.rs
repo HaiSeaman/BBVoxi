@@ -668,6 +668,31 @@ impl WebdavConfig {
     }
 }
 
+/// 插件语音输入的通用宿主设置（不绑定任何具体插件 ID）。
+///
+/// - 普通语音快捷键（`Config::hotkey`，默认 Ctrl+Win）永远只做识别、输出原文；
+/// - 插件语音快捷键使用这里的 `hotkey`（默认 Win+Alt），识别后把文字交给
+///   插件管理里选定的单个文本处理插件（该选择由插件管理器持久化在 `plugins/state.json`）；
+/// - 所有字段带 `#[serde(default)]`：老配置没有这一段也能正常读入，不清空现有设置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginVoiceConfig {
+    pub enabled: bool,
+    pub hotkey: String,
+}
+
+/// 插件语音默认快捷键：Win + Alt（纯修饰键组合）。
+pub const DEFAULT_PLUGIN_VOICE_HOTKEY: &str = "win+alt";
+
+impl Default for PluginVoiceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hotkey: DEFAULT_PLUGIN_VOICE_HOTKEY.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -683,6 +708,8 @@ pub struct Config {
     pub clipboard_sync: ClipboardSyncConfig,
     /// 与 XIME 手机的 WebDAV 云端剪贴板同步（不同网络也能用；默认关闭）。
     pub webdav: WebdavConfig,
+    /// 插件语音输入（通用宿主能力，独立于普通语音快捷键）。
+    pub plugin_voice: PluginVoiceConfig,
 }
 
 impl Default for Config {
@@ -701,6 +728,7 @@ impl Default for Config {
             theme: ThemeMode::default(),
             clipboard_sync: ClipboardSyncConfig::default(),
             webdav: WebdavConfig::default(),
+            plugin_voice: PluginVoiceConfig::default(),
         }
     }
 }

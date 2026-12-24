@@ -1101,6 +1101,7 @@ impl OverlayBridge {
                 size,
                 view,
                 fade: 1.0,
+                plugin_mode: act.mode == crate::session::InputMode::Plugin,
             });
         }
         // 不在录音/识别中：测试模式或关闭显示时直接隐藏，不播放任何过渡
@@ -1131,6 +1132,7 @@ impl OverlayBridge {
                         elapsed: st.last_elapsed,
                     },
                     fade: (1.0 - t / FADE_SECS).clamp(0.0, 1.0),
+                    plugin_mode: st.last.is_some_and(|l| l.plugin_mode),
                 });
             }
             st.fading = None;
@@ -1344,7 +1346,16 @@ impl OverlayBridge {
         }
 
         // 真毛玻璃下层就绪时前景只补渐变/虹彩边/圆点/计时；失败时再多画一层浅冰青兜底底。
-        draw_pill(&painter, &m, level, phase, res.view, res.fade, !glass_ready);
+        draw_pill(
+            &painter,
+            &m,
+            level,
+            phase,
+            res.view,
+            res.fade,
+            !glass_ready,
+            res.plugin_mode,
+        );
 
         // —— 拖动（未锁定且非识别中/淡出时整条胶囊都能拖）——
         if !closing && !res.passthrough() {
@@ -1431,6 +1442,8 @@ struct Resolved {
     view: View,
     /// 整体透明度（1 = 正常显示；Esc 取消后从 1 快速降到 0）
     fade: f32,
+    /// 插件语音输入（用不同波形配色/小标记区分普通语音与插件语音）
+    plugin_mode: bool,
 }
 
 impl Resolved {
@@ -1487,13 +1500,30 @@ const COLON_DOT_GAP_EM: f32 = 0.188;
 
 /// 中间音频波形：13 颗圆点的颜色保持参考图实测马卡龙渐变；圆心水平排在中线上不动，
 /// 宽度固定 4.1px、高度随音量上下对称拉长成圆头竖条（静音时高度=宽度即圆点）。
-fn draw_wave(painter: &egui::Painter, l: &Layout, level: f32, view: View, quiet: f32) {
+///
+/// 插件语音输入时把整排圆点轻微偏向蓝紫（`plugin_mode`），与普通语音区分；
+/// 普通语音外观保持不变。
+fn draw_wave(
+    painter: &egui::Painter,
+    l: &Layout,
+    level: f32,
+    view: View,
+    quiet: f32,
+    plugin_mode: bool,
+) {
     let g = wave_geom(l);
     let ppp = painter.pixels_per_point().max(0.5);
     let snap = |v: f32| (v * ppp).round() / ppp;
     let dim = 1.0 - 0.38 * quiet;
     let glow = DOT_GLOW * l.scale;
     for (i, &(r, gr, b)) in DOT_COLORS.iter().enumerate() {
+        let (r, gr, b) = if plugin_mode {
+            // 向蓝紫色轻微偏移：保留渐变顺序，但一眼能看出是插件语音输入
+            let mix = |c: u8, to: u8| ((c as u16 + to as u16) / 2) as u8;
+            (mix(r, 150), mix(gr, 142), mix(b, 255))
+        } else {
+            (r, gr, b)
+        };
         let pose = wave_dot_pose(&g, i, level, view);
         // 吸附到物理像素，高分屏下圆点边缘利落
         let w = snap(g.dot_d).max(2.0 / ppp);
@@ -1860,6 +1890,7 @@ fn draw_iridescent_rim(painter: &egui::Painter, capsule: Rect, m: &Metrics, phas
 
 /// 画整条悬浮条。参考图结构：浅冰青乳白毛玻璃底 + 淡冰蓝紫渐变 + 多层虹彩边 +
 /// 13 个粉彩圆点 + 圆体粉彩计时。Esc 取消时仍只淡前景的波形/数字，不淡玻璃本身。
+#[allow(clippy::too_many_arguments)]
 fn draw_pill(
     painter: &egui::Painter,
     m: &Metrics,
@@ -1868,6 +1899,7 @@ fn draw_pill(
     view: View,
     fade: f32,
     fallback_tint: bool,
+    plugin_mode: bool,
 ) {
     let l = layout(m);
     let capsule = l.capsule;
@@ -1891,7 +1923,7 @@ fn draw_pill(
         0.0
     };
 
-    draw_wave(&fg, &l, level, view, quiet);
+    draw_wave(&fg, &l, level, view, quiet, plugin_mode);
     draw_timer(&fg, m, l.timer_center, view.elapsed(), quiet);
 }
 
@@ -2371,6 +2403,7 @@ mod tests {
                     },
                     1.0,
                     false,
+                    false,
                 );
             });
             // 波形容器里的矩形只有 13 颗圆点各自的柔光底 + 本体（计时冒号是圆形且在右侧）
@@ -2621,8 +2654,8 @@ mod tests {
                         elapsed: Duration::from_secs(5),
                     },
                 ] {
-                    draw_pill(painter, &m, 0.6, 1.3, view, 1.0, false);
-                    draw_pill(painter, &m, 0.0, 1.3, view, 0.4, true);
+                    draw_pill(painter, &m, 0.6, 1.3, view, 1.0, false, false);
+                    draw_pill(painter, &m, 0.0, 1.3, view, 0.4, true, false);
                 }
             }
         });
@@ -2651,6 +2684,7 @@ mod tests {
                         elapsed: Duration::from_secs(42),
                     },
                     1.0,
+                    false,
                     false,
                 );
             });
@@ -2754,7 +2788,16 @@ mod tests {
         for size in all_sizes() {
             let m = metrics(size);
             let output = ctx.run_ui(input.clone(), |ui| {
-                draw_pill(ui.painter(), &m, 0.3, 0.0, View::Connecting, 1.0, true);
+                draw_pill(
+                    ui.painter(),
+                    &m,
+                    0.3,
+                    0.0,
+                    View::Connecting,
+                    1.0,
+                    true,
+                    false,
+                );
             });
             let found = output.shapes.iter().any(|clipped| match &clipped.shape {
                 egui::Shape::Rect(r) => {
@@ -3098,6 +3141,7 @@ mod tests {
                     },
                     1.0,
                     true,
+                    false,
                 );
             });
             let mut capsule: Option<Rect> = None;

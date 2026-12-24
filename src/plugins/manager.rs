@@ -18,7 +18,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 use super::config::PluginConfigStore;
 use super::manifest::{
@@ -95,8 +97,6 @@ pub struct PluginInfo {
     /// 用户实际授予的权限（⊆ permissions）
     pub granted: Vec<String>,
     pub enabled: bool,
-    /// 用户明确开启的「识别结果文本处理」开关（默认关，不自动拦截识别结果）
-    pub text_transform_enabled: bool,
     pub state: PluginState,
     pub error: Option<String>,
     pub pid: Option<u32>,
@@ -114,7 +114,6 @@ pub struct PluginInfo {
 struct PersistedPlugin {
     enabled: bool,
     granted: Vec<String>,
-    text_transform_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,6 +121,8 @@ struct PersistedPlugin {
 struct PersistedState {
     version: u32,
     plugins: HashMap<String, PersistedPlugin>,
+    /// 插件语音输入当前选定的单个文本处理插件（通用宿主设置，不绑定具体插件 ID）。
+    active_text_plugin: Option<String>,
 }
 
 impl Default for PersistedState {
@@ -129,6 +130,7 @@ impl Default for PersistedState {
         Self {
             version: STATE_VERSION,
             plugins: HashMap::new(),
+            active_text_plugin: None,
         }
     }
 }
@@ -142,7 +144,6 @@ struct Entry {
     compatible: bool,
     enabled: bool,
     granted: Vec<String>,
-    text_transform_enabled: bool,
     state: PluginState,
     error: Option<String>,
     running: Option<Arc<RunningPlugin>>,
@@ -175,7 +176,6 @@ impl Entry {
             permissions: m.map(|m| m.permissions.clone()).unwrap_or_default(),
             granted: self.granted.clone(),
             enabled: self.enabled,
-            text_transform_enabled: self.text_transform_enabled,
             state: self.state,
             error: self.error.clone().or_else(|| self.load_error.clone()),
             pid,
@@ -196,8 +196,6 @@ struct Inner {
     cvar: Condvar,
     /// 是否有启用且兼容的插件（无锁快速路径：为 0 时事件/文本钩子直接返回）
     any_enabled: AtomicBool,
-    /// 是否有已启用且需要文本处理的插件
-    any_text_transform: AtomicBool,
     /// 空闲调度线程是否在运行
     reaper_running: AtomicBool,
     /// 管理器已关闭（程序退出）
@@ -208,6 +206,9 @@ struct Inner {
     running_count: AtomicU64,
     /// 后台操作完成后的提示（界面取走即清空）
     op_notice: Mutex<Option<String>>,
+    /// 插件语音输入当前选定的文本处理插件 ID（由 `entries` 同一把锁保护；
+    /// 保存于 `plugins/state.json` 的 `active_text_plugin` 字段）。
+    active_text_plugin: Mutex<Option<String>>,
 }
 
 /// 对外的插件管理器句柄，克隆便宜（内部 `Arc`）。
@@ -228,12 +229,12 @@ impl PluginManager {
             entries: Mutex::new(Vec::new()),
             cvar: Condvar::new(),
             any_enabled: AtomicBool::new(false),
-            any_text_transform: AtomicBool::new(false),
             reaper_running: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             op_lock: Mutex::new(()),
             running_count: AtomicU64::new(0),
             op_notice: Mutex::new(None),
+            active_text_plugin: Mutex::new(None),
         });
         let mgr = Self { inner };
         mgr.refresh();
@@ -278,9 +279,176 @@ impl PluginManager {
         self.inner.any_enabled.load(Ordering::Acquire)
     }
 
-    /// 是否有已启用且开启文本处理的插件。
-    pub fn has_text_transform(&self) -> bool {
-        self.inner.any_text_transform.load(Ordering::Acquire)
+    /// 可作为插件语音输入文本处理器的候选插件：已启用、兼容、声明 `text_transform`
+    /// 能力并已授予读取输入文本/返回文本权限。按 ID 排序，不启动任何进程。
+    ///
+    /// 只列出真正可用的插件，界面下拉框与快捷键调用共用这一份口径；
+    /// 不硬编码插件名称/ID，也不自动串联多个插件。
+    pub fn text_transform_candidates(&self) -> Vec<(String, String)> {
+        let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<(String, String)> = entries
+            .iter()
+            .filter(|e| entry_can_handle_text(e))
+            .map(|e| (e.id.clone(), e.name()))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// 该插件当前是否具备插件语音输入所需的文本处理资格（已启用、兼容、能力+权限）。
+    pub fn is_text_transform_candidate(&self, id: &str) -> bool {
+        let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries
+            .iter()
+            .find(|e| e.id == id)
+            .is_some_and(entry_can_handle_text)
+    }
+
+    /// 当前选定的文本处理插件 ID（可能指向已卸载/禁用/失去授权的插件，
+    /// 调用方需用 [`Self::is_text_transform_candidate`] 或 `text_transform_candidates` 校验）。
+    pub fn active_text_plugin(&self) -> Option<String> {
+        self.inner
+            .active_text_plugin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 当前真正可用的文本处理插件 ID：选定的插件必须仍在候选列表中。
+    /// 若选定插件已卸载/禁用/失去授权则返回 `None`（不自动改选其它插件）。
+    pub fn active_text_plugin_ready(&self) -> Option<String> {
+        let id = self.active_text_plugin()?;
+        self.is_text_transform_candidate(&id).then_some(id)
+    }
+
+    /// 选定插件语音输入使用的文本处理插件（持久的单个活动插件）。
+    ///
+    /// `None` = 清空选择；`Some(id)` 必须是当前候选插件（已启用+兼容+能力+权限），
+    /// 否则明确报错，防止界面把不可用插件设为活动插件。
+    pub fn set_active_text_plugin(&self, id: Option<&str>) -> Result<Option<String>, String> {
+        match id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => {
+                if !self.is_text_transform_candidate(id) {
+                    let exists = self.get(id).is_some();
+                    return Err(if exists {
+                        "该插件当前不可用（未启用、缺少文本处理能力或未授予读取/返回文本权限）"
+                            .into()
+                    } else {
+                        format!("插件不存在：{id}")
+                    });
+                }
+                *self
+                    .inner
+                    .active_text_plugin
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(id.to_string());
+                self.persist_state();
+                Ok(Some(id.to_string()))
+            }
+            None => {
+                *self
+                    .inner
+                    .active_text_plugin
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                self.persist_state();
+                Ok(None)
+            }
+        }
+    }
+
+    /// 插件语音输入：把识别文本交给当前选定的**单个**文本处理插件处理。
+    ///
+    /// 与旧的「所有开启文本处理的插件按顺序串联」不同：
+    /// - 只处理 `active_text_plugin` 指定的那一个插件；
+    /// - 没有选定插件、选定插件不可用、插件失败/超时/返回非法数据 → `KeepOriginal`；
+    /// - 取消标记置位 → 立刻通知插件并返回 `Cancelled`（绝不输出迟到结果）。
+    ///
+    /// 测试/端到端与性能探针使用；会话线程走 [`Self::transform_text_with_plugin`]
+    ///（先取出已确认可用的插件 ID，避免会话中途选定插件被改）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn transform_text_with_active_plugin(
+        &self,
+        text: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> TransformOutcome {
+        let Some(id) = self.active_text_plugin_ready() else {
+            return TransformOutcome::KeepOriginal;
+        };
+        self.transform_text_with_plugin(&id, text, cancel)
+    }
+
+    /// 对指定的单个插件执行文本处理（只允许候选插件）。
+    ///
+    /// 不遍历其它插件、不自动串联；返回的 `plugins` 只有这一个 ID。
+    pub fn transform_text_with_plugin(
+        &self,
+        id: &str,
+        text: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> TransformOutcome {
+        let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+        let timeout = {
+            let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = entries
+                .iter()
+                .find(|e| e.id == id && entry_can_handle_text(e))
+            else {
+                return TransformOutcome::KeepOriginal;
+            };
+            entry
+                .manifest
+                .as_ref()
+                .map(|m| m.text_transform_timeout())
+                .unwrap_or(TEXT_TASK_TIMEOUT)
+        };
+        if cancelled() {
+            return TransformOutcome::Cancelled;
+        }
+        if validate_text_limit(text).is_err() {
+            return TransformOutcome::KeepOriginal;
+        }
+        let rp = match self.ensure_started(id) {
+            Ok(rp) => rp,
+            Err(e) => {
+                crate::log::log(format!("插件 {id} 文本处理启动失败（保留原文）：{e}"));
+                return TransformOutcome::KeepOriginal;
+            }
+        };
+        self.mark_running(id);
+        let outcome = match call_transform_with_deadline(&rp, text, timeout, cancel) {
+            Ok(out) => {
+                if cancelled() {
+                    TransformOutcome::Cancelled
+                } else {
+                    TransformOutcome::Transformed {
+                        text: out,
+                        plugins: vec![id.to_string()],
+                    }
+                }
+            }
+            Err(TaskError::Cancelled) => TransformOutcome::Cancelled,
+            Err(e) => {
+                crate::log::log(format!(
+                    "插件 {id} 文本处理失败（{}，保留原文）：{}",
+                    e.status().label(),
+                    e.message()
+                ));
+                TransformOutcome::KeepOriginal
+            }
+        };
+        self.sync_state_after_call(id);
+        outcome
+    }
+
+    /// 指定插件处理文本需要等待的上限（该插件清单声明的超时；无此插件返回 0）。
+    pub fn text_transform_timeout_of(&self, id: &str) -> Duration {
+        let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries
+            .iter()
+            .find(|e| e.id == id && entry_can_handle_text(e))
+            .and_then(|e| e.manifest.as_ref().map(|m| m.text_transform_timeout()))
+            .unwrap_or(Duration::ZERO)
     }
 
     /// 当前运行中的插件数。
@@ -437,6 +605,26 @@ impl PluginManager {
         let stopped_count = to_stop.len() as u64;
         *entries = next;
         drop(entries);
+        // 首次刷新时恢复持久化的活动文本处理插件；若它已不存在/不再可用，保留 ID
+        // 由界面提示重新选择（不悄悄换用其它插件，也不自动串联）。
+        if self
+            .inner
+            .active_text_plugin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+        {
+            if let Some(saved) = persisted
+                .active_text_plugin
+                .filter(|s| !s.trim().is_empty())
+            {
+                *self
+                    .inner
+                    .active_text_plugin
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(saved);
+            }
+        }
         for rp in to_stop {
             rp.stop();
         }
@@ -493,7 +681,6 @@ impl PluginManager {
         } else {
             let entry = &mut entries[pos];
             entry.enabled = false;
-            entry.text_transform_enabled = false;
             to_stop = entry.running.take();
             if to_stop.is_some() {
                 entry.state = PluginState::Stopping;
@@ -521,37 +708,6 @@ impl PluginManager {
         self.persist_state();
         self.recompute_flags();
         self.inner.cvar.notify_all();
-        Ok(info)
-    }
-
-    /// 是否允许该插件处理识别结果文本（用户明确开启，默认关）。
-    pub fn set_text_transform_enabled(&self, id: &str, on: bool) -> Result<PluginInfo, String> {
-        let mut entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = entries
-            .iter_mut()
-            .find(|e| e.id == id)
-            .ok_or_else(|| format!("插件不存在：{id}"))?;
-        if on {
-            if !entry.enabled {
-                return Err("请先启用插件，再开启识别结果处理".into());
-            }
-            let m = entry
-                .manifest
-                .as_ref()
-                .ok_or_else(|| "插件清单缺失".to_string())?;
-            if !m.capabilities.iter().any(|c| c == "text_transform") {
-                return Err("插件未声明文本处理能力".into());
-            }
-            let has = |p: &str| entry.granted.iter().any(|g| g == p);
-            if !(has(PERM_READ_INPUT_TEXT) && has(PERM_RETURN_TEXT)) {
-                return Err("未授予「读取输入文本/返回文本」权限，不能开启文本处理".into());
-            }
-        }
-        entry.text_transform_enabled = on;
-        let info = entry.info();
-        drop(entries);
-        self.recompute_flags();
-        self.persist_state();
         Ok(info)
     }
 
@@ -805,126 +961,6 @@ impl PluginManager {
         }
     }
 
-    /// 识别结果文本处理入口：**只**对用户明确开启文本处理的插件生效。
-    ///
-    /// - 没有任何已开启文本处理的插件时直接返回 None（零锁零分配）；
-    /// - 按插件 ID 顺序依次处理，总耗时不超过各插件声明超时之和（未声明按 1.5 秒）；
-    /// - 任意一步失败/超时/返回非法数据：该步跳过，保留上一步的文本（原始结果不丢）；
-    /// - 返回 `Some((text, plugins))` 表示至少有一个插件成功处理过。
-    ///
-    /// 供调用方不需要取消能力的场景使用（会话钩子走 [`Self::transform_text_cancelable`]）。
-    #[allow(dead_code)]
-    pub fn transform_text(&self, text: &str) -> Option<(String, Vec<String>)> {
-        match self.transform_text_cancelable(text, None) {
-            TransformOutcome::Transformed { text, plugins } => Some((text, plugins)),
-            TransformOutcome::Cancelled | TransformOutcome::KeepOriginal => None,
-        }
-    }
-
-    /// 识别结果文本处理（带取消标记与明确结果分类）。
-    ///
-    /// 取消标记一旦置位：立刻停止后续插件、等待在途调用提前返回 [`TransformOutcome::Cancelled`]，
-    /// 绝不再返回处理后的文本（避免"用户已取消却仍输出译文"）。
-    pub fn transform_text_cancelable(
-        &self,
-        text: &str,
-        cancel: Option<&AtomicBool>,
-    ) -> TransformOutcome {
-        if !self.has_text_transform() {
-            return TransformOutcome::KeepOriginal;
-        }
-        let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
-        let targets: Vec<(String, Duration)> = {
-            let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
-            entries
-                .iter()
-                .filter(|e| entry_handles_text(e))
-                .map(|e| {
-                    let timeout = e
-                        .manifest
-                        .as_ref()
-                        .map(|m| m.text_transform_timeout())
-                        .unwrap_or(TEXT_TASK_TIMEOUT);
-                    (e.id.clone(), timeout)
-                })
-                .collect()
-        };
-        if targets.is_empty() {
-            return TransformOutcome::KeepOriginal;
-        }
-        // 输入超上限就不送插件（避免大文本跨进程）
-        if validate_text_limit(text).is_err() {
-            return TransformOutcome::KeepOriginal;
-        }
-        let total: Duration = targets.iter().map(|(_, t)| *t).sum();
-        let deadline = Instant::now() + total;
-        let mut current = text.to_string();
-        let mut applied: Vec<String> = Vec::new();
-        for (id, declared) in targets {
-            if cancelled() {
-                return TransformOutcome::Cancelled;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            let rp = match self.ensure_started(&id) {
-                Ok(rp) => rp,
-                Err(e) => {
-                    crate::log::log(format!("插件 {id} 文本处理启动失败（保留原文）：{e}"));
-                    continue;
-                }
-            };
-            self.mark_running(&id);
-            match call_transform_with_deadline(&rp, &current, remaining.min(declared), cancel) {
-                Ok(out) => {
-                    if cancelled() {
-                        return TransformOutcome::Cancelled;
-                    }
-                    current = out;
-                    applied.push(id.clone());
-                }
-                Err(TaskError::Cancelled) => {
-                    self.sync_state_after_call(&id);
-                    return TransformOutcome::Cancelled;
-                }
-                Err(e) => {
-                    crate::log::log(format!(
-                        "插件 {id} 文本处理失败（{}，保留原文）：{}",
-                        e.status().label(),
-                        e.message()
-                    ));
-                }
-            }
-            self.sync_state_after_call(&id);
-        }
-        if cancelled() {
-            return TransformOutcome::Cancelled;
-        }
-        if applied.is_empty() {
-            TransformOutcome::KeepOriginal
-        } else {
-            TransformOutcome::Transformed {
-                text: current,
-                plugins: applied,
-            }
-        }
-    }
-
-    /// 文本处理钩子需要等待的上限：已启用并开启文本处理的插件各自声明超时之和，
-    /// 没有任何可处理插件时返回 0（会话钩子据此决定等待上限，不再写死 1.9 秒）。
-    pub fn text_transform_max_wait(&self) -> Duration {
-        if !self.has_text_transform() {
-            return Duration::ZERO;
-        }
-        let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries
-            .iter()
-            .filter(|e| entry_handles_text(e))
-            .filter_map(|e| e.manifest.as_ref().map(|m| m.text_transform_timeout()))
-            .sum()
-    }
-
     /// 关闭管理器：停止全部运行中的插件、唤醒并结束调度线程（幂等）。
     pub fn shutdown(&self) {
         self.inner.shutdown.store(true, Ordering::Release);
@@ -1016,7 +1052,7 @@ impl PluginManager {
         }
     }
 
-    /// 把启用状态/权限/文本处理开关写入 `plugins/state.json`（原子写盘）。
+    /// 把启用状态/权限与插件语音选定的活动文本处理插件写入 `plugins/state.json`（原子写盘）。
     fn persist_state(&self) {
         let Some(path) = self.state_path() else {
             return;
@@ -1034,11 +1070,11 @@ impl PluginManager {
                             PersistedPlugin {
                                 enabled: e.enabled,
                                 granted: e.granted.clone(),
-                                text_transform_enabled: e.text_transform_enabled,
                             },
                         )
                     })
                     .collect(),
+                active_text_plugin: self.active_text_plugin(),
             }
         };
         let Ok(bytes) = serde_json::to_vec_pretty(&state) else {
@@ -1052,12 +1088,8 @@ impl PluginManager {
     fn recompute_flags(&self) {
         let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
         let any_enabled = entries.iter().any(|e| e.enabled && e.compatible);
-        let any_text = entries.iter().any(entry_handles_text);
         drop(entries);
         self.inner.any_enabled.store(any_enabled, Ordering::Release);
-        self.inner
-            .any_text_transform
-            .store(any_text, Ordering::Release);
     }
 
     // ——— 安装 / 更新 / 卸载 ———
@@ -1378,9 +1410,9 @@ fn entry_subscribes(entry: &Entry, event: &str) -> bool {
     m.events.iter().any(|e| e == event)
 }
 
-/// 该插件是否处理识别文本（用户明确开启 + 已启用 + 能力 + 权限）。
-fn entry_handles_text(entry: &Entry) -> bool {
-    if !entry.enabled || !entry.compatible || !entry.text_transform_enabled {
+/// 该插件是否具备插件语音输入所需的文本处理资格（已启用 + 兼容 + 能力 + 权限）。
+fn entry_can_handle_text(entry: &Entry) -> bool {
+    if !entry.enabled || !entry.compatible {
         return false;
     }
     let Some(m) = entry.manifest.as_ref() else {
@@ -1490,8 +1522,6 @@ fn entry_from_scan(
 ) -> Entry {
     let stored = persisted.plugins.get(&scanned.id);
     let mut enabled = stored.map(|s| s.enabled).unwrap_or(false) && scanned.compatible;
-    let mut text_transform_enabled =
-        stored.map(|s| s.text_transform_enabled).unwrap_or(false) && enabled;
     // 权限只能授予清单声明的项；若持久化里带了已不存在的权限，丢弃它们
     let declared = scanned
         .manifest
@@ -1520,11 +1550,7 @@ fn entry_from_scan(
                 && granted.iter().any(|p| p == PERM_RETURN_TEXT));
         if !ok_events || !ok_text {
             enabled = false;
-            text_transform_enabled = false;
         }
-    }
-    if !enabled {
-        text_transform_enabled = false;
     }
     let store = data_root.as_ref().and_then(|root| {
         let file = scanned
@@ -1556,7 +1582,6 @@ fn entry_from_scan(
         compatible: scanned.compatible,
         enabled,
         granted: std::mem::take(&mut granted),
-        text_transform_enabled,
         state,
         error: None,
         running: None,
@@ -1744,14 +1769,17 @@ mod tests {
         let (mgr, _program, _data) = manager("empty");
         assert!(mgr.list().is_empty());
         assert!(!mgr.has_enabled());
-        assert!(!mgr.has_text_transform());
+        assert!(mgr.text_transform_candidates().is_empty());
         assert_eq!(mgr.running_count(), 0);
         assert!(
             !mgr.inner.reaper_running.load(Ordering::Acquire),
             "没有运行插件时不应创建空闲调度线程"
         );
-        // 钩子快速路径：无插件时 transform_text / notify_subscribers 直接返回、不报错
-        assert!(mgr.transform_text("你好").is_none());
+        // 无插件时插件语音文本处理入口直接按 KeepOriginal 返回、不报错、不启动进程
+        assert_eq!(
+            mgr.transform_text_with_active_plugin("你好", None),
+            TransformOutcome::KeepOriginal
+        );
         mgr.notify_subscribers("asr_result", json!({"text": "x"}));
         assert!(!mgr.inner.reaper_running.load(Ordering::Acquire));
     }
@@ -1946,7 +1974,7 @@ mod tests {
     }
 
     /// 权限只授予清单声明的项；未授予 receive_events 的插件收不到事件；
-    /// 未授予文本处理权限的插件即使开了开关也不能处理。
+    /// 未授予文本处理权限的插件不能成为插件语音输入的候选/选定插件。
     #[test]
     fn permissions_are_enforced_and_minimal() {
         let (mgr, _program, _data) = manager("perm");
@@ -1964,15 +1992,18 @@ mod tests {
             .set_enabled("demo-plugin", true, Some(vec!["own_config".into()]))
             .unwrap();
         assert_eq!(info.granted, vec!["own_config".to_string()]);
-        // 开启文本处理：没有 read/return 权限被拒绝
-        assert!(mgr.set_text_transform_enabled("demo-plugin", true).is_err());
-        assert!(!mgr.has_text_transform());
+        // 缺少 read/return 权限：不能作为文本处理候选、也不能被选定为插件语音处理器
+        assert!(!mgr.is_text_transform_candidate("demo-plugin"));
+        assert!(mgr.set_active_text_plugin(Some("demo-plugin")).is_err());
         // 事件通知：未授予 receive_events → 不投递、也不会因此启动进程
         mgr.notify_subscribers("asr_result", json!({"text": "hi"}));
         std::thread::sleep(Duration::from_millis(120));
         assert_eq!(mgr.running_count(), 0, "事件通知绝不能启动插件进程");
-        // 文本处理：返回 None，不启动插件
-        assert!(mgr.transform_text("你好").is_none());
+        // 文本处理：无活动插件/不可用候选 → KeepOriginal，不启动插件
+        assert_eq!(
+            mgr.transform_text_with_active_plugin("你好", None),
+            TransformOutcome::KeepOriginal
+        );
         assert_eq!(mgr.running_count(), 0);
         mgr.shutdown();
     }
@@ -2098,10 +2129,10 @@ mod tests {
         mgr.shutdown();
     }
 
-    /// 识别结果文本处理超时的按插件声明等待：旧插件默认 1.5 秒；声明了更长超时的
+    /// 插件语音文本处理超时的按插件声明等待：旧插件默认 1.5 秒；声明了更长超时的
     /// 插件必须能等到它自己声明的时限（否则在线翻译类插件永远来不及返回）。
     #[test]
-    fn text_transform_honors_declared_timeout_and_cancel_discards_stale_result() {
+    fn plugin_voice_text_honors_declared_timeout_and_cancel_discards_stale_result() {
         let (mgr, _program, _data) = manager("text-timeout");
         let dir = install_into(&mgr, "slow-plugin");
         // 清单声明 4 秒超时
@@ -2115,7 +2146,7 @@ mod tests {
         std::fs::write(&manifest_path, m.to_string()).unwrap();
         mgr.refresh();
         mgr.set_enabled("slow-plugin", true, None).unwrap();
-        mgr.set_text_transform_enabled("slow-plugin", true).unwrap();
+        mgr.set_active_text_plugin(Some("slow-plugin")).unwrap();
         // 插件握手后延迟 2 秒才返回：旧实现 1.5 秒就超时，现在必须等到结果
         mgr.write_config("slow-plugin", &json!({"test_text_delay_ms": 2000}))
             .unwrap();
@@ -2124,15 +2155,23 @@ mod tests {
             4000
         );
         assert!(
-            mgr.text_transform_max_wait() >= Duration::from_secs(4),
+            mgr.text_transform_timeout_of("slow-plugin") >= Duration::from_secs(4),
             "等待上限必须来自清单声明"
         );
         let started = Instant::now();
-        let (out, applied) = mgr.transform_text("hello").expect("应等到插件返回译文");
-        assert_eq!(out, "HELLO");
-        assert_eq!(applied, vec!["slow-plugin".to_string()]);
-        assert!(started.elapsed() >= Duration::from_millis(1900));
+        let outcome = mgr.transform_text_with_active_plugin("hello", None);
+        assert!(
+            started.elapsed() >= Duration::from_millis(1900),
+            "应等待到插件返回"
+        );
         assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(
+            outcome,
+            TransformOutcome::Transformed {
+                text: "HELLO".into(),
+                plugins: vec!["slow-plugin".into()]
+            }
+        );
 
         // 取消：置位取消标记后立刻返回 Cancelled，且不返回任何文本
         let shared_cancel = Arc::new(AtomicBool::new(false));
@@ -2142,7 +2181,7 @@ mod tests {
             flag.store(true, Ordering::Release);
         });
         let started = Instant::now();
-        let outcome = mgr.transform_text_cancelable("hello", Some(&shared_cancel));
+        let outcome = mgr.transform_text_with_active_plugin("hello", Some(&shared_cancel));
         setter.join().unwrap();
         assert_eq!(outcome, TransformOutcome::Cancelled);
         assert!(
@@ -2151,8 +2190,13 @@ mod tests {
             started.elapsed()
         );
         // 取消后延迟到达的结果被丢弃：下一次正常调用返回的是自己的结果
-        let (again, _) = mgr.transform_text("world").unwrap();
-        assert_eq!(again, "WORLD");
+        assert_eq!(
+            mgr.transform_text_with_active_plugin("world", None),
+            TransformOutcome::Transformed {
+                text: "WORLD".into(),
+                plugins: vec!["slow-plugin".into()]
+            }
+        );
         mgr.shutdown();
     }
 
@@ -2166,12 +2210,19 @@ mod tests {
             mgr.get("legacy-plugin").unwrap().text_transform_timeout_ms,
             1500
         );
-        assert_eq!(mgr.text_transform_max_wait(), Duration::ZERO);
-        mgr.set_text_transform_enabled("legacy-plugin", true)
-            .unwrap();
-        assert_eq!(mgr.text_transform_max_wait(), TEXT_TASK_TIMEOUT);
+        assert_eq!(
+            mgr.text_transform_timeout_of("legacy-plugin"),
+            TEXT_TASK_TIMEOUT
+        );
+        mgr.set_active_text_plugin(Some("legacy-plugin")).unwrap();
         // 旧插件正常处理，结果不受影响
-        assert_eq!(mgr.transform_text("abc").unwrap().0, "ABC");
+        assert_eq!(
+            mgr.transform_text_with_active_plugin("abc", None),
+            TransformOutcome::Transformed {
+                text: "ABC".into(),
+                plugins: vec!["legacy-plugin".into()]
+            }
+        );
         mgr.shutdown();
     }
 
@@ -2205,45 +2256,70 @@ mod tests {
         assert!(mgr.launch_settings("no-such").is_err());
         mgr.shutdown();
     }
+    /// 插件语音输入：选定单个文本插件后才处理；候选只包含已启用+兼容+能力+权限的插件。
     #[test]
-    fn text_transform_is_opt_in_and_never_loses_original_text() {
+    fn plugin_voice_selection_is_opt_in_and_never_loses_original_text() {
         let (mgr, _program, _data) = manager("text");
         install_into(&mgr, "demo-plugin");
-        mgr.set_enabled("demo-plugin", true, None).unwrap();
-        // 默认关闭：不拦截、不启动任何进程
-        assert!(!mgr.has_text_transform());
-        assert!(mgr.transform_text("hello").is_none());
+        // 未启用：不是候选，也不能选定
+        assert!(mgr.text_transform_candidates().is_empty());
+        assert!(mgr.set_active_text_plugin(Some("demo-plugin")).is_err());
+        assert_eq!(
+            mgr.transform_text_with_active_plugin("hello", None),
+            TransformOutcome::KeepOriginal
+        );
         assert_eq!(mgr.running_count(), 0);
 
-        // 显式开启
-        mgr.set_text_transform_enabled("demo-plugin", true).unwrap();
-        assert!(mgr.has_text_transform());
-        let (out, applied) = mgr.transform_text("hello").expect("应处理成功");
-        assert_eq!(out, "HELLO");
-        assert_eq!(applied, vec!["demo-plugin".to_string()]);
+        // 启用后成为候选，但未选定前仍不处理
+        mgr.set_enabled("demo-plugin", true, None).unwrap();
+        assert_eq!(
+            mgr.text_transform_candidates(),
+            vec![("demo-plugin".to_string(), "最小测试插件".to_string())]
+        );
+        assert_eq!(
+            mgr.transform_text_with_active_plugin("hello", None),
+            TransformOutcome::KeepOriginal
+        );
+        assert_eq!(mgr.running_count(), 0);
+
+        // 选定后：只调用该单个插件
+        mgr.set_active_text_plugin(Some("demo-plugin")).unwrap();
+        assert_eq!(
+            mgr.transform_text_with_active_plugin("hello", None),
+            TransformOutcome::Transformed {
+                text: "HELLO".into(),
+                plugins: vec!["demo-plugin".into()]
+            }
+        );
         assert_eq!(mgr.running_count(), 1);
 
-        // 关闭开关后恢复不拦截（已运行的进程不受影响，只是不再走文本处理）
-        mgr.set_text_transform_enabled("demo-plugin", false)
-            .unwrap();
-        assert!(mgr.transform_text("hello").is_none());
+        // 禁用后不再是候选，也不再处理（状态明确变为未就绪，不自动换别的插件）
+        mgr.set_enabled("demo-plugin", false, None).unwrap();
+        assert!(!mgr.is_text_transform_candidate("demo-plugin"));
+        assert!(mgr.active_text_plugin_ready().is_none());
+        assert_eq!(
+            mgr.transform_text_with_active_plugin("hello", None),
+            TransformOutcome::KeepOriginal
+        );
         mgr.shutdown();
     }
 
-    /// 文本处理失败（错误/非法结构/超时/崩溃）时 transform_text 返回 None，原文由调用方保留。
+    /// 插件语音输入：插件失败（错误/非法结构/超时/崩溃）时返回 KeepOriginal，原文由调用方保留。
     #[test]
-    fn text_transform_failure_does_not_corrupt_result_or_kill_host() {
+    fn plugin_voice_failure_does_not_corrupt_result_or_kill_host() {
         let (mgr, program, _data) = manager("text-fail");
         install_into(&mgr, "demo-plugin");
         mgr.set_enabled("demo-plugin", true, None).unwrap();
-        mgr.set_text_transform_enabled("demo-plugin", true).unwrap();
+        mgr.set_active_text_plugin(Some("demo-plugin")).unwrap();
         // 正常情况下成功
-        let (out, _) = mgr.transform_text("abc").unwrap();
-        assert_eq!(out, "ABC");
-        // 把插件配置改成返回错误/卡死模式（通过宿主配置接口），验证失败路径
-        mgr.write_config("demo-plugin", &json!({"mode": "error"}))
-            .unwrap();
-        // 最小测试插件默认不考虑宿主配置，这里直接通过清单能力验证：删掉能力后拒绝
+        assert_eq!(
+            mgr.transform_text_with_active_plugin("abc", None),
+            TransformOutcome::Transformed {
+                text: "ABC".into(),
+                plugins: vec!["demo-plugin".into()]
+            }
+        );
+        // 删掉能力后拒绝（变成不可用候选）
         let mut m: Value = serde_json::from_str(
             &std::fs::read_to_string(program.join("demo-plugin").join("plugin.json")).unwrap(),
         )
@@ -2257,12 +2333,15 @@ mod tests {
         )
         .unwrap();
         mgr.refresh();
-        // 刷新后清单能力变化 → 插件停掉、文本处理开关不再成立
-        assert!(!mgr.has_text_transform());
+        assert!(!mgr.is_text_transform_candidate("demo-plugin"));
+        assert_eq!(
+            mgr.transform_text_with_active_plugin("abc", None),
+            TransformOutcome::KeepOriginal
+        );
         mgr.shutdown();
     }
 
-    /// 状态持久化：启用/授权/文本开关写入 state.json，重建管理器后自动恢复。
+    /// 状态持久化：启用/授权/选定的活动文本处理插件写入 state.json，重建管理器后自动恢复。
     #[test]
     fn state_persists_across_restart_and_user_config_is_separate() {
         let (program, data) = fresh_root("persist");
@@ -2270,7 +2349,7 @@ mod tests {
         {
             let mgr = PluginManager::new(program.clone(), Some(data.clone()));
             mgr.set_enabled("demo-plugin", true, None).unwrap();
-            mgr.set_text_transform_enabled("demo-plugin", true).unwrap();
+            mgr.set_active_text_plugin(Some("demo-plugin")).unwrap();
             mgr.write_config("demo-plugin", &json!({"user": "设置"}))
                 .unwrap();
             mgr.shutdown();
@@ -2285,7 +2364,12 @@ mod tests {
         let mgr = PluginManager::new(program.clone(), Some(data.clone()));
         let info = mgr.get("demo-plugin").unwrap();
         assert!(info.enabled, "重启后启用状态应保留");
-        assert!(info.text_transform_enabled, "重启后文本处理开关应保留");
+        assert_eq!(
+            mgr.active_text_plugin(),
+            Some("demo-plugin".to_string()),
+            "重启后选定的文本处理插件应保留"
+        );
+        assert!(mgr.active_text_plugin_ready().is_some());
         assert_eq!(
             info.state,
             PluginState::Available,
@@ -2293,6 +2377,7 @@ mod tests {
         );
         assert_eq!(mgr.read_config("demo-plugin"), json!({"user": "设置"}));
         assert_eq!(mgr.running_count(), 0);
+        mgr.shutdown();
     }
 
     /// 损坏的 state.json 不影响启动，按默认状态继续并另存坏文件。

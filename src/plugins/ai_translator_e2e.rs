@@ -216,13 +216,14 @@ fn ai_translator_e2e_install_translate_fail_cancel_disable_uninstall() {
         .is_file());
     assert_eq!(mgr.running_count(), 0, "安装不启动进程");
 
-    // —— 2) 启用并授权（不立即启动进程） ——
+    // —— 2) 启用并授权（不立即启动进程；插件语音输入需用户显式选定） ——
     let info = mgr.set_enabled("bbvoxi-ai-translator", true, None).unwrap();
     assert!(info.enabled);
     assert_eq!(info.state, PluginState::Available);
     assert!(info.pid.is_none(), "启用后按需启动，不立即启动");
-    // 文本处理默认关闭
-    assert!(!mgr.has_text_transform());
+    // 启用后是候选，但未选定前插件语音输入不会调用它
+    assert!(mgr.is_text_transform_candidate("bbvoxi-ai-translator"));
+    assert_eq!(mgr.active_text_plugin(), None);
 
     // —— 3) 写入配置（模拟用户保存设置：地址 + 模型 + DPAPI 加密密钥） ——
     let key_enc = test_key_enc();
@@ -233,19 +234,25 @@ fn ai_translator_e2e_install_translate_fail_cancel_disable_uninstall() {
     )
     .unwrap();
 
-    // 未开启「处理识别结果」：不拦截、不启动进程
-    assert!(mgr
-        .transform_text("今天下午三点我们一起开会讨论这个项目。")
-        .is_none());
+    // 未选定活动文本处理插件：不调用、不启动进程（普通语音输入永远走不到这里）
+    assert_eq!(
+        mgr.transform_text_with_active_plugin("今天下午三点我们一起开会讨论这个项目。", None),
+        TransformOutcome::KeepOriginal
+    );
     assert_eq!(mgr.running_count(), 0);
 
-    // —— 4) 用户显式开启文本处理 → 翻译成功 ——
-    mgr.set_text_transform_enabled("bbvoxi-ai-translator", true)
+    // —— 4) 用户在详情页选定该插件 → 插件语音输入翻译成功 ——
+    mgr.set_active_text_plugin(Some("bbvoxi-ai-translator"))
         .unwrap();
-    assert!(mgr.has_text_transform());
-    let (out, applied) = mgr
-        .transform_text("今天下午三点我们一起开会讨论这个项目。")
-        .expect("应翻译成功");
+    let outcome =
+        mgr.transform_text_with_active_plugin("今天下午三点我们一起开会讨论这个项目。", None);
+    let TransformOutcome::Transformed {
+        text: out,
+        plugins: applied,
+    } = outcome
+    else {
+        panic!("应翻译成功，实际：{outcome:?}");
+    };
     assert_eq!(out, "Let's meet at 3 p.m. today to discuss this project.");
     assert_eq!(applied, vec!["bbvoxi-ai-translator".to_string()]);
     assert!(mgr.running_count() == 1, "翻译时按需启动进程");
@@ -264,7 +271,10 @@ fn ai_translator_e2e_install_translate_fail_cancel_disable_uninstall() {
         &base_config(&api_base, false, &key_enc),
     )
     .unwrap();
-    let (out, _) = mgr.transform_text("原样文字").expect("应返回原文");
+    let outcome = mgr.transform_text_with_active_plugin("原样文字", None);
+    let TransformOutcome::Transformed { text: out, .. } = outcome else {
+        panic!("插件应原样返回：{outcome:?}");
+    };
     assert_eq!(out, "原样文字");
     assert_eq!(
         requests.load(Ordering::Acquire),
@@ -283,9 +293,10 @@ fn ai_translator_e2e_install_translate_fail_cancel_disable_uninstall() {
     bad["api"]["timeout_ms"] = json!(1500);
     mgr.write_config("bbvoxi-ai-translator", &bad).unwrap();
     let started = Instant::now();
-    assert!(
-        mgr.transform_text("API 不可达时保留原文").is_none(),
-        "失败时必须返回 None（由调用方保留原文）"
+    assert_eq!(
+        mgr.transform_text_with_active_plugin("API 不可达时保留原文", None),
+        TransformOutcome::KeepOriginal,
+        "失败时必须返回 KeepOriginal（由调用方保留原文）"
     );
     assert!(started.elapsed() < Duration::from_secs(4), "失败应及时返回");
     assert!(mgr.get("bbvoxi-ai-translator").unwrap().state != PluginState::Incompatible);
@@ -306,7 +317,7 @@ fn ai_translator_e2e_install_translate_fail_cancel_disable_uninstall() {
         flag.store(true, Ordering::Release);
     });
     let started = Instant::now();
-    let outcome = mgr.transform_text_cancelable("需要取消的文字", Some(&cancel));
+    let outcome = mgr.transform_text_with_active_plugin("需要取消的文字", Some(&cancel));
     setter.join().unwrap();
     assert_eq!(outcome, TransformOutcome::Cancelled);
     assert!(
@@ -327,11 +338,14 @@ fn ai_translator_e2e_install_translate_fail_cancel_disable_uninstall() {
         &base_config(&api_base2, true, &key_enc),
     )
     .unwrap();
-    let (out, _) = mgr.transform_text("取消之后的新请求").unwrap();
+    let outcome = mgr.transform_text_with_active_plugin("取消之后的新请求", None);
+    let TransformOutcome::Transformed { text: out, .. } = outcome else {
+        panic!("取消后的新请求应成功：{outcome:?}");
+    };
     assert_eq!(out, "Let's meet at 3 p.m. today to discuss this project.");
     stop_api2.store(true, Ordering::Release);
 
-    // —— 8) 禁用：进程停止、配置保留、文本处理开关关闭 ——
+    // —— 8) 禁用：进程停止、配置保留、不再是候选 ——
     let info = mgr
         .set_enabled("bbvoxi-ai-translator", false, None)
         .unwrap();
@@ -346,7 +360,12 @@ fn ai_translator_e2e_install_translate_fail_cancel_disable_uninstall() {
         .join("bbvoxi-ai-translator")
         .join("config.json")
         .is_file());
-    assert!(!mgr.has_text_transform());
+    assert!(!mgr.is_text_transform_candidate("bbvoxi-ai-translator"));
+    assert!(mgr.active_text_plugin_ready().is_none());
+    assert_eq!(
+        mgr.transform_text_with_active_plugin("禁用后不能调用", None),
+        TransformOutcome::KeepOriginal
+    );
 
     // —— 9) 更新（同 ID 新版本号）：保留用户配置、旧进程已停、新版本可用 ——
     let src_v2 = root.join("src-v2").join("bbvoxi-ai-translator");
@@ -436,7 +455,7 @@ fn ai_translator_crash_and_broken_config_do_not_break_host() {
     let mgr = PluginManager::new(program, Some(data.clone()));
     mgr.install_from_dir(&dist).unwrap();
     mgr.set_enabled("bbvoxi-ai-translator", true, None).unwrap();
-    mgr.set_text_transform_enabled("bbvoxi-ai-translator", true)
+    mgr.set_active_text_plugin(Some("bbvoxi-ai-translator"))
         .unwrap();
     let key_enc = test_key_enc();
     let (api_base, _req, _auth, stop_api) = spawn_mock_api(Duration::from_millis(20));
@@ -446,9 +465,9 @@ fn ai_translator_crash_and_broken_config_do_not_break_host() {
     )
     .unwrap();
     // 先成功一次，确保进程在运行（原文要足够长，模拟译文约 50 字符，过短会触发异常长度校验）
-    assert!(mgr
-        .transform_text("今天下午三点我们一起开会讨论这个项目。")
-        .is_some());
+    let outcome =
+        mgr.transform_text_with_active_plugin("今天下午三点我们一起开会讨论这个项目。", None);
+    assert!(matches!(outcome, TransformOutcome::Transformed { .. }));
     let pid = mgr.get("bbvoxi-ai-translator").unwrap().pid.unwrap();
 
     // 强行杀掉插件进程（模拟插件崩溃）
@@ -465,22 +484,27 @@ fn ai_translator_crash_and_broken_config_do_not_break_host() {
     }
     std::thread::sleep(Duration::from_millis(150));
     // 下一次调用：宿主按需重启插件并成功（不会卡死、不会崩溃）
-    let out = mgr.transform_text("崩溃之后的下一次请求需要重新启动插件进程");
-    assert!(out.is_some(), "崩溃后下一次调用应能按需重启并成功");
+    let outcome =
+        mgr.transform_text_with_active_plugin("崩溃之后的下一次请求需要重新启动插件进程", None);
+    assert!(
+        matches!(outcome, TransformOutcome::Transformed { .. }),
+        "崩溃后下一次调用应能按需重启并成功：{outcome:?}"
+    );
 
     // 损坏的配置文件：宿主配置存储会自动另存 .bad 并按空配置/上次握手快照继续
     // （插件可能按"关闭翻译"原样返回，也可能沿用上次有效的配置快照；关键是不崩溃、
     //  不产生乱码/半截结果，宿主功能保持正常）
     let cfg_path = data.join("bbvoxi-ai-translator").join("config.json");
     std::fs::write(&cfg_path, "{ broken json").unwrap();
-    let out = mgr.transform_text("配置损坏时保留原文");
-    match out {
-        None => {} // 保留原文
-        Some((text, _)) => assert!(
+    let outcome = mgr.transform_text_with_active_plugin("配置损坏时保留原文", None);
+    match outcome {
+        TransformOutcome::KeepOriginal => {}
+        TransformOutcome::Transformed { text, .. } => assert!(
             text == "配置损坏时保留原文"
                 || text == "Let's meet at 3 p.m. today to discuss this project.",
             "损坏配置不能产生错的译文：{text}"
         ),
+        TransformOutcome::Cancelled => panic!("不应被取消"),
     }
     assert!(
         data.join("bbvoxi-ai-translator")
@@ -494,9 +518,10 @@ fn ai_translator_crash_and_broken_config_do_not_break_host() {
         &base_config(&api_base, true, &key_enc),
     )
     .unwrap();
-    let (out, _) = mgr
-        .transform_text("配置恢复后的翻译请求")
-        .expect("恢复配置后应能正常翻译");
+    let outcome = mgr.transform_text_with_active_plugin("配置恢复后的翻译请求", None);
+    let TransformOutcome::Transformed { text: out, .. } = outcome else {
+        panic!("恢复配置后应能正常翻译：{outcome:?}");
+    };
     assert_eq!(out, "Let's meet at 3 p.m. today to discuss this project.");
     stop_api.store(true, Ordering::Release);
     mgr.shutdown();

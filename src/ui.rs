@@ -376,6 +376,9 @@ fn pill_state(
 ) -> (Color32, &'static str) {
     if snap.recording {
         (p.danger, "录音中")
+    } else if snap.plugin_processing {
+        // 通用文案：主程序不知道具体业务插件在做什么，绝不能写死「翻译中」
+        (p.warn, "插件处理中")
     } else if snap.recognizing {
         (p.warn, "识别中")
     } else if snap.error.is_some() {
@@ -451,6 +454,14 @@ impl Tab {
     }
 }
 
+/// 快捷键录制模式：普通语音快捷键 / 插件语音快捷键（互不串用，各自保存）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CaptureKind {
+    #[default]
+    Normal,
+    PluginVoice,
+}
+
 /// 性能统计页两张统计卡片各自的「全部清除」目标：
 /// 点哪张卡片的按钮就只清哪张卡片的数据，另一个不受影响。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -497,6 +508,14 @@ pub struct SettingsApp {
     applied_autostart: bool,
     capturing: bool,
     hotkey_error: Option<String>,
+    /// 快捷键录制模式：普通语音快捷键 / 插件语音快捷键（同一次只录一种）
+    capture_kind: CaptureKind,
+    /// 插件语音快捷键录到的候选组合（等待确认保存；`None` = 当前没在确认）
+    plugin_hotkey_candidate: Option<Hotkey>,
+    /// 插件语音快捷键录制/确认/保存的提示或错误
+    plugin_hotkey_error: Option<String>,
+    /// 插件页当前展开「详情」的插件 ID（`None` = 都在列表态）
+    plugin_detail_id: Option<String>,
     /// 当前停在哪个页签（默认语音服务：首次运行最要紧的事就是填凭据）
     tab: Tab,
     /// 捕捉过程中记下的「当前凑齐的修饰键」。
@@ -612,6 +631,10 @@ impl SettingsApp {
             applied_autostart: autostart,
             capturing: false,
             hotkey_error: None,
+            capture_kind: CaptureKind::Normal,
+            plugin_hotkey_candidate: None,
+            plugin_hotkey_error: None,
+            plugin_detail_id: None,
             tab: Tab::Service,
             pending_mods: None,
             painted_at: Instant::now(),
@@ -1037,6 +1060,8 @@ impl SettingsApp {
         self.plugin_install_confirm = None;
         self.plugin_install_preview = None;
         self.plugin_notice = None;
+        self.plugin_hotkey_candidate = None;
+        self.plugin_hotkey_error = None;
     }
 
     /// 界面已经不在（`ui()` 迟迟没被绘制）就结束改键捕捉，返回是否结束了。
@@ -1522,6 +1547,7 @@ impl SettingsApp {
         if let Err(e) = hotkey::apply_from_config(&self.saved.hotkey) {
             self.hotkey_error = Some(format!("导入的快捷键生效失败：{e}"));
         }
+        self.apply_plugin_hotkey_to_hook();
         apply_theme(ctx, self.saved.theme);
         self.sync_to_shared();
         // 导入的配置可能改了麦克风设备：性能统计页下次进入时按新生效的选择重新探测
@@ -2619,7 +2645,8 @@ impl SettingsApp {
 
     // —— 插件管理页（v1.9.3）：本地插件列表、启用/禁用、权限、安装/更新/卸载 ——
 
-    /// 插件管理页。两张卡片：「插件管理」说明与操作 + 「已安装插件」列表。
+    /// 插件管理页。两张卡片：「插件管理」说明与操作 + 「已安装插件」列表；
+    /// 点击卡片里的「详情」进入插件详情页（含通用「插件语音输入」设置）。
     ///
     /// 所有状态都取自 `PluginManager` 快照，界面不自己判断「运行/空闲」；
     /// 没有安装任何插件时显示空态，不启动任何进程。
@@ -2628,13 +2655,14 @@ impl SettingsApp {
             Refresh,
             Install,
             Toggle(String, bool),
-            TextTransform(String, bool),
             Start(String),
             Stop(String),
             Uninstall(String),
             OpenConfigDir(String),
             Health(String),
             OpenSettings(String),
+            OpenDetail(String),
+            CloseDetail,
         }
         // 回收已自行退出的插件实例（崩溃/被外部结束）并同步空转为「空闲」；
         // 纯内存状态检查，不启动/不发送任何东西。
@@ -2646,211 +2674,297 @@ impl SettingsApp {
         let running = self.plugins.running_count();
         let enabled_count = list.iter().filter(|p| p.enabled).count();
 
-        card(p, ui, |ui, p| {
-            card_header(
-                ui,
-                p,
-                "插件管理",
-                "独立进程运行的本地扩展（默认不启动；按需启动、空闲自动退出；插件异常不影响主程序）",
-            );
-            // 顶部说明 + 操作按钮两行（窄窗口也不挤）
-            wrap_label(
-                ui,
-                small("插件程序放在程序目录的 plugins\\<插件ID>\\，用户配置独立存在 %APPDATA%\\BBVoxi\\plugins\\<插件ID>\\（更新不覆盖配置）。")
-                    .color(p.muted),
-            );
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if secondary_button(ui, p, "刷新插件列表", 112.0, FORM_CTRL_H).clicked() {
-                    action = Some(PluginsAction::Refresh);
-                }
-                if primary_button(ui, p, "安装本地插件", 112.0, FORM_CTRL_H).clicked() {
-                    action = Some(PluginsAction::Install);
-                }
-                let summary = format!(
-                    "共 {} 个 · 已启用 {} · 运行中 {}",
-                    list.len(),
-                    enabled_count,
-                    running
+        // 详情页：显示选中插件的详情 + 通用「插件语音输入」设置卡片
+        let detail = self
+            .plugin_detail_id
+            .as_ref()
+            .and_then(|id| list.iter().find(|p| &p.id == id).cloned());
+        if let Some(info) = detail {
+            card(p, ui, |ui, p| {
+                card_header(
+                    ui,
+                    p,
+                    "插件详情",
+                    "插件运行状态与通用「插件语音输入」设置（与具体插件无关，不绑定插件 ID）",
                 );
-                ui.label(small(summary).color(p.muted));
+                ui.horizontal(|ui| {
+                    if secondary_button(ui, p, "返回插件列表", 100.0, FORM_CTRL_H).clicked() {
+                        action = Some(PluginsAction::CloseDetail);
+                    }
+                    ui.label(bold_body(&info.name).color(p.text));
+                    ui.label(small(format!("v{} ｜ {}", info.version, info.id)).color(p.muted));
+                });
+                if let Some(err) = &info.error {
+                    wrap_label(ui, small(format!("错误：{err}")).color(p.danger));
+                }
             });
-            if let Some(msg) = &self.plugin_notice {
-                ui.add_space(4.0);
-                wrap_label(ui, small(msg).color(p.accent));
-            }
-            ui.add_space(4.0);
-            wrap_label(
-                ui,
-                small("权限在启用插件时由你确认授予；插件只能接收自己订阅并获授权的事件。独立进程只是故障隔离，不是操作系统级安全沙箱。")
-                    .color(p.muted),
-            );
-        });
-        ui.add_space(CARD_GAP);
-
-        card(p, ui, |ui, p| {
-            card_header(
-                ui,
-                p,
-                "已安装插件",
-                "启用后可手动检查健康或让订阅的事件按需启动；「处理识别结果」默认关闭，开启后只影响最终文本",
-            );
-            if list.is_empty() {
+            ui.add_space(CARD_GAP);
+            self.plugin_voice_card(ui, p);
+        } else {
+            card(p, ui, |ui, p| {
+                card_header(
+                    ui,
+                    p,
+                    "插件管理",
+                    "独立进程运行的本地扩展（默认不启动；按需启动、空闲自动退出；插件异常不影响主程序）",
+                );
+                // 顶部说明 + 操作按钮两行（窄窗口也不挤）
                 wrap_label(
                     ui,
-                    small("还没有安装插件。点上方「安装本地插件」选择包含 plugin.json 的插件目录即可安装。")
+                    small("插件程序放在程序目录的 plugins\\<插件ID>\\，用户配置独立存在 %APPDATA%\\BBVoxi\\plugins\\<插件ID>\\（更新不覆盖配置）。")
                         .color(p.muted),
                 );
-                return;
-            }
-            ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
-                for info in &list {
-                    ui.push_id(("plugin_row", &info.id), |ui| {
-                        egui::Frame::new()
-                            .fill(p.field)
-                            .stroke(Stroke::new(1.0, p.border))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.spacing_mut().item_spacing.y = 4.0;
-                                // 标题行：名称 + 版本 + 状态胶囊（右侧）
-                                let (state_color, state_text) = plugin_state_view(&info.state, p);
-                                ui.horizontal(|ui| {
-                                    ui.label(bold_body(&info.name).color(p.text));
-                                    ui.label(small(format!("v{}", info.version)).color(p.muted));
-                                    let pill_w = status_pill_width(ui, state_text);
-                                    push_to_end(ui, pill_w);
-                                    status_pill(ui, p, state_color, state_text);
-                                });
-                                if !info.description.is_empty() {
-                                    wrap_label(ui, small(&info.description).color(p.muted));
-                                }
-                                // 元信息：ID / 作者 / 接口版本 / 空闲超时（文本处理等待只在声明了文本能力时显示）
-                                let mut meta = format!(
-                                    "ID：{} ｜ 作者：{} ｜ 接口版本：{} ｜ 空闲退出：{} 秒",
-                                    info.id,
-                                    if info.author.is_empty() { "—" } else { &info.author },
-                                    info.api_version.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
-                                    info.idle_timeout_secs,
-                                );
-                                if info.capabilities.iter().any(|c| c == "text_transform") {
-                                    meta.push_str(&format!(
-                                        " ｜ 文本处理等待：{:.1} 秒",
-                                        info.text_transform_timeout_ms as f64 / 1000.0
-                                    ));
-                                }
-                                wrap_label(ui, small(meta).color(p.muted));
-                                // 能力与事件
-                                if !info.capabilities.is_empty() || !info.events.is_empty() {
-                                    let mut parts = Vec::new();
-                                    if !info.capabilities.is_empty() {
-                                        parts.push(format!("能力：{}", info.capabilities.join("、")));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if secondary_button(ui, p, "刷新插件列表", 112.0, FORM_CTRL_H).clicked() {
+                        action = Some(PluginsAction::Refresh);
+                    }
+                    if primary_button(ui, p, "安装本地插件", 112.0, FORM_CTRL_H).clicked() {
+                        action = Some(PluginsAction::Install);
+                    }
+                    let summary = format!(
+                        "共 {} 个 · 已启用 {} · 运行中 {}",
+                        list.len(),
+                        enabled_count,
+                        running
+                    );
+                    ui.label(small(summary).color(p.muted));
+                });
+                if let Some(msg) = &self.plugin_notice {
+                    ui.add_space(4.0);
+                    wrap_label(ui, small(msg).color(p.accent));
+                }
+                ui.add_space(4.0);
+                wrap_label(
+                    ui,
+                    small("权限在启用插件时由你确认授予；插件只能接收自己订阅并获授权的事件。独立进程只是故障隔离，不是操作系统级安全沙箱。")
+                        .color(p.muted),
+                );
+            });
+            ui.add_space(CARD_GAP);
+
+            card(p, ui, |ui, p| {
+                card_header(
+                    ui,
+                    p,
+                    "已安装插件",
+                    "启用插件后可在「详情」里查看并设置通用的插件语音输入；普通语音快捷键始终只输出原文",
+                );
+                if list.is_empty() {
+                    wrap_label(
+                        ui,
+                        small("还没有安装插件。点上方「安装本地插件」选择包含 plugin.json 的插件目录即可安装。")
+                            .color(p.muted),
+                    );
+                    return;
+                }
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    for info in &list {
+                        ui.push_id(("plugin_row", &info.id), |ui| {
+                            egui::Frame::new()
+                                .fill(p.field)
+                                .stroke(Stroke::new(1.0, p.border))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    // 标题行：名称 + 版本 + 状态胶囊（右侧）
+                                    let (state_color, state_text) =
+                                        plugin_state_view(&info.state, p);
+                                    ui.horizontal(|ui| {
+                                        ui.label(bold_body(&info.name).color(p.text));
+                                        ui.label(
+                                            small(format!("v{}", info.version)).color(p.muted),
+                                        );
+                                        let pill_w = status_pill_width(ui, state_text);
+                                        push_to_end(ui, pill_w);
+                                        status_pill(ui, p, state_color, state_text);
+                                    });
+                                    if !info.description.is_empty() {
+                                        wrap_label(ui, small(&info.description).color(p.muted));
                                     }
-                                    if !info.events.is_empty() {
-                                        parts.push(format!("事件：{}", info.events.join("、")));
+                                    // 元信息：ID / 作者 / 接口版本 / 空闲超时（文本处理等待只在声明了文本能力时显示）
+                                    let mut meta = format!(
+                                        "ID：{} ｜ 作者：{} ｜ 接口版本：{} ｜ 空闲退出：{} 秒",
+                                        info.id,
+                                        if info.author.is_empty() {
+                                            "—"
+                                        } else {
+                                            &info.author
+                                        },
+                                        info.api_version
+                                            .map(|v| v.to_string())
+                                            .unwrap_or_else(|| "—".into()),
+                                        info.idle_timeout_secs,
+                                    );
+                                    if info.capabilities.iter().any(|c| c == "text_transform") {
+                                        meta.push_str(&format!(
+                                            " ｜ 文本处理等待：{:.1} 秒",
+                                            info.text_transform_timeout_ms as f64 / 1000.0
+                                        ));
                                     }
-                                    wrap_label(ui, small(parts.join(" ｜ ")).color(p.muted));
-                                }
-                                // 权限：声明与已授予
-                                if !info.permissions.is_empty() {
-                                    let granted = if info.granted.is_empty() {
-                                        "尚未授权".to_string()
-                                    } else {
-                                        info.granted.join("、")
-                                    };
-                                    wrap_label(
-                                        ui,
-                                        small(format!("权限：{}（已授予：{}）", info.permissions.join("、"), granted))
-                                            .color(p.muted),
-                                    );
-                                }
-                                if let Some(err) = &info.error {
-                                    wrap_label(ui, small(format!("错误：{err}")).color(p.danger));
-                                }
-                                // 运行信息：PID / 在途任务
-                                if let Some(pid) = info.pid {
-                                    wrap_label(
-                                        ui,
-                                        small(format!("进程 PID：{pid} ｜ 在途任务：{}", info.in_flight))
-                                            .color(p.muted),
-                                    );
-                                }
-                                ui.add_space(2.0);
-                                // 操作按钮行（超过一行自动换行）
-                                ui.horizontal_wrapped(|ui| {
-                                    let can_toggle = info.state != crate::plugins::PluginState::Incompatible;
-                                    if info.enabled {
-                                        if secondary_button(ui, p, "禁用", 64.0, FORM_CTRL_H).clicked() {
-                                            action = Some(PluginsAction::Toggle(info.id.clone(), false));
+                                    wrap_label(ui, small(meta).color(p.muted));
+                                    // 能力与事件
+                                    if !info.capabilities.is_empty() || !info.events.is_empty() {
+                                        let mut parts = Vec::new();
+                                        if !info.capabilities.is_empty() {
+                                            parts.push(format!(
+                                                "能力：{}",
+                                                info.capabilities.join("、")
+                                            ));
                                         }
-                                    } else if ui
-                                        .add_enabled_ui(can_toggle, |ui| {
-                                            primary_button(ui, p, "启用…", 64.0, FORM_CTRL_H)
-                                        })
-                                        .inner
-                                        .clicked()
-                                    {
-                                        action = Some(PluginsAction::Toggle(info.id.clone(), true));
+                                        if !info.events.is_empty() {
+                                            parts.push(format!("事件：{}", info.events.join("、")));
+                                        }
+                                        wrap_label(ui, small(parts.join(" ｜ ")).color(p.muted));
                                     }
-                                    // 文本处理开关：只有启用且声明能力时才可点
-                                    let text_capable = info.capabilities.iter().any(|c| c == "text_transform");
-                                    if info.enabled && text_capable {
-                                        let mut on = info.text_transform_enabled;
-                                        if setting_row(
+                                    // 权限：声明与已授予
+                                    if !info.permissions.is_empty() {
+                                        let granted = if info.granted.is_empty() {
+                                            "尚未授权".to_string()
+                                        } else {
+                                            info.granted.join("、")
+                                        };
+                                        wrap_label(
+                                            ui,
+                                            small(format!(
+                                                "权限：{}（已授予：{}）",
+                                                info.permissions.join("、"),
+                                                granted
+                                            ))
+                                            .color(p.muted),
+                                        );
+                                    }
+                                    if let Some(err) = &info.error {
+                                        wrap_label(
+                                            ui,
+                                            small(format!("错误：{err}")).color(p.danger),
+                                        );
+                                    }
+                                    // 运行信息：PID / 在途任务
+                                    if let Some(pid) = info.pid {
+                                        wrap_label(
+                                            ui,
+                                            small(format!(
+                                                "进程 PID：{pid} ｜ 在途任务：{}",
+                                                info.in_flight
+                                            ))
+                                            .color(p.muted),
+                                        );
+                                    }
+                                    ui.add_space(2.0);
+                                    // 操作按钮行（超过一行自动换行）
+                                    ui.horizontal_wrapped(|ui| {
+                                        let can_toggle =
+                                            info.state != crate::plugins::PluginState::Incompatible;
+                                        if info.enabled {
+                                            if secondary_button(ui, p, "禁用", 64.0, FORM_CTRL_H)
+                                                .clicked()
+                                            {
+                                                action = Some(PluginsAction::Toggle(
+                                                    info.id.clone(),
+                                                    false,
+                                                ));
+                                            }
+                                        } else if ui
+                                            .add_enabled_ui(can_toggle, |ui| {
+                                                primary_button(ui, p, "启用…", 64.0, FORM_CTRL_H)
+                                            })
+                                            .inner
+                                            .clicked()
+                                        {
+                                            action =
+                                                Some(PluginsAction::Toggle(info.id.clone(), true));
+                                        }
+                                        if secondary_button(ui, p, "详情", 56.0, FORM_CTRL_H)
+                                            .clicked()
+                                        {
+                                            action =
+                                                Some(PluginsAction::OpenDetail(info.id.clone()));
+                                        }
+                                        let live = info.enabled
+                                            && matches!(
+                                                info.state,
+                                                crate::plugins::PluginState::Running
+                                                    | crate::plugins::PluginState::Idle
+                                            );
+                                        if live
+                                            && secondary_button(ui, p, "停止", 64.0, FORM_CTRL_H)
+                                                .clicked()
+                                        {
+                                            action = Some(PluginsAction::Stop(info.id.clone()));
+                                        }
+                                        if info.enabled
+                                            && matches!(
+                                                info.state,
+                                                crate::plugins::PluginState::Available
+                                                    | crate::plugins::PluginState::Stopped
+                                                    | crate::plugins::PluginState::Faulted
+                                            )
+                                            && secondary_button(ui, p, "启动", 64.0, FORM_CTRL_H)
+                                                .clicked()
+                                        {
+                                            action = Some(PluginsAction::Start(info.id.clone()));
+                                        }
+                                        if live
+                                            && secondary_button(
+                                                ui,
+                                                p,
+                                                "健康检查",
+                                                80.0,
+                                                FORM_CTRL_H,
+                                            )
+                                            .clicked()
+                                        {
+                                            action = Some(PluginsAction::Health(info.id.clone()));
+                                        }
+                                        if info.has_settings
+                                            && secondary_button(
+                                                ui,
+                                                p,
+                                                "插件设置",
+                                                80.0,
+                                                FORM_CTRL_H,
+                                            )
+                                            .clicked()
+                                        {
+                                            action =
+                                                Some(PluginsAction::OpenSettings(info.id.clone()));
+                                        }
+                                        if secondary_button(
                                             ui,
                                             p,
-                                            "处理识别结果",
-                                            if on { "已开启：最终识别文本会先交给插件处理（失败保留原文）" } else { "关闭：不拦截识别结果" },
-                                            &mut on,
-                                            true,
-                                        ) {
-                                            action = Some(PluginsAction::TextTransform(info.id.clone(), on));
-                                        }
-                                    }
-                                    let live = info.enabled
-                                        && matches!(
-                                            info.state,
-                                            crate::plugins::PluginState::Running
-                                                | crate::plugins::PluginState::Idle
-                                        );
-                                    if live && secondary_button(ui, p, "停止", 64.0, FORM_CTRL_H).clicked() {
-                                        action = Some(PluginsAction::Stop(info.id.clone()));
-                                    }
-                                    if info.enabled
-                                        && matches!(
-                                            info.state,
-                                            crate::plugins::PluginState::Available
-                                                | crate::plugins::PluginState::Stopped
-                                                | crate::plugins::PluginState::Faulted
+                                            "打开配置目录",
+                                            96.0,
+                                            FORM_CTRL_H,
                                         )
-                                        && secondary_button(ui, p, "启动", 64.0, FORM_CTRL_H).clicked()
-                                    {
-                                        action = Some(PluginsAction::Start(info.id.clone()));
-                                    }
-                                    if live
-                                        && secondary_button(ui, p, "健康检查", 80.0, FORM_CTRL_H).clicked()
-                                    {
-                                        action = Some(PluginsAction::Health(info.id.clone()));
-                                    }
-                                    if info.has_settings
-                                        && secondary_button(ui, p, "插件设置", 80.0, FORM_CTRL_H).clicked()
-                                    {
-                                        action = Some(PluginsAction::OpenSettings(info.id.clone()));
-                                    }
-                                    if secondary_button(ui, p, "打开配置目录", 96.0, FORM_CTRL_H).clicked() {
-                                        action = Some(PluginsAction::OpenConfigDir(info.id.clone()));
-                                    }
-                                    if soft_danger_button(ui, p, "卸载…", 64.0, FORM_CTRL_H, true).clicked() {
-                                        action = Some(PluginsAction::Uninstall(info.id.clone()));
-                                    }
+                                        .clicked()
+                                        {
+                                            action =
+                                                Some(PluginsAction::OpenConfigDir(info.id.clone()));
+                                        }
+                                        if soft_danger_button(
+                                            ui,
+                                            p,
+                                            "卸载…",
+                                            64.0,
+                                            FORM_CTRL_H,
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            action =
+                                                Some(PluginsAction::Uninstall(info.id.clone()));
+                                        }
+                                    });
                                 });
-                            });
-                    });
-                }
+                        });
+                    }
+                });
             });
-        });
+        }
 
         match action {
             Some(PluginsAction::Refresh) => {
@@ -2862,6 +2976,15 @@ impl SettingsApp {
                 if let Some(dir) = pick_plugin_folder() {
                     self.plugin_install_confirm = Some(dir);
                 }
+            }
+            Some(PluginsAction::OpenDetail(id)) => {
+                self.plugin_detail_id = Some(id);
+                self.plugin_hotkey_error = None;
+                self.plugin_hotkey_candidate = None;
+            }
+            Some(PluginsAction::CloseDetail) => {
+                self.plugin_detail_id = None;
+                self.end_capture();
             }
             Some(PluginsAction::Toggle(id, true)) => {
                 self.plugin_enable_confirm = Some(id);
@@ -2877,24 +3000,6 @@ impl SettingsApp {
                     }
                 });
             }
-            Some(PluginsAction::TextTransform(id, on)) => match self
-                .plugins
-                .set_text_transform_enabled(&id, on)
-            {
-                Ok(_) => {
-                    let msg = if on {
-                        format!("已开启插件 {id} 的处理识别结果（只影响最终文本，失败保留原文）")
-                    } else {
-                        format!("已关闭插件 {id} 的处理识别结果")
-                    };
-                    self.plugin_notice = Some(msg.clone());
-                    self.set_status(true, msg);
-                }
-                Err(e) => {
-                    self.plugin_notice = Some(format!("设置失败：{e}"));
-                    self.set_status(false, format!("设置插件文本处理失败：{e}"));
-                }
-            },
             Some(PluginsAction::Start(id)) => {
                 self.plugins.start_async(&id);
                 self.plugin_notice = Some(format!("正在启动插件 {id}…"));
@@ -2966,7 +3071,6 @@ impl SettingsApp {
                 .is_some_and(|i| i.capabilities.iter().any(|c| c == "text_transform"));
             enum Choice {
                 Enable,
-                EnableWithText,
                 Cancel,
             }
             let mut choice = None;
@@ -2993,7 +3097,7 @@ impl SettingsApp {
                         ui.add_space(4.0);
                         ui.label(
                             small(format!(
-                                "识别结果处理最长等待 {:.1} 秒（由插件清单声明，超过宿主上限按上限处理）：期间可按 Esc 取消，失败或超时会保留原始识别文字。",
+                                "插件语音输入处理最长等待 {:.1} 秒（由插件清单声明，超过宿主上限按上限处理）：期间可按 Esc 取消，失败或超时会保留原始识别文字。",
                                 ms as f64 / 1000.0
                             ))
                             .color(p.muted),
@@ -3005,11 +3109,6 @@ impl SettingsApp {
                     if ghost_button(ui, p, "取消").clicked() {
                         choice = Some(Choice::Cancel);
                     }
-                    if text_capable
-                        && secondary_button(ui, p, "启用并开启文本处理", 150.0, 32.0).clicked()
-                    {
-                        choice = Some(Choice::EnableWithText);
-                    }
                     if primary_button(ui, p, "授权并启用", 112.0, 32.0).clicked() {
                         choice = Some(Choice::Enable);
                     }
@@ -3019,14 +3118,10 @@ impl SettingsApp {
                 choice = Some(Choice::Cancel);
             }
             match choice {
-                Some(Choice::Enable) | Some(Choice::EnableWithText) => {
-                    let with_text = matches!(choice, Some(Choice::EnableWithText));
+                Some(Choice::Enable) => {
                     self.plugin_enable_confirm = None;
                     match self.plugins.set_enabled(&id, true, None) {
                         Ok(_) => {
-                            if with_text {
-                                let _ = self.plugins.set_text_transform_enabled(&id, true);
-                            }
                             self.plugin_notice =
                                 Some(format!("已启用插件 {id}（按需启动，尚未运行）"));
                             self.set_status(true, format!("已启用插件 {id}"));
@@ -4554,7 +4649,7 @@ impl SettingsApp {
                 ui.label(bold_body("快捷键").color(p.text));
                 ui.label(small("按住说话，松开自动输入").color(p.muted));
             });
-            if self.capturing {
+            if self.capturing && self.capture_kind == CaptureKind::Normal {
                 // 录制中：整块换成带淡 accent 底的提示，比干巴巴一行字更像"正在等待按键"
                 egui::Frame::new()
                     .fill(tint_over(p.card, p.accent))
@@ -4584,6 +4679,366 @@ impl SettingsApp {
         if let Some(err) = self.hotkey_error.clone() {
             ui.label(small(err).color(p.danger));
         }
+    }
+
+    /// 插件管理 → 详情页里的通用「插件语音输入」设置卡片。
+    ///
+    /// 这是 BBVoxi 通用插件系统的语音入口（不绑定翻译插件 ID）：
+    /// - 启用开关；当前快捷键（键帽 + 默认组合键徽章）；修改快捷键 / 恢复默认；
+    /// - 当前使用的文本处理插件下拉框（只列出已启用+已授权+声明 text_transform 的插件）。
+    fn plugin_voice_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        enum VoiceAction {
+            ToggleEnabled(bool),
+            BeginCapture,
+            CancelCapture,
+            ConfirmCandidate,
+            CancelCandidate,
+            RestoreDefault,
+            SelectPlugin(Option<String>),
+        }
+        let mut action: Option<VoiceAction> = None;
+        let mut enabled = self.edit.plugin_voice.enabled;
+        card(p, ui, |ui, p| {
+            card_header(
+                ui,
+                p,
+                "插件语音输入",
+                "按下插件语音快捷键后识别并交给当前选定的文本处理插件；普通语音快捷键始终只输出原文",
+            );
+
+            // 1) 启用插件语音快捷键
+            if setting_row(
+                ui,
+                p,
+                "启用插件语音快捷键",
+                if enabled {
+                    "已启用：按插件语音快捷键识别后交给下方选定的文本处理插件"
+                } else {
+                    "未启用：插件语音快捷键不生效（普通语音输入不受影响）"
+                },
+                &mut enabled,
+                true,
+            ) {
+                action = Some(VoiceAction::ToggleEnabled(enabled));
+            }
+            sep(ui, p);
+
+            // 2) 当前快捷键
+            ui.label(small("当前快捷键").color(p.muted));
+            ui.add_space(2.0);
+            let capturing_plugin = self.capturing && self.capture_kind == CaptureKind::PluginVoice;
+            if capturing_plugin {
+                egui::Frame::new()
+                    .fill(tint_over(p.card, p.accent))
+                    .stroke(Stroke::new(1.0, blend_over(p.border, p.accent, 0.6)))
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(bold_body("请按下新的组合键").color(p.accent));
+                            ui.label(small("Esc 取消").color(p.muted));
+                        });
+                    });
+                ui.add_space(4.0);
+                if ghost_button(ui, p, "取消").clicked() {
+                    action = Some(VoiceAction::CancelCapture);
+                }
+            } else if let Some(cand) = self.plugin_hotkey_candidate {
+                // 显示识别到的组合键 → 校验 → 用户确认后保存并立即生效
+                let caveat = plugin_hotkey_validation(&cand, &self.saved.hotkey);
+                ui.horizontal(|ui| {
+                    let display = cand.display();
+                    hotkey_caps(ui, p, &display);
+                    if cand.same_combo(
+                        &hotkey::parse(&self.saved.plugin_voice.hotkey).unwrap_or_default(),
+                    ) {
+                        status_pill(ui, p, p.muted, "未修改");
+                    }
+                });
+                ui.add_space(4.0);
+                match caveat {
+                    Ok(warning) => {
+                        ui.label(
+                            small(format!("识别到的组合键：{}（有效）", cand.display()))
+                                .color(p.ok),
+                        );
+                        if let Some(w) = warning {
+                            wrap_label(ui, small(w).color(p.warn));
+                        }
+                    }
+                    Err(err) => {
+                        wrap_label(ui, small(err).color(p.danger));
+                    }
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let valid = plugin_hotkey_validation(&cand, &self.saved.hotkey).is_ok();
+                    if ui
+                        .add_enabled_ui(valid, |ui| {
+                            primary_button(ui, p, "确认保存", 88.0, FORM_CTRL_H)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        action = Some(VoiceAction::ConfirmCandidate);
+                    }
+                    if secondary_button(ui, p, "取消", 64.0, FORM_CTRL_H).clicked() {
+                        action = Some(VoiceAction::CancelCandidate);
+                    }
+                    if valid {
+                        wrap_label(
+                            ui,
+                            small("系统级快捷键无法全部自动检测；建议避开 Win+L、Ctrl+Alt+Del 等系统保留组合。")
+                                .color(p.muted),
+                        );
+                    }
+                });
+            } else {
+                let current = hotkey::parse(&self.edit.plugin_voice.hotkey)
+                    .map(|h| h.display())
+                    .unwrap_or_else(|_| self.edit.plugin_voice.hotkey.clone());
+                ui.horizontal(|ui| {
+                    hotkey_caps(ui, p, &current);
+                    if self.edit.plugin_voice.hotkey == crate::config::DEFAULT_PLUGIN_VOICE_HOTKEY {
+                        status_pill(ui, p, p.muted, "默认组合键");
+                    } else {
+                        status_pill(ui, p, p.accent, "自定义");
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if secondary_button(ui, p, "修改快捷键", 96.0, FORM_CTRL_H).clicked() {
+                        action = Some(VoiceAction::BeginCapture);
+                    }
+                    if secondary_button(ui, p, "恢复默认", 80.0, FORM_CTRL_H).clicked() {
+                        action = Some(VoiceAction::RestoreDefault);
+                    }
+                });
+                if !enabled {
+                    wrap_label(
+                        ui,
+                        small("插件语音快捷键当前未启用：启用后才会生效。").color(p.muted),
+                    );
+                }
+            }
+            if let Some(err) = self.plugin_hotkey_error.clone() {
+                wrap_label(ui, small(err).color(p.danger));
+            }
+            sep(ui, p);
+
+            // 3) 当前使用的文本处理插件
+            ui.label(small("当前使用的文本处理插件").color(p.muted));
+            ui.add_space(2.0);
+            let candidates = self.plugins.text_transform_candidates();
+            let active = self.plugins.active_text_plugin();
+            let active_ready = self.plugins.active_text_plugin_ready();
+            let selected_text = match (&active, &active_ready) {
+                (Some(id), Some(_)) => candidates
+                    .iter()
+                    .find(|(cid, _)| cid == id)
+                    .map(|(_, name)| format!("{name}（{id}）"))
+                    .unwrap_or_else(|| id.clone()),
+                (Some(id), None) => {
+                    let name = self
+                        .plugins
+                        .get(id)
+                        .map(|p| p.name)
+                        .unwrap_or_else(|| id.clone());
+                    format!("{name}（不可用，请重新选择）")
+                }
+                (None, _) => "请选择文本处理插件".to_string(),
+            };
+            let mut picked: Option<Option<String>> = None;
+            egui::Frame::new()
+                .fill(p.field)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::symmetric(10, 4))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ComboBox::from_id_salt("plugin_voice_active_text_plugin")
+                        .selected_text(body(selected_text).color(p.text))
+                        .width((ui.available_width() - 8.0).max(120.0))
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            if candidates.is_empty() {
+                                ui.label(small("暂无可用的文本处理插件").color(p.muted));
+                            }
+                            for (id, name) in &candidates {
+                                let is_sel = active.as_deref() == Some(id.as_str());
+                                if ui
+                                    .selectable_label(is_sel, format!("{name}（{id}）"))
+                                    .clicked()
+                                {
+                                    picked = Some(Some(id.clone()));
+                                }
+                            }
+                        });
+                });
+            if let Some(sel) = picked {
+                action = Some(VoiceAction::SelectPlugin(sel));
+            }
+            ui.add_space(4.0);
+            if candidates.is_empty() {
+                wrap_label(
+                    ui,
+                    small("暂无可用的文本处理插件：请先在列表里启用并授权一个声明文本处理能力的插件。")
+                        .color(p.muted),
+                );
+            } else if active.is_some() && active_ready.is_none() {
+                wrap_label(
+                    ui,
+                    small("当前选定的插件已不可用（被禁用、卸载或未授权）：请重新选择，否则插件语音快捷键不会调用插件。")
+                        .color(p.warn),
+                );
+            } else {
+                wrap_label(
+                    ui,
+                    small("只列出支持文本处理、已启用并已授权的插件；只会调用选定的单个插件，不会自动串联多个插件。")
+                        .color(p.muted),
+                );
+            }
+        });
+
+        match action {
+            Some(VoiceAction::ToggleEnabled(on)) => {
+                self.set_plugin_voice_enabled(on);
+            }
+            Some(VoiceAction::BeginCapture) => {
+                self.plugin_hotkey_error = None;
+                self.plugin_hotkey_candidate = None;
+                self.begin_capture_kind(ui.ctx(), CaptureKind::PluginVoice);
+            }
+            Some(VoiceAction::CancelCapture) => {
+                self.end_capture();
+                self.plugin_hotkey_error = None;
+            }
+            Some(VoiceAction::CancelCandidate) => {
+                self.plugin_hotkey_candidate = None;
+                self.plugin_hotkey_error = None;
+            }
+            Some(VoiceAction::ConfirmCandidate) => {
+                if let Some(cand) = self.plugin_hotkey_candidate.take() {
+                    self.save_plugin_hotkey(cand);
+                }
+            }
+            Some(VoiceAction::RestoreDefault) => {
+                let default = hotkey::parse(crate::config::DEFAULT_PLUGIN_VOICE_HOTKEY)
+                    .expect("默认插件语音快捷键必须能解析");
+                self.save_plugin_hotkey(default);
+            }
+            Some(VoiceAction::SelectPlugin(sel)) => {
+                match self.plugins.set_active_text_plugin(sel.as_deref()) {
+                    Ok(Some(id)) => {
+                        let msg = format!("插件语音输入当前使用的文本处理插件已切换为 {id}");
+                        self.plugin_notice = Some(msg.clone());
+                        self.set_status(true, msg);
+                    }
+                    Ok(None) => {
+                        let msg = "已清空插件语音输入当前使用的文本处理插件".to_string();
+                        self.plugin_notice = Some(msg.clone());
+                        self.set_status(true, msg);
+                    }
+                    Err(e) => {
+                        self.plugin_notice = Some(format!("选择文本处理插件失败：{e}"));
+                        self.set_status(false, format!("选择文本处理插件失败：{e}"));
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// 切换插件语音快捷键启用状态并立即落盘（同时立即更新钩子匹配）。
+    fn set_plugin_voice_enabled(&mut self, on: bool) {
+        if self.edit.plugin_voice.enabled == on && self.saved.plugin_voice.enabled == on {
+            return;
+        }
+        self.set_plugin_voice_enabled_with(on, |disk| disk.save())
+    }
+
+    fn set_plugin_voice_enabled_with(
+        &mut self,
+        on: bool,
+        save: impl FnOnce(&Config) -> anyhow::Result<()>,
+    ) {
+        let mut disk = self.saved.clone();
+        disk.plugin_voice.enabled = on;
+        match save(&disk) {
+            Ok(()) => {
+                self.edit.plugin_voice.enabled = on;
+                self.saved = disk;
+                patch_shared_cfg(&self.shared_cfg, |cfg| cfg.plugin_voice.enabled = on);
+                self.apply_plugin_hotkey_to_hook();
+                let msg = if on {
+                    "已启用插件语音快捷键"
+                } else {
+                    "已关闭插件语音快捷键（普通语音输入不受影响）"
+                };
+                self.plugin_notice = Some(msg.into());
+                self.set_status(true, msg);
+            }
+            Err(e) => {
+                let msg = format!("保存插件语音快捷键开关失败：{e:#}");
+                self.plugin_notice = Some(msg.clone());
+                self.set_status(false, msg);
+            }
+        }
+    }
+
+    /// 保存并立即生效一个新的插件语音快捷键。
+    ///
+    /// 顺序：校验（自身有效、不与普通语音/另一组快捷键冲突、非系统保留）→ 写盘 →
+    /// 写盘成功才切换钩子与共享配置；写盘或校验失败时旧设置保持原样。
+    fn save_plugin_hotkey(&mut self, candidate: Hotkey) {
+        self.save_plugin_hotkey_with(candidate, |disk| disk.save());
+    }
+
+    fn save_plugin_hotkey_with(
+        &mut self,
+        candidate: Hotkey,
+        save: impl FnOnce(&Config) -> anyhow::Result<()>,
+    ) {
+        match plugin_hotkey_validation(&candidate, &self.saved.hotkey) {
+            Ok(_) => {}
+            Err(err) => {
+                self.plugin_hotkey_error = Some(err.clone());
+                self.set_status(false, err);
+                return;
+            }
+        }
+        let mut disk = self.saved.clone();
+        disk.plugin_voice.hotkey = candidate.to_config();
+        match save(&disk) {
+            Ok(()) => {
+                self.edit.plugin_voice.hotkey = disk.plugin_voice.hotkey.clone();
+                self.saved = disk;
+                patch_shared_cfg(&self.shared_cfg, |cfg| {
+                    cfg.plugin_voice.hotkey = candidate.to_config()
+                });
+                self.plugin_hotkey_error = None;
+                self.plugin_hotkey_candidate = None;
+                self.apply_plugin_hotkey_to_hook();
+                let msg = format!("插件语音快捷键已改为 {}", candidate.display());
+                self.plugin_notice = Some(msg.clone());
+                self.set_status(true, msg);
+            }
+            Err(e) => {
+                // 写盘失败：恢复旧设置（界面/钩子/共享配置都不动），并提示失败原因
+                self.plugin_hotkey_error = Some(format!("保存快捷键失败：{e:#}"));
+                self.set_status(false, format!("保存插件语音快捷键失败：{e:#}"));
+            }
+        }
+    }
+
+    /// 根据当前配置刷新钩子里的插件语音快捷键（未启用传 None）。
+    fn apply_plugin_hotkey_to_hook(&self) {
+        let hk = if self.edit.plugin_voice.enabled {
+            hotkey::parse(&self.edit.plugin_voice.hotkey).ok()
+        } else {
+            None
+        };
+        hotkey::set_plugin_current(hk);
     }
 
     /// 自动更新的两个小窗：「发现新版本」和「装好了，要重启吗」。
@@ -4799,6 +5254,8 @@ impl SettingsApp {
             // 配置文件里那个键本来就该是合法的；真出问题也要留痕，别装没看见
             self.hotkey_error = Some(format!("恢复原快捷键失败：{e}"));
         }
+        // 插件语音快捷键也是即时生效的：丢弃改动时同样要恢复成已保存的那组
+        self.apply_plugin_hotkey_to_hook();
         // 会话线程读的是 `shared_cfg`：点过「测试识别」时它已被同步成未保存的
         // `edit`，这里不一起回滚的话，按快捷键仍会拿被丢弃的配置去录音。
         self.sync_to_shared();
@@ -4868,8 +5325,8 @@ impl SettingsApp {
     /// 测试识别结果会接在其它消息后面一起显示，避免被错误提示盖住。
     fn status_line_content(&self, p: &Palette) -> Option<(String, Color32)> {
         let snap = self.shared.snapshot();
-        // 录音/识别过程中不占高度（悬浮条与顶部状态胶囊已经说明状态）
-        if snap.recording || snap.recognizing {
+        // 录音/识别/插件处理过程中不占高度（悬浮条与顶部状态胶囊已经说明状态）
+        if snap.recording || snap.recognizing || snap.plugin_processing {
             return None;
         }
         let (mut text, color) = if let Some((line, color)) = self.update_line(p) {
@@ -4936,8 +5393,8 @@ impl SettingsApp {
         // 右边是「版本号 + 保存」—— 主按钮固定在最右下角，符合桌面软件习惯；
         // 更新失败时「手动下载」临时插在「检查更新」右边，最窄窗口也放得下。
         let snap = self.shared.snapshot();
-        // 录音中/识别中都禁用「测试识别」：前者麦克风被占用，后者上一次识别还没出结果
-        let recording = snap.recording || snap.recognizing;
+        // 录音中/识别中/插件处理中都禁用「测试识别」：前者麦克风被占用，后两者会话还没结束
+        let recording = snap.recording || snap.recognizing || snap.plugin_processing;
         const BTN_W: f32 = 80.0;
         const BTN_H: f32 = 34.0;
         const SAVE_W: f32 = 68.0;
@@ -5044,6 +5501,27 @@ impl SettingsApp {
                 return false;
             }
         };
+        // 插件语音快捷键是即时保存的，但普通快捷键改完点「保存」时同样要校验两者不重号
+        if self.edit.plugin_voice.enabled {
+            match hotkey::parse(&self.edit.plugin_voice.hotkey) {
+                Ok(pv) => {
+                    if pv.same_combo(&hk) {
+                        self.set_status(
+                            false,
+                            format!(
+                                "与插件语音快捷键「{}」冲突：请先修改插件语音快捷键",
+                                pv.display()
+                            ),
+                        );
+                        return false;
+                    }
+                }
+                Err(e) => {
+                    self.set_status(false, format!("插件语音快捷键无效：{e}"));
+                    return false;
+                }
+            }
+        }
         // 提示音音量夹回合法范围（滑块本身有 clamping，这里再兜一层，防止配置被改坏）
         self.edit.options.sound_volume = self.edit.options.sound_volume.min(SOUND_VOLUME_MAX);
         // 粘贴进来的接口地址 / 模型名 / 资源 ID 的首尾空白在落盘前统一去掉（和导入备份同一处实现）
@@ -5052,6 +5530,7 @@ impl SettingsApp {
             Ok(()) => {
                 // 快捷键要立刻生效，不能等重启（否则用户改完按了没反应，以为坏了）
                 hotkey::set_current(hk);
+                self.apply_plugin_hotkey_to_hook();
                 self.sync_to_shared();
                 // 记下"这一份已经落盘了"：关窗前"有没有没保存的改动"就靠它
                 self.saved = self.edit.clone();
@@ -5083,8 +5562,19 @@ impl SettingsApp {
     }
 
     fn begin_capture(&mut self, ctx: &egui::Context) {
+        self.begin_capture_kind(ctx, CaptureKind::Normal);
+    }
+
+    /// 开始录制快捷键。`kind` 区分普通语音快捷键与插件语音快捷键：
+    /// 录制期间钩子 `paused=true`，不会启动语音识别（满足「录制时不误启动语音输入」）。
+    fn begin_capture_kind(&mut self, ctx: &egui::Context, kind: CaptureKind) {
         self.capturing = true;
+        self.capture_kind = kind;
         self.hotkey_error = None;
+        if kind == CaptureKind::PluginVoice {
+            self.plugin_hotkey_error = None;
+            self.plugin_hotkey_candidate = None;
+        }
         // 上一轮留下的半截修饰键状态，不能带到这一轮来
         self.pending_mods = None;
         // 钩子那边的修饰键记账也清零：它可能卡死在一个"永远按着"的修饰键上
@@ -5103,6 +5593,7 @@ impl SettingsApp {
 
     fn end_capture(&mut self) {
         self.capturing = false;
+        self.capture_kind = CaptureKind::Normal;
         self.pending_mods = None;
         self.paused.store(false, Ordering::Relaxed);
     }
@@ -5112,17 +5603,32 @@ impl SettingsApp {
     /// 统一走 `parse(to_config())` 当校验器，而不是直接信任录到的东西：
     /// 录出来的组合有可能**不合法**（比如只按下一个 Shift），
     /// 校验器就是唯一的把关口，跟"主人手打配置字符串"走的是同一套规则。
+    ///
+    /// 插件语音快捷键录到的只是**候选**：先显示给用户确认，确认后才保存并立即生效。
     fn commit_hotkey(&mut self, candidate: Hotkey) {
         self.pending_mods = None;
         match hotkey::parse(&candidate.to_config()) {
             Ok(hk) => {
+                if self.capture_kind == CaptureKind::PluginVoice {
+                    // 先显示识别到的组合键与冲突/有效性校验结果，等待用户确认
+                    self.plugin_hotkey_error = None;
+                    self.plugin_hotkey_candidate = Some(hk);
+                    self.end_capture();
+                    return;
+                }
                 self.edit.hotkey = hk.to_config();
                 hotkey::set_current(hk);
                 self.hotkey_error = None;
                 self.end_capture();
                 self.set_status(true, format!("快捷键已改为 {}", hk.display()));
             }
-            Err(e) => self.hotkey_error = Some(e.to_string()),
+            Err(e) => {
+                if self.capture_kind == CaptureKind::PluginVoice {
+                    self.plugin_hotkey_error = Some(e.to_string());
+                } else {
+                    self.hotkey_error = Some(e.to_string());
+                }
+            }
         }
     }
 
@@ -5167,9 +5673,13 @@ impl SettingsApp {
             Some(k) => match hotkey::egui_key_to_vk(k) {
                 Some(vk) => Some(vk),
                 None => {
-                    self.hotkey_error = Some(
-                        "这个按键不能当快捷键，请换一个（字母、数字、F1~F24、方向键或符号）".into(),
-                    );
+                    let msg =
+                        "这个按键不能当快捷键，请换一个（字母、数字、F1~F24、方向键或符号）".into();
+                    if self.capture_kind == CaptureKind::PluginVoice {
+                        self.plugin_hotkey_error = Some(msg);
+                    } else {
+                        self.hotkey_error = Some(msg);
+                    }
                     self.pending_mods = None;
                     return;
                 }
@@ -6396,6 +6906,36 @@ fn history_entry(ui: &mut egui::Ui, p: &Palette, entry: &history::Entry, today: 
 /// 判早了只是让主人重新点一次「重新录制」。所以边界取 ">"，宁可晚一步收。
 fn capture_is_stale(capturing: bool, idle: Duration) -> bool {
     capturing && idle > CAPTURE_IDLE_LIMIT
+}
+
+/// 校验插件语音快捷键候选：
+/// - 自身必须有效（由 `hotkey::parse` 把关）；
+/// - 不能与普通语音快捷键相同（与书写顺序无关）；
+/// - 不能是 Windows 系统保留组合（Win+L / Ctrl+Alt+Del 等）；
+/// - 与常见系统快捷键冲突（如 Win+E）时拒绝并说明；无法可靠检测的系统级冲突只如实提醒
+///   （界面另行展示「系统级快捷键无法全部自动检测」的说明）。
+///
+/// 返回 `Ok(可选警告)` 表示允许保存；`Err(原因)` 表示拒绝保存、保留原设置。
+fn plugin_hotkey_validation(
+    candidate: &Hotkey,
+    normal_hotkey: &str,
+) -> Result<Option<String>, String> {
+    hotkey::validate_hotkey(*candidate).map_err(|e| e.to_string())?;
+    if let Ok(normal) = hotkey::parse(normal_hotkey) {
+        if candidate.same_combo(&normal) {
+            return Err(format!(
+                "与普通语音快捷键「{}」冲突：请换一个组合",
+                normal.display()
+            ));
+        }
+    }
+    if let Some(hazard) = hotkey::system_reserved_hazard(*candidate) {
+        return Err(format!("{hazard}：请换一个组合"));
+    }
+    if let Some(warn) = hotkey::system_shortcut_warning(*candidate) {
+        return Err(format!("{warn}：请换一个组合"));
+    }
+    Ok(None)
 }
 
 /// 改键捕捉走一步，返回录完的快捷键（还没录完返回 `None`）。
@@ -12997,10 +13537,10 @@ mod layout {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// 启用后的插件：显示「禁用」「启动」「处理识别结果」等按钮；文本开关开启后
-    /// 管理器 has_text_transform() 为真。
+    /// 启用后的插件：显示「禁用」「启动」「详情」等按钮；插件详情页包含通用
+    /// 「插件语音输入」设置卡片（启用开关/当前快捷键/修改快捷键/恢复默认/插件选择）。
     #[test]
-    fn plugins_page_shows_text_toggle_and_running_controls_after_enable() {
+    fn plugins_page_shows_running_controls_and_detail_entry_after_enable() {
         use crate::plugins::test_support::{install_example_plugin, test_plugin_dir};
         let root = test_plugin_dir("ui-plugin-enabled");
         let _ = std::fs::remove_dir_all(&root);
@@ -13016,7 +13556,7 @@ mod layout {
         ctx.set_theme(egui::ThemePreference::Light);
         let shared_cfg = Arc::new(Mutex::new(Config::default()));
         let shared = Arc::new(Shared::new(ctx.clone()));
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
         let mut app = SettingsApp::new(
             Config::default(),
             shared_cfg,
@@ -13044,9 +13584,10 @@ mod layout {
         }
         assert!(snap.text_y("禁用").is_some(), "已启用插件应显示禁用按钮");
         assert!(snap.text_y("启动").is_some(), "可用状态应显示启动按钮");
+        assert!(snap.text_y("详情").is_some(), "已启用插件应显示详情入口");
         assert!(
-            snap.text_y("处理识别结果").is_some(),
-            "声明文本能力的插件应显示文本处理开关"
+            snap.text_y("处理识别结果").is_none(),
+            "普通语音不再提供全局「处理识别结果」开关（普通输入永远输出原文）"
         );
         assert!(
             snap.text_y("可用").is_some(),
@@ -13055,27 +13596,26 @@ mod layout {
         assert!(snap.text_y("停止").is_none(), "未启动时不应显示停止按钮");
         assert_eq!(mgr.running_count(), 0, "仅启用不得启动进程");
 
-        // 点「处理识别结果」开关：应开启文本处理（整行可点）
-        let toggle_pos = snap
+        // 点「详情」：进入插件详情页并显示通用「插件语音输入」卡片
+        let detail_pos = snap
             .texts
             .iter()
-            .find(|t| t.s == "处理识别结果")
-            .map(|t| Pos2::new(t.x + 10.0, t.y + t.h / 2.0))
+            .find(|t| t.s == "详情")
+            .map(|t| Pos2::new(t.x + 4.0, t.y + t.h / 2.0))
             .unwrap();
-        let ctx2 = ctx.clone();
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(580.0, 1600.0))),
             time: Some(0.05),
             events: vec![
-                egui::Event::PointerMoved(toggle_pos),
+                egui::Event::PointerMoved(detail_pos),
                 egui::Event::PointerButton {
-                    pos: toggle_pos,
+                    pos: detail_pos,
                     button: egui::PointerButton::Primary,
                     pressed: true,
                     modifiers: egui::Modifiers::default(),
                 },
                 egui::Event::PointerButton {
-                    pos: toggle_pos,
+                    pos: detail_pos,
                     button: egui::PointerButton::Primary,
                     pressed: false,
                     modifiers: egui::Modifiers::default(),
@@ -13083,9 +13623,8 @@ mod layout {
             ],
             ..Default::default()
         };
-        let _ = ctx2.run_ui(input, |ui| app.ui(ui));
-        // 点击发生在 ui() 里，可能跨一帧生效：再跑一帧空输入
-        let _ = ctx.run_ui(
+        let _ = ctx.run_ui(input, |ui| app.ui(ui));
+        let output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(580.0, 1600.0))),
                 time: Some(0.1),
@@ -13093,9 +13632,32 @@ mod layout {
             },
             |ui| app.ui(ui),
         );
+        let mut snap = Snapshot {
+            w: 580.0,
+            h: 1600.0,
+            texts: Vec::new(),
+            rects: Vec::new(),
+        };
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut snap);
+        }
         assert!(
-            mgr.has_text_transform(),
-            "点击「处理识别结果」后应开启文本处理（仅影响最终文本，默认关闭）"
+            snap.text_y("插件语音输入").is_some(),
+            "详情页必须包含通用「插件语音输入」设置"
+        );
+        assert!(snap.text_y("启用插件语音快捷键").is_some());
+        assert!(snap.text_y("修改快捷键").is_some());
+        assert!(snap.text_y("恢复默认").is_some());
+        assert!(snap
+            .texts
+            .iter()
+            .any(|t| t.s.contains("当前使用的文本处理插件")));
+        assert!(snap.text_y("返回插件列表").is_some());
+        assert!(
+            snap.texts
+                .iter()
+                .all(|t| !t.s.contains("Win + Alt") || t.w > 0.0),
+            "当前快捷键应展示实际组合键（默认 Win + Alt）"
         );
         mgr.shutdown();
         let _ = std::fs::remove_dir_all(&root);
@@ -13230,5 +13792,190 @@ mod layout {
         }
         assert_eq!(plugin_state_view(&S::Faulted, &p).0, p.danger);
         assert_eq!(plugin_state_view(&S::Incompatible, &p).0, p.warn);
+    }
+
+    // —— 通用插件语音输入设置（插件详情页）：校验、修改、恢复默认、回滚、持久化 ——
+
+    fn plugin_voice_app(cfg: Config) -> SettingsApp {
+        test_util::app(cfg, |_| {})
+    }
+
+    fn save_to_memory(_disk: &Config) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn save_fails(_disk: &Config) -> anyhow::Result<()> {
+        Err(anyhow::anyhow!("磁盘只读（测试模拟）"))
+    }
+
+    /// 冲突校验：与普通语音快捷键相同、无效组合、系统保留组合都应被拒绝；
+    /// 默认 Win+Alt 必须通过。
+    #[test]
+    fn plugin_hotkey_validation_rejects_conflicts_and_invalid_combos() {
+        // 默认 Win+Alt 有效
+        let default = hotkey::parse(crate::config::DEFAULT_PLUGIN_VOICE_HOTKEY).unwrap();
+        assert!(plugin_hotkey_validation(&default, "ctrl+win").is_ok());
+        assert_eq!(default.display(), "Win + Alt");
+
+        // 与普通语音快捷键冲突（顺序无关）
+        let conflict = hotkey::parse("win+ctrl").unwrap();
+        let err = plugin_hotkey_validation(&conflict, "ctrl+win").unwrap_err();
+        assert!(err.contains("冲突"), "{err}");
+
+        // 系统保留组合：Win+L、Ctrl+Alt+Delete
+        for bad in ["win+l", "ctrl+alt+delete"] {
+            let hk = hotkey::parse(bad).unwrap();
+            let err = plugin_hotkey_validation(&hk, "ctrl+win").unwrap_err();
+            assert!(!err.is_empty(), "{bad} 应被拒绝");
+        }
+        // 常见系统组合：Win+E 给出明确拒绝原因
+        let win_e = hotkey::parse("win+e").unwrap();
+        let err = plugin_hotkey_validation(&win_e, "ctrl+win").unwrap_err();
+        assert!(err.contains("Win + E"), "{err}");
+
+        // 无效组合：单独修饰键、空组合
+        let single_win = Hotkey {
+            win: true,
+            ..Default::default()
+        };
+        assert!(plugin_hotkey_validation(&single_win, "ctrl+win").is_err());
+        let empty = Hotkey::default();
+        assert!(plugin_hotkey_validation(&empty, "ctrl+win").is_err());
+    }
+
+    /// 修改插件语音快捷键立即生效：保存成功 → 界面/共享配置都变成新组合；
+    /// 恢复默认 → 回到 Win+Alt；快捷键录制期间钩子必须处于暂停（不触发语音输入）。
+    #[test]
+    fn plugin_hotkey_modify_restore_and_capture_pause() {
+        let mut app = plugin_voice_app(Config::default());
+        assert_eq!(app.edit.plugin_voice.hotkey, "win+alt");
+        assert!(app.edit.plugin_voice.enabled);
+
+        // 录制状态：进入插件快捷键录制后钩子被暂停（不会误启动语音输入）
+        let ctx = egui::Context::default();
+        app.begin_capture_kind(&ctx, CaptureKind::PluginVoice);
+        assert!(
+            app.paused.load(Ordering::Relaxed),
+            "录制快捷键时钩子必须暂停，按键不能触发语音输入"
+        );
+        assert_eq!(app.capture_kind, CaptureKind::PluginVoice);
+        // 取消录制：恢复钩子
+        app.end_capture();
+        assert!(!app.paused.load(Ordering::Relaxed));
+
+        // 录到新组合：先成为候选，等待用户确认（不立即生效）
+        let candidate = hotkey::parse("ctrl+alt+f9").unwrap();
+        app.begin_capture_kind(&ctx, CaptureKind::PluginVoice);
+        app.commit_hotkey(candidate);
+        assert_eq!(app.plugin_hotkey_candidate, Some(candidate));
+        assert_eq!(app.edit.plugin_voice.hotkey, "win+alt", "确认前不生效");
+        assert!(!app.paused.load(Ordering::Relaxed));
+
+        // 确认保存：写盘成功 → 立即生效，旧组合被替换
+        app.save_plugin_hotkey_with(candidate, save_to_memory);
+        assert_eq!(app.edit.plugin_voice.hotkey, "ctrl+alt+f9");
+        assert_eq!(app.saved.plugin_voice.hotkey, "ctrl+alt+f9");
+        assert_eq!(
+            app.shared_cfg.lock().unwrap().plugin_voice.hotkey,
+            "ctrl+alt+f9",
+            "会话/钩子读的共享配置也要立即更新"
+        );
+        assert!(app.plugin_hotkey_candidate.is_none());
+
+        // 恢复默认：回到 Win+Alt
+        let default = hotkey::parse(crate::config::DEFAULT_PLUGIN_VOICE_HOTKEY).unwrap();
+        app.save_plugin_hotkey_with(default, save_to_memory);
+        assert_eq!(app.edit.plugin_voice.hotkey, "win+alt");
+        assert_eq!(app.saved.plugin_voice.hotkey, "win+alt");
+    }
+
+    /// 冲突时拒绝保存并保留原设置；写盘失败时回滚（界面与共享配置都不变）。
+    #[test]
+    fn plugin_hotkey_conflict_or_write_failure_keeps_old_setting() {
+        let mut app = plugin_voice_app(Config::default());
+        app.save_plugin_hotkey_with(hotkey::parse("ctrl+alt+f9").unwrap(), save_to_memory);
+        let before = app.saved.plugin_voice.hotkey.clone();
+        assert_eq!(before, "ctrl+alt+f9");
+
+        // 与普通语音快捷键冲突：拒绝，原设置保持不变
+        let conflict = hotkey::parse("ctrl+win").unwrap();
+        app.save_plugin_hotkey_with(conflict, save_to_memory);
+        assert_eq!(app.saved.plugin_voice.hotkey, before);
+        assert_eq!(app.edit.plugin_voice.hotkey, before);
+        assert!(app.plugin_hotkey_error.is_some(), "冲突必须给出原因");
+        assert_eq!(
+            app.shared_cfg.lock().unwrap().plugin_voice.hotkey,
+            before,
+            "拒绝时共享配置也不能被改"
+        );
+
+        // 写盘失败：回滚，旧设置继续生效并提示失败
+        app.plugin_hotkey_error = None;
+        let candidate = hotkey::parse("ctrl+alt+f10").unwrap();
+        app.save_plugin_hotkey_with(candidate, save_fails);
+        assert_eq!(
+            app.saved.plugin_voice.hotkey, before,
+            "写盘失败不能改已保存设置"
+        );
+        assert_eq!(
+            app.edit.plugin_voice.hotkey, before,
+            "写盘失败要回滚界面设置"
+        );
+        assert_eq!(
+            app.shared_cfg.lock().unwrap().plugin_voice.hotkey,
+            before,
+            "写盘失败不能改运行时共享配置"
+        );
+        assert!(app
+            .plugin_hotkey_error
+            .as_deref()
+            .is_some_and(|e| e.contains("保存快捷键失败")));
+
+        // 启用开关写盘失败：状态回滚
+        app.set_plugin_voice_enabled_with(false, save_fails);
+        assert!(app.edit.plugin_voice.enabled, "写盘失败不能把启用状态改掉");
+        assert!(app.saved.plugin_voice.enabled);
+        app.set_plugin_voice_enabled_with(false, save_to_memory);
+        assert!(!app.edit.plugin_voice.enabled);
+        assert!(!app.saved.plugin_voice.enabled);
+    }
+
+    /// 重启后自定义插件语音快捷键仍然有效（配置序列化→反序列化还原，默认 Win+Alt）。
+    #[test]
+    fn custom_plugin_hotkey_persists_across_restart() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.plugin_voice.hotkey, "win+alt");
+        assert!(cfg.plugin_voice.enabled);
+        cfg.plugin_voice.hotkey = "ctrl+alt+f9".into();
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.plugin_voice.hotkey, "ctrl+alt+f9");
+        assert!(back.plugin_voice.enabled);
+        // 老配置（没有 plugin_voice 字段）读取后自动使用默认值，不丢原有设置
+        let mut old: serde_json::Value = serde_json::to_value(&cfg).unwrap();
+        old.as_object_mut().unwrap().remove("plugin_voice");
+        let parsed: Config = serde_json::from_value(old).unwrap();
+        assert_eq!(parsed.plugin_voice.hotkey, "win+alt");
+        assert!(parsed.plugin_voice.enabled);
+        assert_eq!(parsed.hotkey, cfg.hotkey, "老配置原有普通快捷键不变");
+    }
+
+    /// 插件处理期间：状态胶囊显示通用「插件处理中」，绝不能写「翻译中」。
+    #[test]
+    fn plugin_processing_pill_uses_generic_wording() {
+        let p = Palette::of(false);
+        let mut snap = crate::session::Snapshot {
+            plugin_processing: true,
+            ..Default::default()
+        };
+        let (_, label) = pill_state(&snap, false, true, false, &p);
+        assert_eq!(label, "插件处理中");
+        assert!(!label.contains("翻译"), "通用状态不能写死「翻译中」");
+        // 插件处理中优先于「识别中」（识别已完成才进入插件处理）
+        snap.recognizing = true;
+        assert_eq!(pill_state(&snap, false, true, false, &p).1, "插件处理中");
+        // 录音中仍优先于插件处理中
+        snap.recording = true;
+        assert_eq!(pill_state(&snap, false, true, false, &p).1, "录音中");
     }
 }

@@ -50,6 +50,11 @@ impl Hotkey {
 
     pub fn display(&self) -> String {
         let mut parts = Vec::new();
+        // Win + 非 Ctrl 组合（如插件语音默认 Win + Alt）把 Win 排在前面显示，
+        // 与用户看到的默认组合一致；带 Ctrl 的组合仍保持 Ctrl + Win 的原有写法。
+        if self.win && !self.ctrl {
+            parts.push("Win".to_string());
+        }
         if self.ctrl {
             parts.push("Ctrl".to_string());
         }
@@ -59,7 +64,7 @@ impl Hotkey {
         if self.shift {
             parts.push("Shift".to_string());
         }
-        if self.win {
+        if self.win && self.ctrl {
             parts.push("Win".to_string());
         }
         // 纯修饰键组合没有主键：`vk_name(0)` 会拼出一个不存在的 "VK00"，
@@ -73,6 +78,10 @@ impl Hotkey {
     /// 序列化成配置里的字符串，如 "ctrl+shift+f9"
     pub fn to_config(self) -> String {
         let mut parts = Vec::new();
+        // 与 display 同一套顺序，保证 Win+Alt 写回配置仍是默认的 "win+alt"
+        if self.win && !self.ctrl {
+            parts.push("win".to_string());
+        }
         if self.ctrl {
             parts.push("ctrl".to_string());
         }
@@ -82,7 +91,7 @@ impl Hotkey {
         if self.shift {
             parts.push("shift".to_string());
         }
-        if self.win {
+        if self.win && self.ctrl {
             parts.push("win".to_string());
         }
         // 同上：纯修饰键组合不能把那个占位的 0 写进配置，
@@ -92,6 +101,132 @@ impl Hotkey {
         }
         parts.join("+")
     }
+
+    /// 两个组合是否是同一个按键组合（与修饰键书写顺序无关）。
+    pub fn same_combo(&self, other: &Hotkey) -> bool {
+        self.ctrl == other.ctrl
+            && self.alt == other.alt
+            && self.shift == other.shift
+            && self.win == other.win
+            && self.vk == other.vk
+    }
+}
+
+/// Python 式越界保护：纯修饰键组合至少要两个修饰键（与 [`parse`] 一致），
+/// 也用于快捷键设置里的即时校验。返回错误原因或 Ok(())。
+pub fn validate_hotkey(hk: Hotkey) -> Result<()> {
+    let mods = [hk.ctrl, hk.alt, hk.shift, hk.win]
+        .iter()
+        .filter(|on| **on)
+        .count();
+    if hk.is_pure_modifiers() {
+        if mods < 2 {
+            bail!("纯修饰键组合至少要两个修饰键，例如 Ctrl+Win 或 Win+Alt");
+        }
+        return Ok(());
+    }
+    if mods == 0 && !is_function_key(hk.vk) {
+        bail!(
+            "按键「{}」要搭配至少一个修饰键（Ctrl/Alt/Shift/Win）；只有 F1~F24 能单独当快捷键",
+            vk_name(hk.vk)
+        );
+    }
+    Ok(())
+}
+
+/// 解析配置里的普通语音快捷键（保持原有语义，永远只用于普通输入）。
+pub fn parse(text: &str) -> Result<Hotkey> {
+    let mut hk = Hotkey {
+        ctrl: false,
+        alt: false,
+        shift: false,
+        win: false,
+        vk: 0,
+    };
+    let mut key: Option<u32> = None;
+    for raw in text.split('+') {
+        let t = raw.trim().to_lowercase();
+        if t.is_empty() {
+            continue;
+        }
+        match t.as_str() {
+            "ctrl" | "control" => hk.ctrl = true,
+            "alt" => hk.alt = true,
+            "shift" => hk.shift = true,
+            "win" | "super" | "meta" => hk.win = true,
+            _ => {
+                let vk = key_vk(&t)?;
+                if key.replace(vk).is_some() {
+                    bail!("只能指定一个主键：{text}");
+                }
+            }
+        }
+    }
+    hk.vk = key.unwrap_or(0);
+    validate_hotkey(hk)?;
+    Ok(hk)
+}
+
+/// Windows 系统保留/高概率被系统占用的组合（无法穷举，仅给出明确警告，
+/// 不宣称能检测全部系统级冲突）。
+///
+/// 命中的组合不一定完全不可用（例如 Win+Alt+Enter 在部分系统上无动作或打开 Xbox
+/// 录制相关界面），所以这里只返回**警告提示**，是否保存仍由用户确认；
+/// 但系统级「锁定/安全」组合（Win+L、Ctrl+Alt+Del、Alt+Ctrl+Del 等）会被拒绝。
+pub fn system_reserved_hazard(hk: Hotkey) -> Option<&'static str> {
+    let vk = hk.vk;
+    // 明确被 Windows 内核/安全界面接管、无法被全局快捷键可靠拦截的组合
+    if hk.win && hk.ctrl && hk.alt && vk == 0x2E {
+        return Some("Win + Ctrl + Alt + Delete 不属于可用的全局快捷键");
+    }
+    if hk.ctrl && hk.alt && !hk.shift && !hk.win && vk == 0x2E {
+        return Some("Ctrl + Alt + Delete 被 Windows 系统保留，无法注册");
+    }
+    if hk.win && !hk.ctrl && !hk.alt && !hk.shift && vk == 0x4C {
+        return Some("Win + L 被 Windows 锁定屏幕占用，无法作为快捷键");
+    }
+    if hk.ctrl && hk.alt && !hk.shift && hk.win && vk == 0x09 {
+        return Some("Ctrl + Alt + Win + Tab 被系统窗口界面占用");
+    }
+    None
+}
+
+/// 可能与 Windows 系统快捷键冲突的提示（不阻止保存，只如实提醒）。
+/// 系统级冲突无法全部可靠检测（部分组合可在 Windows 设置里被用户改掉或第三方软件占用）。
+pub fn system_shortcut_warning(hk: Hotkey) -> Option<String> {
+    if let Some(h) = system_reserved_hazard(hk) {
+        return Some(h.to_string());
+    }
+    let vk = hk.vk;
+    if hk.win && !hk.ctrl && !hk.shift && hk.alt {
+        // Win + Alt 组合族里有部分被 Xbox Game Bar / 系统占用
+        if vk == 0x0D {
+            return Some("Win + Alt + Enter 可能被 Xbox Game Bar 录制快捷键占用".into());
+        }
+        if vk == 0x47 {
+            return Some("Win + Alt + G 可能被 Xbox Game Bar 录制工具栏占用".into());
+        }
+        if vk == 0x52 {
+            return Some("Win + Alt + R 可能被 Xbox Game Bar 录制控制占用".into());
+        }
+        if vk == 0x42 {
+            return Some("Win + Alt + B 可能被 HDR 开关占用".into());
+        }
+    }
+    if hk.win && !hk.ctrl && !hk.alt && !hk.shift {
+        match vk {
+            0x45 => return Some("Win + E 被资源管理器占用".into()),
+            0x44 => return Some("Win + D 被桌面显示/隐藏占用".into()),
+            0x4C => return Some("Win + L 被锁定屏幕占用".into()),
+            0x09 => return Some("Win + Tab 被任务视图占用".into()),
+            0x53 => return Some("Win + S 被搜索占用".into()),
+            0x49 => return Some("Win + I 被 Windows 设置占用".into()),
+            0x4D => return Some("Win + M 被最小化全部窗口占用".into()),
+            0x52 => return Some("Win + R 被运行框占用".into()),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// 主键总表（唯一事实来源）：egui 按键 → Windows 虚拟键码 → 名字。
@@ -257,67 +392,6 @@ pub fn is_modifier_key(key: egui::Key) -> bool {
     )
 }
 
-/// 解析 "ctrl+1" / "alt+space" / "f9" / "ctrl+shift+f9" / "ctrl+win" / "ctrl+alt+shift+win"
-///
-/// 组合方式**不设白名单**：Ctrl / Alt / Shift / Win 随意搭配（1~4 个都行），
-/// 主键覆盖 [`MAIN_KEYS`] 里的全部按键（字母、数字、F1~F24、方向键、翻页键、
-/// 空格/回车/退格，以及 `;` `[` `-` 这类符号键）。只有两条是硬性安全线：
-///
-/// 1. **单独的普通键不行**（如只写 `a`）：那会把这个键在**所有程序里**都吞掉，
-///    主人以后就再也打不出这个字母了；单独的功能键（`f9`）可以，因为 F 键
-///    平时不参与打字。
-/// 2. **单独一个修饰键也不行**（如只写 `ctrl`）：系统层面区分不出"主人按住
-///    Ctrl 说话"和"主人要用 Ctrl+C"，放开会连带把所有 Ctrl 组合键弄坏。
-pub fn parse(text: &str) -> Result<Hotkey> {
-    let mut hk = Hotkey {
-        ctrl: false,
-        alt: false,
-        shift: false,
-        win: false,
-        vk: 0,
-    };
-    let mut key: Option<u32> = None;
-    for raw in text.split('+') {
-        let t = raw.trim().to_lowercase();
-        if t.is_empty() {
-            continue;
-        }
-        match t.as_str() {
-            "ctrl" | "control" => hk.ctrl = true,
-            "alt" => hk.alt = true,
-            "shift" => hk.shift = true,
-            "win" | "super" | "meta" => hk.win = true,
-            _ => {
-                let vk = key_vk(&t)?;
-                if key.replace(vk).is_some() {
-                    bail!("只能指定一个主键：{text}");
-                }
-            }
-        }
-    }
-    let mods = [hk.ctrl, hk.alt, hk.shift, hk.win]
-        .iter()
-        .filter(|on| **on)
-        .count();
-    match key {
-        Some(vk) => {
-            hk.vk = vk;
-            if mods == 0 && !is_function_key(vk) {
-                bail!(
-                    "按键「{}」要搭配至少一个修饰键（Ctrl/Alt/Shift/Win）；只有 F1~F24 能单独当快捷键",
-                    vk_name(vk)
-                );
-            }
-        }
-        None => {
-            if mods < 2 {
-                bail!("纯修饰键组合至少要两个修饰键，例如 Ctrl+Win");
-            }
-        }
-    }
-    Ok(hk)
-}
-
 fn key_vk(t: &str) -> Result<u32> {
     if let Some((_, vk, _)) = MAIN_KEYS.iter().find(|(_, _, n)| n.eq_ignore_ascii_case(t)) {
         return Ok(*vk);
@@ -368,6 +442,10 @@ struct HookCtx {
     /// 已经作为 Win+X 补发给系统、但物理键还按着的主键码（0 = 没有）；
     /// 自动重复同样吞掉、松手放行以抬起注入的主键↓。
     replayed_vk: AtomicU32,
+    /// 本次按住会话来自哪组快捷键（`MODE_NORMAL` / `MODE_PLUGIN`）
+    armed_mode: AtomicU32,
+    /// 本次按住会话实际命中时用的快捷组合（普通语音或插件语音各自一份）
+    armed_combo: AtomicU32,
 }
 
 static CTX: OnceLock<HookCtx> = OnceLock::new();
@@ -376,6 +454,29 @@ static CTX: OnceLock<HookCtx> = OnceLock::new();
 // 初值与 `Hotkey::default()`（Ctrl+Win，无主键）保持一致。
 static CURRENT_VK: AtomicU32 = AtomicU32::new(0);
 static CURRENT_MODS: AtomicU32 = AtomicU32::new(9); // bit0 Ctrl / bit1 Alt / bit2 Shift / bit3 Win
+
+// 插件语音快捷键（默认 Win + Alt）：与普通语音快捷键彼此独立，未启用时必须不参与匹配。
+static PLUGIN_ENABLED: AtomicBool = AtomicBool::new(true);
+static PLUGIN_VK: AtomicU32 = AtomicU32::new(0);
+static PLUGIN_MODS: AtomicU32 = AtomicU32::new(10); // Win(8) | Alt(2)
+
+const MODE_NORMAL: u32 = 0;
+const MODE_PLUGIN: u32 = 1;
+
+fn mode_from_u32(v: u32) -> VoiceMode {
+    if v == MODE_PLUGIN {
+        VoiceMode::Plugin
+    } else {
+        VoiceMode::Normal
+    }
+}
+
+fn mode_to_u32(m: VoiceMode) -> u32 {
+    match m {
+        VoiceMode::Normal => MODE_NORMAL,
+        VoiceMode::Plugin => MODE_PLUGIN,
+    }
+}
 
 pub fn set_current(hk: Hotkey) {
     CURRENT_VK.store(hk.vk, Ordering::Relaxed);
@@ -393,6 +494,41 @@ pub fn set_current(hk: Hotkey) {
     }
 }
 
+/// 设置/关闭插件语音快捷键（`None` = 未启用，不参与匹配）；立即生效。
+///
+/// 与普通语音快捷键一样：换键时必须清掉正在进行的按住状态并补发 Stop，
+/// 否则旧键的松开事件匹配不上新键，会话停不下来。
+pub fn set_plugin_current(hk: Option<Hotkey>) {
+    match hk {
+        Some(h) => {
+            PLUGIN_ENABLED.store(true, Ordering::Relaxed);
+            PLUGIN_VK.store(h.vk, Ordering::Relaxed);
+            PLUGIN_MODS.store(mods_bits(&h), Ordering::Relaxed);
+        }
+        None => {
+            PLUGIN_ENABLED.store(false, Ordering::Relaxed);
+        }
+    }
+    if let Some(ctx) = CTX.get() {
+        reset_hold(ctx);
+    }
+}
+
+/// 当前生效的插件语音快捷键（未启用时返回 None）。
+pub fn plugin_current() -> Option<Hotkey> {
+    if !PLUGIN_ENABLED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let (ctrl, alt, shift, win) = unpack_mods(PLUGIN_MODS.load(Ordering::Relaxed));
+    Some(Hotkey {
+        ctrl,
+        alt,
+        shift,
+        win,
+        vk: PLUGIN_VK.load(Ordering::Relaxed),
+    })
+}
+
 /// 把「按住说话」的四个记账字段一次清干净；刚才确实在录的话，顺手让会话停下来。
 ///
 /// 为什么清状态**还必须**发 Stop：会话只认"松开快捷键"这一个结束信号，
@@ -407,6 +543,8 @@ fn reset_hold(ctx: &HookCtx) {
     ctx.session_win.store(0, Ordering::Relaxed);
     ctx.replayed_win.store(0, Ordering::Relaxed);
     ctx.replayed_vk.store(0, Ordering::Relaxed);
+    ctx.armed_mode.store(MODE_NORMAL, Ordering::Relaxed);
+    ctx.armed_combo.store(0, Ordering::Relaxed);
     if was_armed {
         // 无界通道、发送不阻塞，在钩子回调里发是安全的（和发 Trigger 同一套规矩）
         let _ = ctx.tx.send(Cmd::Stop);
@@ -480,6 +618,26 @@ fn mods_bits(hk: &Hotkey) -> u32 {
 /// 位解包，返回 (ctrl, alt, shift, win)
 fn unpack_mods(m: u32) -> (bool, bool, bool, bool) {
     (m & 1 != 0, m & 2 != 0, m & 4 != 0, m & 8 != 0)
+}
+
+/// 把一次按住使用的组合打包成 u32（低 4 位修饰键 + 高 28 位主键码）。
+fn pack_hotkey(hk: &Hotkey) -> u32 {
+    (hk.vk << 4) | mods_bits(hk)
+}
+
+/// 还原打包的组合（0 视为「未记录」，返回默认 Ctrl+Win）。
+fn unpack_hotkey(m: u32) -> Hotkey {
+    if m == 0 {
+        return Hotkey::default();
+    }
+    let (ctrl, alt, shift, win) = unpack_mods(m & 0xF);
+    Hotkey {
+        ctrl,
+        alt,
+        shift,
+        win,
+        vk: m >> 4,
+    }
 }
 
 /// 解析配置里的快捷键并立即让正在运行的钩子生效（不必重启）
@@ -618,6 +776,8 @@ pub fn spawn(
             session_win: AtomicU32::new(0),
             replayed_win: AtomicU32::new(0),
             replayed_vk: AtomicU32::new(0),
+            armed_mode: AtomicU32::new(MODE_NORMAL),
+            armed_combo: AtomicU32::new(0),
         })
         .is_err()
     {
@@ -703,7 +863,9 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
     let paused = ctx.paused.load(Ordering::Relaxed);
     let tracked = apply_mods(read_mods(ctx), vk, down);
     let mods = if down && !paused {
-        let hk = current();
+        // 校准：普通语音与插件语音两组组合都参与判定（哪一组被系统实时状态凑齐都算）
+        let normal = current();
+        let plugin = plugin_current();
         let mut physical = apply_mods(query_mods(), vk, down);
         // 被我们接管并吞掉的 Win 不会进入系统的实时按键状态，查询不到；
         // 这时要保留钩子自己的记账，否则「先 Win 后 Ctrl」会被校准坏。
@@ -716,17 +878,8 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         ) {
             physical.win = true;
         }
-        let mut resolved = reconcile_mods(hk, tracked, physical);
-        if prefer_physical_on_modifier_down(
-            hk,
-            tracked,
-            physical,
-            vk,
-            ctx.armed.load(Ordering::Relaxed),
-        ) {
-            resolved = physical;
-        }
-        resolved
+        let armed = ctx.armed.load(Ordering::Relaxed);
+        resolve_mods_for_groups(normal, plugin, tracked, physical, vk, armed)
     } else {
         tracked
     };
@@ -798,13 +951,15 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         let mods = read_mods(ctx);
         let hold = Hold {
             armed: ctx.armed.load(Ordering::Relaxed),
+            armed_mode: mode_from_u32(ctx.armed_mode.load(Ordering::Relaxed)),
+            armed_combo: unpack_hotkey(ctx.armed_combo.load(Ordering::Relaxed)),
             held_vk: ctx.held_vk.load(Ordering::Relaxed),
             pending_win: ctx.pending_win.load(Ordering::Relaxed),
             session_win: ctx.session_win.load(Ordering::Relaxed),
             replayed_win: ctx.replayed_win.load(Ordering::Relaxed),
             replayed_vk: ctx.replayed_vk.load(Ordering::Relaxed),
         };
-        let decision = decide(current(), mods, vk, down, hold);
+        let decision = decide_with(current(), plugin_current(), mods, vk, down, hold);
         // Win+X 的补发按下还在队列里/执行中，物理松开就先到了：不能直接放行（那样系统先
         // 收到抬起、后收到注入的按下，键会卡住），而是吞掉原始松开、把抬起排到同一队列后面。
         let releasing_injected = !down
@@ -812,6 +967,10 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             && (hold.replayed_win == vk || hold.replayed_vk == vk)
             && REPLAY_PENDING.load(Ordering::Acquire);
         ctx.armed.store(decision.armed, Ordering::Relaxed);
+        ctx.armed_mode
+            .store(mode_to_u32(decision.armed_mode), Ordering::Relaxed);
+        ctx.armed_combo
+            .store(pack_hotkey(&decision.armed_combo), Ordering::Relaxed);
         ctx.held_vk.store(decision.held_vk, Ordering::Relaxed);
         ctx.pending_win
             .store(decision.pending_win, Ordering::Relaxed);
@@ -861,7 +1020,12 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                 // 一旦卡住（杀软、磁盘忙），Windows 会悄悄摘掉这个钩子 ——
                 // 表现就是"按键没反应、Win 键突然开始弹开始菜单"，且毫无提示。
                 // 日志由会话线程在收到指令时补记（见 session::worker）。
-                let _ = ctx.tx.send(Cmd::Start);
+                // 会话创建时确定输入模式：普通快捷键只识别、插件快捷键才调用插件。
+                let mode = match decision.start_mode {
+                    VoiceMode::Normal => crate::session::InputMode::Normal,
+                    VoiceMode::Plugin => crate::session::InputMode::Plugin,
+                };
+                let _ = ctx.tx.send(Cmd::Start(mode));
             }
             Some(Trigger::Stop) => {
                 let _ = ctx.tx.send(Cmd::Stop);
@@ -984,8 +1148,9 @@ fn mods_match(hk: Hotkey, mods: Mods) -> bool {
 
 /// 校准修饰键状态：平时信任钩子自己的记录；只有它匹配不上快捷键、而系统实时
 /// 按键状态能匹配上时，才说明钩子漏掉了松手事件（锁屏 / UAC / 别的钩子吞键），
-/// 改用实时状态。这样既修掉「状态卡死后快捷键失灵」，又不会被注入的修饰键
-/// 重置（SendInput 的 KEYUP 会改变系统的实时状态）带偏。
+/// 改用实时状态。现在运行时走 [`resolve_mods_for_groups`]（同时兼顾普通与插件两组），
+/// 这里保留单组版本供单测钉住语义。
+#[cfg(test)]
 fn reconcile_mods(hk: Hotkey, tracked: Mods, physical: Mods) -> Mods {
     if mods_match(hk, tracked) || !mods_match(hk, physical) {
         tracked
@@ -1009,6 +1174,8 @@ fn owns_win_in_system(pending_win: u32, session_win: u32, _replayed_win: u32) ->
 /// 返回 true 的条件故意收得很窄：还没进入按住状态、此刻按下的是非 Win 修饰键、
 /// 钩子记账会凑成整个快捷键、但系统实时状态凑不齐 —— 此时采用系统实时状态。
 /// 按 Win 作为第二个键凑 Ctrl+Win 的情况不走这条路（Win 被我们吞掉，实时查询本来就可能看不到）。
+/// 运行时走 [`resolve_mods_for_groups`]，这里保留供单测。
+#[cfg(test)]
 fn prefer_physical_on_modifier_down(
     hk: Hotkey,
     tracked: Mods,
@@ -1022,6 +1189,39 @@ fn prefer_physical_on_modifier_down(
     mods_match(hk, tracked) && !mods_match(hk, physical)
 }
 
+/// 对照普通语音与插件语音两组组合做实时状态校准：
+///
+/// - 如果钩子记账能匹配任一组、而系统实时状态不能匹配任何一组，说明是钩子漏了松手，
+///   采用系统实时状态；
+/// - 只有在「还没进入按住状态、按下的不是 Win 修饰键、且记账恰好凑满某一组组合」时
+///   才替换，避免把正常按键误判成卡死。
+fn resolve_mods_for_groups(
+    normal: Hotkey,
+    plugin: Option<Hotkey>,
+    tracked: Mods,
+    physical: Mods,
+    vk: u32,
+    armed: bool,
+) -> Mods {
+    let matches_any = |m: Mods| mods_match(normal, m) || plugin.is_some_and(|p| mods_match(p, m));
+    let tracked_ok = matches_any(tracked);
+    let physical_ok = matches_any(physical);
+    // 窄条件：还没进入按住状态、按下的不是 Win 修饰键，而钩子记账凑满某组组合、
+    // 系统实时状态却凑不齐 —— 认为钩子记账卡死，改用实时状态。
+    if tracked_ok
+        && !physical_ok
+        && !armed
+        && classify_modifier(vk).is_some_and(|k| k != ModKind::Win)
+    {
+        return physical;
+    }
+    if !tracked_ok && physical_ok {
+        physical
+    } else {
+        tracked
+    }
+}
+
 /// 当前按住的修饰键
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Mods {
@@ -1029,6 +1229,17 @@ pub struct Mods {
     pub alt: bool,
     pub shift: bool,
     pub win: bool,
+}
+
+/// 一次按住会话的输入模式（会话创建时确定，整场不变）。
+///
+/// `Normal` = 普通语音输入：只做识别、永远输出原文、不调用任何业务插件；
+/// `Plugin` = 插件语音输入：识别完成后交给当前选定的文本处理插件处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VoiceMode {
+    #[default]
+    Normal,
+    Plugin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1046,6 +1257,10 @@ pub enum Trigger {
 pub struct Hold {
     /// 正处于「按住说话」
     pub armed: bool,
+    /// 本次按住来自哪一组快捷键（普通 / 插件）；整场会话不变
+    pub armed_mode: VoiceMode,
+    /// 本次按住实际使用的组合（用于松开判定：松掉组合里要求的修饰键/主键即停止）
+    pub armed_combo: Hotkey,
     /// 触发键的 keydown 被我们吞过（决定它的 keyup 是否也吞）。0 = 没有
     pub held_vk: u32,
     /// 被我们临时接管的 Win 键（0 = 没有）：还欠一次补发，
@@ -1084,11 +1299,17 @@ pub enum Replay {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Decision {
     pub trigger: Option<Trigger>,
+    /// `trigger == Some(Trigger::Start)` 时的输入模式（普通 / 插件）
+    pub start_mode: VoiceMode,
+    /// 处理之后是否处于「按住中」状态
+    pub armed: bool,
+    /// 处理之后本次按住来自哪一组快捷键（整场会话不变）
+    pub armed_mode: VoiceMode,
+    /// 处理之后本次按住使用的组合（松开判定用）
+    pub armed_combo: Hotkey,
     /// 是否吞掉这个按键（命中组合键时吞掉，避免 Ctrl+1 触发浏览器切标签，
     /// 也避免 Ctrl+Win 弹出开始菜单）
     pub swallow: bool,
-    /// 处理之后是否处于「按住中」状态
-    pub armed: bool,
     /// 处理之后触发键是否仍处于「我们吞过它的 keydown」状态（0 = 没有）
     pub held_vk: u32,
     /// 处理之后临时接管的 Win 键（0 = 没有，见 [`Hold::pending_win`]）
@@ -1115,14 +1336,29 @@ fn keep(hold: Hold, swallow: bool, replay: Replay) -> Decision {
 fn after_keyup(after: Hold, swallow: bool, trigger: Option<Trigger>, replay: Replay) -> Decision {
     Decision {
         trigger,
-        swallow,
+        start_mode: after.armed_mode,
         armed: after.armed,
+        armed_mode: after.armed_mode,
+        armed_combo: after.armed_combo,
+        swallow,
         held_vk: after.held_vk,
         pending_win: after.pending_win,
         session_win: after.session_win,
         replayed_win: after.replayed_win,
         replayed_vk: after.replayed_vk,
         replay,
+    }
+}
+
+/// 某个组合是否在本次按键事件上"凑齐"（纯修饰键组合看修饰键是否匹配，否则看主键）。
+fn combo_hits(combo: Hotkey, mods: Mods, vk: u32) -> bool {
+    if !mods_match(combo, mods) {
+        return false;
+    }
+    if combo.is_pure_modifiers() {
+        is_modifier(vk)
+    } else {
+        vk == combo.vk
     }
 }
 
@@ -1148,11 +1384,26 @@ fn after_keyup(after: Hold, swallow: bool, trigger: Option<Trigger>, replay: Rep
 ///
 /// 两条都用注入探针在真机上实测确认过，所以只剩一条路：**按下就接管，事后按主人
 /// 真正的意图补发**（[`Replay`]）——顺序无关，先 Ctrl 后 Win、先 Win 后 Ctrl 都对。
+#[cfg(test)]
 pub fn decide(hk: Hotkey, mods: Mods, vk: u32, down: bool, hold: Hold) -> Decision {
-    let mods_ok = mods_match(hk, mods);
-    // 只需要接管"组合里确实要用 Win"的那种情况；组合里没有 Win 就不碰它
-    let owns_win = hk.win;
+    decide_with(hk, None, mods, vk, down, hold)
+}
+
+/// 同 [`decide`]，但同时监听普通语音组合与（可选的）插件语音组合。
+///
+/// 两组组合各自独立：按哪个组合就用哪种输入模式，整场会话不变；
+/// 插件语音组合未启用时传 `None`，完全不参与匹配。
+pub fn decide_with(
+    hk: Hotkey,
+    plugin_hk: Option<Hotkey>,
+    mods: Mods,
+    vk: u32,
+    down: bool,
+    hold: Hold,
+) -> Decision {
     let is_win = classify_modifier(vk) == Some(ModKind::Win);
+    // 只有启用的组合里带 Win 时才接管 Win 键
+    let owns_win = hk.win || plugin_hk.is_some_and(|p| p.win);
 
     if down {
         // Win+X 已经补发出去、物理 Win 还按着：之后的 Win keydown 只是系统自动重复，
@@ -1165,12 +1416,15 @@ pub fn decide(hk: Hotkey, mods: Mods, vk: u32, down: bool, hold: Hold) -> Decisi
         if vk != 0 && hold.replayed_vk == vk {
             return keep(hold, true, Replay::None);
         }
-        let hit = if hk.is_pure_modifiers() {
-            is_modifier(vk) && mods_ok
+        // 命中哪一组就用哪种模式；若两组同为当前组合（配置异常），普通输入优先。
+        let hit = if combo_hits(hk, mods, vk) {
+            Some((hk, VoiceMode::Normal))
         } else {
-            vk == hk.vk && mods_ok
+            plugin_hk
+                .filter(|p| combo_hits(*p, mods, vk))
+                .map(|p| (p, VoiceMode::Plugin))
         };
-        if hit {
+        if let Some((combo, mode)) = hit {
             // 组合凑齐了：临时接管的那次 Win 就此**收编**进本次按住 ——
             // 它现在是快捷键的一部分，松开时照吞，绝不补发（补发=弹开始菜单）
             let session_win = if hold.pending_win != 0 {
@@ -1179,15 +1433,18 @@ pub fn decide(hk: Hotkey, mods: Mods, vk: u32, down: bool, hold: Hold) -> Decisi
                 hold.session_win
             };
             return Decision {
-                // 长按时系统会重复发 keydown，不能重复触发
+                // 长按时系统会重复发 keydown，不能重复触发；模式在创建会话时确定，整场不变
                 trigger: if hold.armed {
                     None
                 } else {
                     Some(Trigger::Start)
                 },
+                start_mode: if hold.armed { hold.armed_mode } else { mode },
                 swallow: true,
                 armed: true,
-                // 纯修饰键组合（Ctrl+Win）下，两个修饰键都会发长按自动重复：
+                armed_mode: if hold.armed { hold.armed_mode } else { mode },
+                armed_combo: if hold.armed { hold.armed_combo } else { combo },
+                // 纯修饰键组合（Ctrl+Win / Win+Alt）下，两个修饰键都会发长按自动重复：
                 // 记住**最先**吞掉的那个键就行。以前每次重复都把这里改写成当前键，
                 // 另一个键的 keyup 就不再被吞（会漏给外壳）；录音中的重复事件
                 // 必须保持原记录不动。
@@ -1219,7 +1476,7 @@ pub fn decide(hk: Hotkey, mods: Mods, vk: u32, down: bool, hold: Hold) -> Decisi
             if hold.armed || hold.session_win == vk || hold.held_vk == vk {
                 return keep(hold, true, Replay::None);
             }
-            // 第一次按下：先记下来，暂不补发（主人可能正要按 Ctrl）
+            // 第一次按下：先记下来，暂不补发（主人可能正要按 Ctrl/Alt）
             return keep(
                 Hold {
                     pending_win: if hold.pending_win == 0 {
@@ -1283,11 +1540,13 @@ pub fn decide(hk: Hotkey, mods: Mods, vk: u32, down: bool, hold: Hold) -> Decisi
     }
 
     // 松开这个组合的"主键"就结束录音。纯修饰键组合没有主键，
-    // 松掉组合里要求的任一修饰键就等于松开了它
-    let released_main = if hk.is_pure_modifiers() {
-        required_modifier(hk, vk)
+    // 松掉组合里要求的任一修饰键就等于松开了它。
+    // 用本次按住开始时确定的那一组组合来判定（普通 / 插件各自独立，整场不变）。
+    let active = if hold.armed { hold.armed_combo } else { hk };
+    let released_main = if active.is_pure_modifiers() {
+        required_modifier(active, vk)
     } else {
-        vk == hk.vk
+        vk == active.vk
     };
     if released_main {
         after.armed = false;
@@ -1299,7 +1558,7 @@ pub fn decide(hk: Hotkey, mods: Mods, vk: u32, down: bool, hold: Hold) -> Decisi
         );
     }
     // 先松开修饰键（例如先放 Ctrl 再放 1）也要结束录音
-    if hold.armed && required_modifier(hk, vk) {
+    if hold.armed && required_modifier(active, vk) {
         after.armed = false;
         return after_keyup(after, swallow, Some(Trigger::Stop), Replay::None);
     }
@@ -1350,6 +1609,8 @@ mod tests {
             session_win: AtomicU32::new(0x5B),
             replayed_win: AtomicU32::new(0x5B),
             replayed_vk: AtomicU32::new(0x45),
+            armed_mode: AtomicU32::new(MODE_NORMAL),
+            armed_combo: AtomicU32::new(0),
         };
 
         reset_hold(&ctx);
@@ -1385,6 +1646,8 @@ mod tests {
             session_win: AtomicU32::new(0),
             replayed_win: AtomicU32::new(0),
             replayed_vk: AtomicU32::new(0),
+            armed_mode: AtomicU32::new(MODE_NORMAL),
+            armed_combo: AtomicU32::new(0),
         };
 
         reset_hold(&ctx);
@@ -1507,6 +1770,8 @@ mod tests {
         );
         // 写法顺序不影响结果（主人手写配置时可能按任意顺序写）
         assert_eq!(parse("win+ctrl").unwrap().to_config(), "ctrl+win");
+        assert_eq!(parse("win+alt").unwrap().to_config(), "win+alt");
+        assert_eq!(parse("alt+win").unwrap().display(), "Win + Alt");
     }
 
     /// egui 0.35 会为左右 Ctrl / Win 发出按键事件，捕捉时必须把它们
@@ -1644,6 +1909,8 @@ mod tests {
     fn next(d: Decision) -> Hold {
         Hold {
             armed: d.armed,
+            armed_mode: d.armed_mode,
+            armed_combo: d.armed_combo,
             held_vk: d.held_vk,
             pending_win: d.pending_win,
             session_win: d.session_win,
@@ -2210,8 +2477,10 @@ mod tests {
         assert_eq!(apply_mods(CTRL, 0x31, true), CTRL);
     }
 
-    /// 为什么 `set_current` 必须清掉 armed：换键后旧键的 keyup 既不命中新键、
-    /// 也不是修饰键，armed 会永久挂着 —— 会话收不到 Stop，录音停不下来。
+    /// 为什么 `set_current` 必须清掉 armed：换键后旧键的 keyup 可能再也收不到，
+    /// 而 armed 会永久挂着 —— 下一次按新组合不会触发、会话也收不到 Stop。
+    /// 现在 Hold 里记了本次按住实际使用的组合（`armed_combo`），旧键的 keyup 仍能
+    /// 按原组合正常结束本次按住；但改键时清掉 armed 仍必须做（旧键的松手可能永不到来）。
     /// 这里刻意不调用 set_current：它是进程级静态变量，单测里改它会污染并行跑的其他用例。
     #[test]
     fn stale_armed_state_is_why_set_current_resets_it() {
@@ -2219,13 +2488,25 @@ mod tests {
         let start = decide(old, CTRL, 0x31, true, idle());
         assert_eq!(start.trigger, Some(Trigger::Start));
 
-        // 录音途中改成 Ctrl+2，然后松开旧键 1
+        // 录音途中改成 Ctrl+2：松开旧键 1 时仍按原组合结束本次按住（不会留下 ghost 会话）
         let new = parse("ctrl+2").unwrap();
         let stale = decide(new, CTRL, 0x31, false, next(start));
-        assert_eq!(stale.trigger, None, "旧键的 keyup 不会命中新键");
-        assert!(
-            stale.armed,
-            "armed 会一直挂着，这正是 set_current 要清掉它的原因"
+        assert_eq!(
+            stale.trigger,
+            Some(Trigger::Stop),
+            "旧键松手应按原组合结束本次按住"
+        );
+        assert!(!stale.armed, "结束之后 armed 必须清掉");
+
+        // 若不重置（例如旧键松手永远收不到），armed 会一直挂着：新组合按不下去
+        let still_armed = Hold {
+            armed: true,
+            ..idle()
+        };
+        assert_eq!(
+            decide(new, CTRL, 0x32, true, still_armed).trigger,
+            None,
+            "armed 挂着时新组合不会重复触发 —— 这正是改键时要清 armed 的原因"
         );
 
         // armed 被清掉之后，新组合能正常工作
@@ -2345,5 +2626,157 @@ mod tests {
             );
             assert_eq!(step.replay, Replay::None, "这条路径上不该有任何补发");
         }
+    }
+
+    // ——— 插件语音快捷键（通用宿主入口）：双组合匹配、模式固定、冲突校验 ———
+
+    const WIN_ALT: Mods = Mods {
+        ctrl: false,
+        alt: true,
+        shift: false,
+        win: true,
+    };
+
+    /// 普通语音快捷键（Ctrl+Win）始终触发 Normal 模式；插件语音快捷键（Win+Alt）
+    /// 触发 Plugin 模式；两组互不干扰，整场会话不变。
+    #[test]
+    fn plugin_voice_shortcut_selects_plugin_mode_and_normal_stays_normal() {
+        let normal = parse("ctrl+win").unwrap();
+        let plugin = parse("win+alt").unwrap();
+        // 普通语音：Ctrl+Win → Normal
+        let start = decide_with(normal, Some(plugin), CTRL_WIN, 0x5B, true, idle());
+        assert_eq!(start.trigger, Some(Trigger::Start));
+        assert_eq!(start.start_mode, VoiceMode::Normal);
+        assert_eq!(start.armed_mode, VoiceMode::Normal);
+        // 长按重复：不重复触发，模式不变
+        let rep = decide_with(normal, Some(plugin), CTRL_WIN, 0x5B, true, next(start));
+        assert_eq!(rep.trigger, None);
+        assert_eq!(rep.start_mode, VoiceMode::Normal);
+        // 松开 Win → Stop
+        let stop = decide_with(normal, Some(plugin), CTRL, 0x5B, false, next(rep));
+        assert_eq!(stop.trigger, Some(Trigger::Stop));
+        assert!(!stop.armed);
+
+        // 插件语音：先 Win 后 Alt（顺序无关）→ Plugin
+        let win = decide_with(normal, Some(plugin), WIN_ONLY, 0x5B, true, idle());
+        assert_eq!(win.trigger, None, "单独按 Win 不触发（照常接管，等待补发）");
+        assert!(win.swallow);
+        let pstart = decide_with(normal, Some(plugin), WIN_ALT, 0xA4, true, next(win));
+        assert_eq!(pstart.trigger, Some(Trigger::Start));
+        assert_eq!(pstart.start_mode, VoiceMode::Plugin);
+        assert_eq!(pstart.armed_mode, VoiceMode::Plugin);
+        assert!(pstart.session_win == 0x5B, "Win 收编进本次插件语音输入");
+        // 长按重复不重复触发
+        let prep = decide_with(normal, Some(plugin), WIN_ALT, 0xA4, true, next(pstart));
+        assert_eq!(prep.trigger, None);
+        // 先松 Alt → Stop（Win 还按着，记账保留）
+        let pstop = decide_with(normal, Some(plugin), WIN_ONLY, 0xA4, false, next(prep));
+        assert_eq!(pstop.trigger, Some(Trigger::Stop));
+        assert!(!pstop.armed);
+        assert_eq!(pstop.session_win, 0x5B);
+        // 再松 Win：吞掉不补发（不会弹开始菜单）
+        let wup = decide_with(normal, Some(plugin), NONE, 0x5B, false, next(pstop));
+        assert_eq!(wup.trigger, None);
+        assert!(wup.swallow);
+        assert_eq!(wup.replay, Replay::None);
+    }
+
+    /// 插件语音快捷键未启用（None）时不参与匹配；按 Win+Alt 不应触发任何会话。
+    #[test]
+    fn disabled_plugin_shortcut_never_triggers() {
+        let normal = parse("ctrl+win").unwrap();
+        let win = decide_with(normal, None, WIN_ONLY, 0x5B, true, idle());
+        assert_eq!(win.trigger, None);
+        let alt_down = decide_with(normal, None, WIN_ALT, 0xA4, true, next(win));
+        assert_eq!(alt_down.trigger, None, "未启用插件快捷键时不能触发");
+    }
+
+    /// 左右修饰键变体都识别：右 Ctrl/右 Win 组合 Ctrl+Win，右 Win/右 Alt 组合 Win+Alt。
+    #[test]
+    fn left_and_right_modifier_variants_trigger_both_shortcuts() {
+        let normal = parse("ctrl+win").unwrap();
+        let plugin = parse("win+alt").unwrap();
+        // 右 Ctrl（0xA3）+ 右 Win（0x5C）→ 普通
+        let ctrl = decide_with(normal, Some(plugin), CTRL, 0xA3, true, idle());
+        assert_eq!(ctrl.trigger, None);
+        let start = decide_with(normal, Some(plugin), CTRL_WIN, 0x5C, true, next(ctrl));
+        assert_eq!(start.trigger, Some(Trigger::Start));
+        assert_eq!(start.start_mode, VoiceMode::Normal);
+        // 右 Win（0x5C）+ 右 Alt（0xA5）→ 插件
+        let win = decide_with(normal, Some(plugin), WIN_ONLY, 0x5C, true, idle());
+        let start = decide_with(normal, Some(plugin), WIN_ALT, 0xA5, true, next(win));
+        assert_eq!(start.trigger, Some(Trigger::Start));
+        assert_eq!(start.start_mode, VoiceMode::Plugin);
+    }
+
+    /// 冲突校验：与普通语音快捷键冲突（与书写顺序无关）必须被拒绝/判同。
+    #[test]
+    fn shortcut_conflict_and_system_hazards_are_detected() {
+        let normal = parse("ctrl+win").unwrap();
+        let same = parse("win+ctrl").unwrap();
+        assert!(normal.same_combo(&same), "书写顺序不同也是同一个组合");
+        assert!(!normal.same_combo(&parse("win+alt").unwrap()));
+
+        // 系统保留组合：Win+L、Ctrl+Alt+Delete 必须被识别
+        assert!(system_reserved_hazard(parse("win+l").unwrap()).is_some());
+        assert!(system_reserved_hazard(parse("ctrl+alt+delete").unwrap()).is_some());
+        // 常见系统组合给出警告（不静默吞掉）
+        assert!(system_shortcut_warning(parse("win+e").unwrap()).is_some());
+        assert!(system_shortcut_warning(parse("win+alt+r").unwrap()).is_some());
+
+        // 单独修饰键/无修饰键普通键：无效组合
+        assert!(parse("win").is_err());
+        assert!(parse("a").is_err());
+        assert!(parse("win+alt").is_ok());
+        // 空快捷键无效
+        assert!(parse("").is_err());
+    }
+
+    /// 修改插件语音快捷键后立即生效：新组合成为当前生效快捷键；
+    /// 旧组合不再匹配插件快捷键（从生效快捷键中被替换掉）。
+    #[test]
+    fn changing_plugin_shortcut_takes_effect_and_old_one_stops_matching() {
+        let before = plugin_current();
+        let new = parse("ctrl+alt+f9").unwrap();
+        set_plugin_current(Some(new));
+        let current = plugin_current().expect("启用插件快捷键后应有生效组合");
+        assert_eq!(current, new);
+        assert!(!current.same_combo(&parse("win+alt").unwrap()));
+        // 新组合命中 Plugin 模式，旧组合（Win+Alt）不再命中
+        let normal = parse("ctrl+win").unwrap();
+        let win = decide_with(normal, Some(current), WIN_ONLY, 0x5B, true, idle());
+        let alt_down = decide_with(normal, Some(current), WIN_ALT, 0xA4, true, next(win));
+        assert_eq!(alt_down.trigger, None, "旧组合 Win+Alt 不再触发插件输入");
+        let ctrl = decide_with(
+            normal,
+            Some(current),
+            Mods { ctrl: true, ..NONE },
+            0xA2,
+            true,
+            idle(),
+        );
+        let f9 = decide_with(
+            normal,
+            Some(current),
+            Mods {
+                ctrl: true,
+                alt: true,
+                ..NONE
+            },
+            0x78,
+            true,
+            next(ctrl),
+        );
+        assert_eq!(f9.trigger, Some(Trigger::Start));
+        assert_eq!(
+            f9.start_mode,
+            VoiceMode::Plugin,
+            "新组合应立即触发插件语音输入"
+        );
+        // 关闭插件快捷键：不参与匹配
+        set_plugin_current(None);
+        assert!(plugin_current().is_none());
+        // 恢复现场（避免影响并行/后续测试）
+        set_plugin_current(before);
     }
 }

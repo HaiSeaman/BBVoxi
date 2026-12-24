@@ -242,13 +242,17 @@ fn plugin_perf_probe() {
             }
         );
 
-        // 4) 文本处理耗时（含权限校验与输出校验）
-        mgr.set_text_transform_enabled("bench-plugin-0", true)
-            .unwrap();
+        // 4) 插件语音文本处理耗时（单插件选定后调用，含权限校验与输出校验）
+        mgr.set_active_text_plugin(Some("bench-plugin-0")).unwrap();
         let t = Instant::now();
-        let (out, applied) = mgr.transform_text("hello").expect("文本处理应成功");
-        assert_eq!(out, "HELLO");
-        assert_eq!(applied, vec!["bench-plugin-0".to_string()]);
+        let out = mgr.transform_text_with_active_plugin("hello", None);
+        assert_eq!(
+            out,
+            super::manager::TransformOutcome::Transformed {
+                text: "HELLO".into(),
+                plugins: vec!["bench-plugin-0".to_string()]
+            }
+        );
         println!("PERF text_transform_us={}", t.elapsed().as_micros());
 
         // 5) 空闲 CPU：插件运行且空闲 3 秒期间，主程序与插件进程 CPU 时间增量
