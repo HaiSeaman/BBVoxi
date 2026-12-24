@@ -614,9 +614,9 @@ impl App {
             webdav_sync.clone(),
             plugins.clone(),
         );
-        // 启动事件：只异步派发给「已启用 + 已授权 receive_events + 订阅 app_start」的插件。
-        // 没装/没启用插件时内部快速返回，不创建线程也不启动任何进程。
-        plugins.dispatch_event(plugins::protocol::EVENT_APP_START, serde_json::json!({}));
+        // 启动事件：只通知「已启用 + 已授权 receive_events + 订阅 app_start」且已在运行的插件；
+        // 不会为了发事件而启动任何插件进程（未启用时一次原子读直接返回）。
+        plugins.notify_subscribers(plugins::protocol::EVENT_APP_START, serde_json::json!({}));
 
         // 托盘菜单事件：由托盘库回调线程写队列并立刻叫醒界面（替代主循环 10Hz 空转轮询）
         let menu_ctx = cc.egui_ctx.clone();
@@ -771,7 +771,7 @@ impl App {
     /// 启动新进程），再停掉全部插件进程并唤醒空闲调度线程退出。
     fn shutdown_plugins(&self) {
         self.plugins
-            .dispatch_event_to_running(plugins::protocol::EVENT_APP_EXIT, serde_json::json!({}));
+            .notify_subscribers(plugins::protocol::EVENT_APP_EXIT, serde_json::json!({}));
         self.plugins.shutdown();
     }
 

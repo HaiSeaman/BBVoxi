@@ -951,9 +951,12 @@ async fn run_session(
     let mut text = text;
     if !test {
         if let Some(mgr) = plugins {
+            if !text.is_empty() {
+                // 识别完成事件：只通知「已在运行且订阅了 asr_result」的插件，不启动未运行插件、
+                // 不阻塞语音链路（无启用插件时一次原子读直接返回）。
+                mgr.notify_subscribers(EVENT_ASR_RESULT, serde_json::json!({"text": text}));
+            }
             if mgr.has_text_transform() && !text.is_empty() {
-                // 先异步事件通知（不启动未运行插件，不阻塞语音链路）
-                mgr.dispatch_event_to_running(EVENT_ASR_RESULT, serde_json::json!({"text": text}));
                 match run_text_transform_with_cancel(mgr, &text, rx, shared).await {
                     TextHookOutcome::Transformed {
                         text: transformed,

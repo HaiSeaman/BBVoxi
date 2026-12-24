@@ -548,6 +548,11 @@ pub struct SettingsApp {
     plugin_enable_confirm: Option<String>,
     /// 插件页「安装本地插件」选中的目录（原生文件夹选择器返回后暂存，下一帧确认）
     plugin_install_confirm: Option<std::path::PathBuf>,
+    /// 安装确认框的清单缓存：`(目录, 清单)`，避免确认框停留期间每帧重读磁盘
+    plugin_install_preview: Option<(
+        std::path::PathBuf,
+        Result<crate::plugins::manifest::PluginManifest, String>,
+    )>,
     /// 插件页最近一次操作的结果提示（安装/卸载/刷新等，显示在卡片内）
     plugin_notice: Option<String>,
     /// 输入手机配对码的文本框
@@ -627,6 +632,7 @@ impl SettingsApp {
             plugin_uninstall_confirm: None,
             plugin_enable_confirm: None,
             plugin_install_confirm: None,
+            plugin_install_preview: None,
             plugin_notice: None,
             p2p_code_input: String::new(),
             p2p_error: None,
@@ -1029,6 +1035,7 @@ impl SettingsApp {
         self.plugin_uninstall_confirm = None;
         self.plugin_enable_confirm = None;
         self.plugin_install_confirm = None;
+        self.plugin_install_preview = None;
         self.plugin_notice = None;
     }
 
@@ -2628,6 +2635,11 @@ impl SettingsApp {
             OpenConfigDir(String),
             Health(String),
         }
+        // 回收已自行退出的插件实例（崩溃/被外部结束）并同步空转为「空闲」；
+        // 纯内存状态检查，不启动/不发送任何东西。
+        if self.plugins.reap_exited() {
+            self.shared.repaint();
+        }
         let mut action: Option<PluginsAction> = None;
         let list = self.plugins.list();
         let running = self.plugins.running_count();
@@ -2843,18 +2855,15 @@ impl SettingsApp {
                 self.plugin_enable_confirm = Some(id);
             }
             Some(PluginsAction::Toggle(id, false)) => {
-                match self.plugins.set_enabled(&id, false, None) {
-                    Ok(_) => {
-                        self.plugin_notice = Some(format!(
-                            "已禁用插件 {id}（运行中的进程已停止，用户配置保留）"
-                        ));
-                        self.set_status(true, format!("已禁用插件 {id}"));
+                // 禁用会停掉运行中的进程（可能等几秒）：放后台线程，避免 UI 卡住
+                let off_id = id.clone();
+                self.plugin_notice = Some(format!("正在禁用插件 {id}…"));
+                self.plugins.spawn_op("disable", move |mgr| {
+                    match mgr.set_enabled(&off_id, false, None) {
+                        Ok(_) => format!("已禁用插件 {off_id}（运行中的进程已停止，用户配置保留）"),
+                        Err(e) => format!("禁用失败：{e}"),
                     }
-                    Err(e) => {
-                        self.plugin_notice = Some(format!("禁用失败：{e}"));
-                        self.set_status(false, format!("禁用插件失败：{e}"));
-                    }
-                }
+                });
             }
             Some(PluginsAction::TextTransform(id, on)) => match self
                 .plugins
@@ -2878,26 +2887,26 @@ impl SettingsApp {
                 self.plugins.start_async(&id);
                 self.plugin_notice = Some(format!("正在启动插件 {id}…"));
             }
-            Some(PluginsAction::Stop(id)) => match self.plugins.stop(&id) {
-                Ok(_) => {
-                    self.plugin_notice = Some(format!("已停止插件 {id}（启用状态与配置保留）"));
-                    self.set_status(true, format!("已停止插件 {id}"));
-                }
-                Err(e) => {
-                    self.plugin_notice = Some(format!("停止失败：{e}"));
-                    self.set_status(false, format!("停止插件失败：{e}"));
-                }
-            },
-            Some(PluginsAction::Health(id)) => match self.plugins.health(&id) {
-                Ok(()) => {
-                    self.plugin_notice = Some(format!("插件 {id} 健康检查通过"));
-                    self.set_status(true, format!("插件 {id} 健康检查通过"));
-                }
-                Err(e) => {
-                    self.plugin_notice = Some(format!("插件 {id} 健康检查失败：{e}"));
-                    self.set_status(false, format!("插件 {id} 健康检查失败：{e}"));
-                }
-            },
+            Some(PluginsAction::Stop(id)) => {
+                // 停止可能要等插件退出甚至强杀（最多几秒）：放后台线程，UI 帧不卡
+                let stop_id = id.clone();
+                self.plugin_notice = Some(format!("正在停止插件 {id}…"));
+                self.plugins
+                    .spawn_op("stop", move |mgr| match mgr.stop(&stop_id) {
+                        Ok(_) => format!("已停止插件 {stop_id}（启用状态与配置保留）"),
+                        Err(e) => format!("停止失败：{e}"),
+                    });
+            }
+            Some(PluginsAction::Health(id)) => {
+                // 健康检查含 IPC 等待（最多 2 秒）：放后台线程，避免卡住界面
+                let health_id = id.clone();
+                self.plugin_notice = Some(format!("正在检查插件 {id}…"));
+                self.plugins
+                    .spawn_op("health", move |mgr| match mgr.health(&health_id) {
+                        Ok(()) => format!("插件 {health_id} 健康检查通过"),
+                        Err(e) => format!("插件 {health_id} 健康检查失败：{e}"),
+                    });
+            }
             Some(PluginsAction::OpenConfigDir(id)) => match self.plugins.config_dir_of(&id) {
                 Some(dir) => {
                     if let Err(e) = open_folder(&dir) {
@@ -2910,6 +2919,11 @@ impl SettingsApp {
                 self.plugin_uninstall_confirm = Some((id, false));
             }
             None => {}
+        }
+        // 后台操作（停止/禁用/健康检查）完成后把结果提示取回来显示
+        if let Some(msg) = self.plugins.take_op_notice() {
+            self.set_status(!msg.contains("失败"), &msg);
+            self.plugin_notice = Some(msg);
         }
     }
 
@@ -3057,8 +3071,21 @@ impl SettingsApp {
         }
 
         // 3) 安装本地插件确认框（选择目录后先显示清单摘要再确认）
+        //    清单只读一次：确认框可能停留很多帧，每帧重读磁盘是无意义的文件 I/O。
         if let Some(dir) = self.plugin_install_confirm.clone() {
-            let preview = crate::plugins::manifest::load_manifest(&dir);
+            if self
+                .plugin_install_preview
+                .as_ref()
+                .is_none_or(|(cached, _)| cached != &dir)
+            {
+                let loaded = crate::plugins::manifest::load_manifest(&dir);
+                self.plugin_install_preview = Some((dir.clone(), loaded));
+            }
+            let preview = self
+                .plugin_install_preview
+                .as_ref()
+                .map(|(_, result)| result.clone())
+                .unwrap_or_else(|| Err("无法读取插件清单".into()));
             enum Choice {
                 Install,
                 Cancel,
@@ -3105,6 +3132,7 @@ impl SettingsApp {
             match choice {
                 Some(Choice::Install) => {
                     self.plugin_install_confirm = None;
+                    self.plugin_install_preview = None;
                     match self.plugins.install_from_dir(&dir) {
                         Ok(info) => {
                             let msg = format!(
@@ -3120,7 +3148,10 @@ impl SettingsApp {
                         }
                     }
                 }
-                Some(Choice::Cancel) => self.plugin_install_confirm = None,
+                Some(Choice::Cancel) => {
+                    self.plugin_install_confirm = None;
+                    self.plugin_install_preview = None;
+                }
                 None => {}
             }
         }

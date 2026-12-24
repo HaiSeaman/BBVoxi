@@ -198,6 +198,8 @@ struct Inner {
     op_lock: Mutex<()>,
     /// 运行中插件计数（仅指标用）
     running_count: AtomicU64,
+    /// 后台操作完成后的提示（界面取走即清空）
+    op_notice: Mutex<Option<String>>,
 }
 
 /// 对外的插件管理器句柄，克隆便宜（内部 `Arc`）。
@@ -223,6 +225,7 @@ impl PluginManager {
             shutdown: AtomicBool::new(false),
             op_lock: Mutex::new(()),
             running_count: AtomicU64::new(0),
+            op_notice: Mutex::new(None),
         });
         let mgr = Self { inner };
         mgr.refresh();
@@ -275,6 +278,75 @@ impl PluginManager {
     /// 当前运行中的插件数。
     pub fn running_count(&self) -> u64 {
         self.inner.running_count.load(Ordering::Acquire)
+    }
+
+    /// 在短命后台线程里执行一次可能阻塞的插件操作（停止/健康检查/禁用/卸载），
+    /// 完成后把提示写进 `op_notice`，由插件页每帧取走。UI 线程绝不被卡死插件拖住。
+    pub fn spawn_op(
+        &self,
+        name: &'static str,
+        f: impl FnOnce(&PluginManager) -> String + Send + 'static,
+    ) {
+        let mgr = self.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("bbvoxi-plugin-{name}"))
+            .spawn(move || {
+                let msg = f(&mgr);
+                mgr.set_op_notice(msg);
+            });
+    }
+
+    /// 记一条异步操作完成后的提示（覆盖旧值，界面取走即清空；若外部有新消息顺带唤醒界面）。
+    pub fn set_op_notice(&self, msg: impl Into<String>) {
+        *self
+            .inner
+            .op_notice
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(msg.into());
+    }
+
+    /// 取走后台操作提示（界面插件页每帧调用）。
+    pub fn take_op_notice(&self) -> Option<String> {
+        self.inner
+            .op_notice
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    /// 把已经自行退出的插件实例回收并标记「异常」，返回是否有状态变化
+    /// （无数据时零分配；供插件页低频刷新时调用，不启动任何插件）。
+    pub fn reap_exited(&self) -> bool {
+        let mut entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
+        let mut reclaimed: Vec<Arc<RunningPlugin>> = Vec::new();
+        for entry in entries.iter_mut() {
+            let dead = entry.running.as_ref().is_some_and(|r| !r.is_alive());
+            if dead {
+                if let Some(rp) = entry.running.take() {
+                    let err = rp.last_error();
+                    entry.error = err.or(Some("插件进程已退出或出现异常".into()));
+                    entry.state = PluginState::Faulted;
+                    reclaimed.push(rp);
+                    changed = true;
+                }
+            } else if entry.state == PluginState::Running
+                && entry.running.as_ref().is_some_and(|r| r.in_flight() == 0)
+            {
+                entry.state = PluginState::Idle;
+                changed = true;
+            }
+        }
+        drop(entries);
+        for rp in &reclaimed {
+            rp.stop();
+        }
+        if !reclaimed.is_empty() {
+            self.inner
+                .running_count
+                .fetch_sub(reclaimed.len() as u64, Ordering::AcqRel);
+        }
+        changed
     }
 
     // ——— 发现与注册 ———
@@ -352,13 +424,14 @@ impl PluginManager {
                 to_stop.push(rp);
             }
         }
-        let stopped_count = to_stop.iter().filter(|rp| rp.is_alive()).count() as u64;
+        // 被取走的旧实例都要扣减：即使进程已经先崩了，running_count 里仍记着它
+        // （只有显式停止/回收路径才扣减），所以按 to_stop 数量扣，而不只看 is_alive。
+        let stopped_count = to_stop.len() as u64;
         *entries = next;
         drop(entries);
         for rp in to_stop {
             rp.stop();
         }
-        // 一次性扣减：避免并发刷新时连环 fetch_sub 下溢（MSRV 1.92 没有 try_update，用 fetch_sub + 保护）
         if stopped_count > 0 {
             self.inner
                 .running_count
@@ -670,21 +743,28 @@ impl PluginManager {
         }
     }
 
-    /// 调用结束后同步状态：进程崩溃/退出 → 异常；否则保持运行。
+    /// 该插件当前是否在运行（供测试查询，不启动进程）。
+    #[cfg(test)]
+    pub fn is_running(&self, id: &str) -> bool {
+        self.running(id).is_some()
+    }
+
+    /// 调用结束后同步状态：进程崩溃/退出 → 回收实例、标异常；否则保持运行。
+    ///
+    /// 注意：只有「手里确实握着运行实例且它已死」才标异常。`running` 为 None 时
+    /// （例如调用前就被 stop/disable 了）不再把状态硬改成异常，避免覆盖并发停止的结果。
     fn sync_state_after_call(&self, id: &str) {
         let mut entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = entries.iter_mut().find(|e| e.id == id) else {
             return;
         };
-        let alive = entry.running.as_ref().is_some_and(|r| r.is_alive());
-        if !alive {
+        let dead = entry.running.as_ref().is_some_and(|r| !r.is_alive());
+        if dead {
             if let Some(rp) = entry.running.take() {
                 let err = rp.last_error();
                 rp.stop();
                 self.inner.running_count.fetch_sub(1, Ordering::AcqRel);
                 entry.error = err.or(Some("插件进程已退出或出现异常".into()));
-            }
-            if entry.state != PluginState::Faulted {
                 entry.state = PluginState::Faulted;
             }
         }
@@ -692,48 +772,14 @@ impl PluginManager {
         self.inner.cvar.notify_all();
     }
 
-    /// 向订阅了该事件的插件分发事件通知。
+    /// 向订阅了该事件、已启用并已授权 receive_events 的**正在运行**的插件做纯通知
+    /// （不启动任何新进程、不建线程）。
     ///
-    /// - 只投递给「已启用 + 已授予 receive_events + 订阅了该事件」的插件；
-    /// - 没有匹配插件时直接返回（不进锁、不建线程）；有匹配时建一个短命线程派发，
-    ///   调用线程（语音会话等）绝不被插件启动/发送阻塞。
-    pub fn dispatch_event(&self, event: &str, payload: Value) {
-        if !self.has_enabled() {
-            return;
-        }
-        let targets = {
-            let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
-            entries
-                .iter()
-                .filter(|e| entry_subscribes(e, event))
-                .map(|e| e.id.clone())
-                .collect::<Vec<_>>()
-        };
-        if targets.is_empty() {
-            return;
-        }
-        let mgr = self.clone();
-        let event = event.to_string();
-        let _ = std::thread::Builder::new()
-            .name("bbvoxi-plugin-event".into())
-            .spawn(move || {
-                for id in targets {
-                    let rp = match mgr.ensure_started(&id) {
-                        Ok(rp) => rp,
-                        Err(e) => {
-                            crate::log::log(format!("插件 {id} 事件派发启动失败：{e}"));
-                            continue;
-                        }
-                    };
-                    rp.notify_event(&event, payload.clone());
-                    mgr.mark_running(&id);
-                }
-            });
-    }
-
-    /// 只向**已经在运行中**且订阅了该事件的插件同步发送通知（不启动任何新进程）。
-    /// 用于程序退出这类「不该为了发通知再去拉起插件」的场景。
-    pub fn dispatch_event_to_running(&self, event: &str, payload: Value) {
+    /// 为什么事件通知不按需启动插件：asr_result / app_exit 这类事件频率高，也不该
+    /// 因为「主程序发生了一件事」就把未运行的插件进程拉起来 —— 那是常驻开销，
+    /// 违背「未使用插件不占独立进程」。插件要执行任务应由用户主动开启文本处理
+    /// （transform_text）或在界面点「启动」。无启用插件时一次原子读直接返回。
+    pub fn notify_subscribers(&self, event: &str, payload: Value) {
         if !self.has_enabled() {
             return;
         }
@@ -1548,9 +1594,9 @@ mod tests {
             !mgr.inner.reaper_running.load(Ordering::Acquire),
             "没有运行插件时不应创建空闲调度线程"
         );
-        // 钩子快速路径：无插件时 transform_text / dispatch_event 直接返回、不报错
+        // 钩子快速路径：无插件时 transform_text / notify_subscribers 直接返回、不报错
         assert!(mgr.transform_text("你好").is_none());
-        mgr.dispatch_event("asr_result", json!({"text": "x"}));
+        mgr.notify_subscribers("asr_result", json!({"text": "x"}));
         assert!(!mgr.inner.reaper_running.load(Ordering::Acquire));
     }
 
@@ -1765,35 +1811,32 @@ mod tests {
         // 开启文本处理：没有 read/return 权限被拒绝
         assert!(mgr.set_text_transform_enabled("demo-plugin", true).is_err());
         assert!(!mgr.has_text_transform());
-        // 事件分发：未授予 receive_events → 不启动、不投递
-        mgr.dispatch_event("asr_result", json!({"text": "hi"}));
+        // 事件通知：未授予 receive_events → 不投递、也不会因此启动进程
+        mgr.notify_subscribers("asr_result", json!({"text": "hi"}));
         std::thread::sleep(Duration::from_millis(120));
-        assert_eq!(mgr.running_count(), 0, "没有权限的插件不能被事件启动");
+        assert_eq!(mgr.running_count(), 0, "事件通知绝不能启动插件进程");
         // 文本处理：返回 None，不启动插件
         assert!(mgr.transform_text("你好").is_none());
         assert_eq!(mgr.running_count(), 0);
         mgr.shutdown();
     }
 
-    /// 事件只投递给「已启用 + 已授权 receive_events + 订阅了该事件」的插件。
+    /// 事件只通知「已启用 + 已授权 receive_events + 订阅了该事件 + 正在运行」的插件；
+    /// 绝不因事件启动新进程；取消授权/未订阅/未运行都收不到。
     #[test]
-    fn events_only_go_to_subscribed_and_authorized_plugins() {
+    fn events_only_notify_running_subscribed_and_authorized_plugins() {
         let (mgr, _program, _data) = manager("events");
         install_into(&mgr, "demo-plugin");
         mgr.set_enabled("demo-plugin", true, None).unwrap();
-        // 订阅的事件（最小测试插件清单声明了 asr_result / app_start / user_invoke）
-        mgr.dispatch_event("asr_result", json!({"text": "事件测试"}));
-        // 清单没订阅的事件：不应启动插件
-        mgr.dispatch_event("config_changed", json!({}));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            if mgr.running_count() > 0 {
-                break;
-            }
-            assert!(Instant::now() < deadline, "订阅事件后插件应按需启动");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        std::thread::sleep(Duration::from_millis(100));
+        // 尚未运行：事件通知不应把它启动起来
+        mgr.notify_subscribers("asr_result", json!({"text": "不应启动"}));
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(mgr.running_count(), 0, "事件通知绝不能拉起未运行的插件");
+        // 手动启动后，订阅的事件能收到；清单没订阅的事件收不到
+        mgr.start("demo-plugin").unwrap();
+        mgr.notify_subscribers("asr_result", json!({"text": "事件测试"}));
+        mgr.notify_subscribers("config_changed", json!({}));
+        std::thread::sleep(Duration::from_millis(120));
         let got = mgr
             .invoke(
                 "demo-plugin",
@@ -1805,6 +1848,97 @@ mod tests {
         let events: Vec<String> = serde_json::from_value(got["events"].clone()).unwrap();
         assert!(events.contains(&"asr_result".to_string()), "{events:?}");
         assert!(!events.contains(&"config_changed".to_string()));
+        // 未授权 receive_events（只授 own_config）的插件收不到事件
+        mgr.stop("demo-plugin").unwrap();
+        mgr.set_enabled("demo-plugin", true, Some(vec!["own_config".into()]))
+            .unwrap();
+        mgr.start("demo-plugin").unwrap();
+        mgr.notify_subscribers("asr_result", json!({"text": "不应收到"}));
+        std::thread::sleep(Duration::from_millis(120));
+        let got = mgr
+            .invoke(
+                "demo-plugin",
+                "echo",
+                json!({"mode": "events"}),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        let events: Vec<String> = serde_json::from_value(got["events"].clone()).unwrap();
+        assert!(
+            !events.contains(&"asr_result".to_string()),
+            "未授予 receive_events 的插件不能收到事件：{events:?}"
+        );
+        mgr.shutdown();
+    }
+
+    /// 崩溃/自行退出的插件由 `reap_exited()` 回收：状态变异常、运行数为 0、
+    /// 不自动重启；空闲（无在途任务）的运行插件状态转为「空闲」。
+    #[test]
+    fn reap_exited_reclaims_dead_plugins_and_marks_idle() {
+        let (mgr, _program, _data) = manager("reap");
+        install_into(&mgr, "plugin-a");
+        install_into(&mgr, "plugin-b");
+        mgr.set_enabled("plugin-a", true, None).unwrap();
+        mgr.set_enabled("plugin-b", true, None).unwrap();
+        mgr.start("plugin-a").unwrap();
+        mgr.start("plugin-b").unwrap();
+        assert_eq!(mgr.running_count(), 2);
+        // 没有任何调用前：状态是运行中；空转后 reap 把无在途任务的转成空闲
+        assert_eq!(mgr.get("plugin-a").unwrap().state, PluginState::Running);
+        assert!(mgr.reap_exited());
+        assert_eq!(mgr.get("plugin-a").unwrap().state, PluginState::Idle);
+        // 再次 reap 无变化
+        assert!(!mgr.reap_exited());
+        // 让 plugin-a 崩溃（不经过 invoke 的调用后同步路径，模拟外部崩溃后 UI 刷新发现）
+        let _ = mgr.invoke(
+            "plugin-a",
+            "echo",
+            json!({"mode": "crash"}),
+            Duration::from_secs(2),
+        );
+        // invoke 的 sync_state_after_call 已标异常并回收
+        assert_eq!(mgr.get("plugin-a").unwrap().state, PluginState::Faulted);
+        assert_eq!(mgr.running_count(), 1);
+        assert!(!mgr.is_running("plugin-a"));
+        assert!(mgr.is_running("plugin-b"));
+        // 另一个插件不受影响，仍可正常调用
+        let ok = mgr
+            .invoke(
+                "plugin-b",
+                "echo",
+                json!({"mode": "echo", "value": 1}),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(ok["echo"], 1);
+        mgr.shutdown();
+    }
+
+    /// 后台操作提示：spawn_op 在工作线程执行完成后写入提示，界面 take_op_notice 取走即清。
+    #[test]
+    fn async_op_notice_is_delivered_and_taken_once() {
+        let (mgr, _program, _data) = manager("op-notice");
+        install_into(&mgr, "demo-plugin");
+        mgr.set_enabled("demo-plugin", true, None).unwrap();
+        mgr.start("demo-plugin").unwrap();
+        assert!(mgr.take_op_notice().is_none());
+        mgr.spawn_op("health", |m| match m.health("demo-plugin") {
+            Ok(()) => "健康检查通过".to_string(),
+            Err(e) => format!("健康检查失败：{e}"),
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let msg = loop {
+            if let Some(msg) = mgr.take_op_notice() {
+                break msg;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "后台操作应在限定时间内完成并写入提示"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(msg.contains("健康检查通过"), "{msg}");
+        assert!(mgr.take_op_notice().is_none(), "提示取走即清空");
         mgr.shutdown();
     }
 
