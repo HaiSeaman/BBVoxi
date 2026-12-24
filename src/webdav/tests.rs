@@ -1401,3 +1401,154 @@ fn service_test_connection_updates_snapshot_and_never_leaks_password() {
     );
     service.shutdown();
 }
+
+#[test]
+fn cloud_backup_upload_and_download_roundtrip_without_touching_clipboard() {
+    let server = MockDavServer::start(Some(("alice", "secret")));
+    let url = server.url();
+    // 与主人局域网 Go WebDAV 服务器一致：父目录缺失时 PUT 直接返回 403
+    server.set_put_missing_dir_status(403);
+    let mut client = WebdavClient::new(&url, "alice", "secret", "xime_backup").unwrap();
+    let payload = br#"{"format":"bbvoxi-full-backup"}"#.to_vec();
+    client.upload_backup(&payload).unwrap();
+
+    // 备份写在独立的 bbvoxi/ 目录，不碰剪贴板文件
+    assert_eq!(
+        server.file("/dav/xime_backup/bbvoxi/backup.json").unwrap(),
+        payload
+    );
+    assert!(!server.file_exists(CURRENT_JSON));
+    assert!(!server.file_exists("/dav/xime_backup/clipboard/current.json"));
+    let reqs = server.requests();
+    let steps: Vec<String> = reqs
+        .iter()
+        .map(|r| format!("{} {}", r.method, r.path))
+        .collect();
+    assert_eq!(steps[0], "PUT /dav/xime_backup/bbvoxi/backup.json");
+    assert!(
+        steps.contains(&"MKCOL /dav/xime_backup/bbvoxi".to_string()),
+        "403 后要自动 MKCOL 建目录：{steps:?}"
+    );
+
+    // 重新下载：字节完全一致
+    let mut reader = WebdavClient::new(&url, "alice", "secret", "xime_backup").unwrap();
+    assert_eq!(reader.download_backup().unwrap(), payload);
+
+    // 远端还没有备份：明确提示先备份
+    let mut empty = WebdavClient::new(&url, "alice", "secret", "nobody").unwrap();
+    let err = empty.download_backup().unwrap_err();
+    assert!(err.message.contains("还没有备份"), "{}", err.message);
+
+    // 密码错误：认证失败
+    let mut bad = WebdavClient::new(&url, "alice", "wrong", "xime_backup").unwrap();
+    assert_eq!(bad.download_backup().unwrap_err().kind, DavErrorKind::Auth);
+}
+
+#[test]
+fn service_cloud_backup_and_restore_update_snapshot_and_pending_preview() {
+    let server = MockDavServer::start(Some(("alice", "secret")));
+    let mut cfg = WebdavConfig::default();
+    cfg.server_url = server.url();
+    cfg.username = "alice".into();
+    cfg.password = "secret".into();
+    cfg.remote_path = "xime_backup".into();
+
+    // 服务保持默认关闭：云端备份不依赖剪贴板同步开关
+    let service = WebdavService::new(WebdavConfig::default());
+
+    let mut sample = crate::config::Config::default();
+    sample.qwen.api_key = "sk-backup".into();
+    let history = vec![crate::history::Entry {
+        at: "2026-12-24 12:00:00".into(),
+        ms: 500,
+        text: "你好".into(),
+    }];
+    let perf = serde_json::json!({
+        "version": crate::perf::PERF_FILE_VERSION,
+        "models": [],
+    });
+    let payload = crate::backup::build_full_backup(&sample, &history, perf).unwrap();
+
+    service.backup_to_cloud(cfg.clone(), payload.clone());
+    let snap = wait_snapshot(
+        &service,
+        Duration::from_secs(5),
+        "云端备份完成",
+        |s| s.cloud_op.is_none() && s.cloud_result.is_some(),
+    );
+    let res = snap.cloud_result.clone().unwrap();
+    assert!(res.ok, "{}", res.message);
+    assert!(res.message.contains("已备份到云端"), "{}", res.message);
+    assert_eq!(
+        server.file("/dav/xime_backup/bbvoxi/backup.json").unwrap(),
+        payload
+    );
+    assert!(
+        !format!("{snap:?}").contains("secret"),
+        "快照与结果里绝不能出现密码"
+    );
+
+    // 恢复下载：校验通过后放进 pending_restore，等界面确认
+    service.download_cloud_backup(cfg.clone());
+    let snap = wait_snapshot(
+        &service,
+        Duration::from_secs(5),
+        "云端备份下载完成",
+        |s| s.cloud_op.is_none(),
+    );
+    assert!(
+        snap.cloud_result.is_none(),
+        "下载校验成功交给确认弹窗，不应标成失败：{:?}",
+        snap.cloud_result
+    );
+    let preview = service
+        .take_pending_restore()
+        .expect("应取到待确认的云端备份");
+    assert_eq!(preview.config.qwen.api_key, "sk-backup");
+    assert_eq!(preview.history_count(), 1);
+    assert!(service.take_pending_restore().is_none(), "取走一次后就清空");
+
+    // 密码错误：失败原因写入快照，不产生待确认备份，也不泄露密码
+    let mut bad = cfg.clone();
+    bad.password = "wrong-password-xyz".into();
+    service.download_cloud_backup(bad);
+    let snap = wait_snapshot(
+        &service,
+        Duration::from_secs(5),
+        "云端读取失败结果",
+        |s| s.cloud_op.is_none() && s.cloud_result.is_some(),
+    );
+    let res = snap.cloud_result.clone().unwrap();
+    assert!(!res.ok);
+    assert!(res.message.contains("认证失败"), "{}", res.message);
+    assert!(!format!("{res:?}").contains("wrong-password-xyz"));
+    assert!(service.take_pending_restore().is_none());
+
+    // 远端文件不是合法备份：如实报错，不产生待确认备份
+    server.direct_put_file("/dav/xime_backup/bbvoxi/backup.json", b"not a backup");
+    service.download_cloud_backup(cfg.clone());
+    let snap = wait_snapshot(
+        &service,
+        Duration::from_secs(5),
+        "云端备份内容无效",
+        |s| s.cloud_op.is_none() && s.cloud_result.is_some(),
+    );
+    let res = snap.cloud_result.clone().unwrap();
+    assert!(!res.ok);
+    assert!(res.message.contains("JSON"), "{}", res.message);
+    assert!(service.take_pending_restore().is_none());
+
+    // 待确认的预览可以由窗口收起时清掉
+    server.direct_put_file("/dav/xime_backup/bbvoxi/backup.json", &payload);
+    service.download_cloud_backup(cfg);
+    wait_snapshot(
+        &service,
+        Duration::from_secs(5),
+        "再次下载成功",
+        |s| s.cloud_op.is_none(),
+    );
+    assert!(service.take_pending_restore().is_some());
+    service.clear_pending_restore();
+    assert!(service.take_pending_restore().is_none());
+    service.shutdown();
+}

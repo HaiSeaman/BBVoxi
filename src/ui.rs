@@ -24,7 +24,7 @@ use crate::perf::{self, PriceInput, TimeRange};
 use crate::session::{Cmd, Shared, Snapshot};
 use crate::tag_input::DictionaryTagInput;
 use crate::update::{self, Release};
-use crate::webdav::{WebdavPhase, WebdavService, WebdavSnapshot};
+use crate::webdav::{CloudOp, WebdavPhase, WebdavService, WebdavSnapshot};
 use eframe::egui;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -526,6 +526,8 @@ pub struct SettingsApp {
     hotwords_input: DictionaryTagInput,
     /// 点「导入配置」后读到的备份，等主人在确认弹窗里点确认才覆盖生效
     import_preview: Option<backup::ImportPreview>,
+    /// 点「恢复备份」后从云端下载并校验好的完整备份，等主人在确认弹窗里点确认才覆盖生效
+    cloud_restore_preview: Option<backup::FullBackupPreview>,
     /// 配置里的悬浮条位置被重置/回滚过：通知主程序让悬浮条窗口按新配置重新定位
     overlay_pos_reset: bool,
     /// 设备互联后台服务控制器（只发命令、读快照，网络线程独立）
@@ -599,6 +601,7 @@ impl SettingsApp {
             sensitive_words_input,
             hotwords_input,
             import_preview: None,
+            cloud_restore_preview: None,
             overlay_pos_reset: false,
             clipboard_sync,
             webdav_sync,
@@ -856,6 +859,13 @@ impl SettingsApp {
             .ok();
     }
 
+    /// 界面上是否刚做了必须由主程序下一帧立刻处理的动作（收起窗口、重启退出、
+    /// 通知悬浮条重新定位）。事件驱动重绘后不会再有 10Hz 空转帧替这些动作兜底，
+    /// 主程序要据此马上补一帧跑 logic。
+    pub fn needs_immediate_logic_tick(&self) -> bool {
+        self.hide_requested || self.restart_requested || self.overlay_pos_reset
+    }
+
     /// 到点的状态消息自己退场（见 `Status` 的说明）
     fn expire_status(&mut self, now: Instant) {
         if let Some(s) = &self.status {
@@ -863,6 +873,32 @@ impl SettingsApp {
                 self.status = None;
             }
         }
+    }
+
+    /// 是否正在等后台更新任务回消息（检查中/下载中/重启中）：需要约 100ms 轮询一次。
+    /// 事件驱动重绘后由主程序按它安排下一帧，平时空闲完全不重绘。
+    pub fn update_polling_needed(&self) -> bool {
+        matches!(
+            self.update,
+            UpdateState::Checking
+                | UpdateState::Downloading { .. }
+                | UpdateState::Restarting { .. }
+        )
+    }
+
+    /// 底部状态消息还剩多久自动消失（没有消息或已过期返回 None）。
+    /// 主程序按这个时间点安排一帧重绘，让状态条准点收起，不用空转重绘。
+    pub fn status_remaining(&self) -> Option<Duration> {
+        let s = self.status.as_ref()?;
+        STATUS_TTL
+            .checked_sub(s.shown_at.elapsed())
+            .filter(|d| !d.is_zero())
+    }
+
+    /// 当前页签是否有后台线程持续更新、需要低频刷新界面的实时状态（设备互联页：
+    /// 配对码倒计时、P2P/WebDAV 同步状态、备份/测试连接结果）。
+    pub fn needs_live_refresh(&self) -> bool {
+        self.tab == Tab::P2P
     }
 
     /// 有没有改了还没保存的内容（`main` 在收到关闭请求时问这一句）。
@@ -956,6 +992,9 @@ impl SettingsApp {
     pub fn dismiss_transient_dialogs(&mut self) {
         self.history_clear_confirm = false;
         self.import_preview = None;
+        self.cloud_restore_preview = None;
+        // 窗口收起后还没确认的云端备份预览也一并丢弃，下次打开不会突然弹出旧确认框
+        self.webdav_sync.clear_pending_restore();
         // 关窗确认框和「立刻重启被拦下」的红字也是临时弹窗状态：窗口可能被快捷键
         // 录音/托盘录音直接收起（`Shared::hide_settings`），不清理的话下次打开设置窗
         // 又会冒出上次没来得及回答的旧弹窗/旧提示。
@@ -1025,6 +1064,13 @@ impl SettingsApp {
         self.perf_clear_dialog(ui.ctx(), &p);
         // 导入配置备份的确认框（确认后才覆盖生效）
         self.import_dialog(ui.ctx(), &p);
+        // 云端完整备份后台下载并校验完成：取过来弹确认框（确认前不动本机任何数据）
+        if self.cloud_restore_preview.is_none() {
+            if let Some(preview) = self.webdav_sync.take_pending_restore() {
+                self.cloud_restore_preview = Some(preview);
+            }
+        }
+        self.cloud_restore_dialog(ui.ctx(), &p);
 
         // 底部极窄状态行：只在有错误/提示/保存反馈/更新进度/测试结果时出现，
         // 平时完全不占高度，把空间留给上面的页面（尤其是历史记录列表）。
@@ -1523,6 +1569,167 @@ impl SettingsApp {
         }
     }
 
+    // —— 云端完整备份 / 恢复备份 ——
+
+    /// 点「立即备份」：把已保存的全部设置（含 API Key）+ 历史记录 + 性能统计上传到云端。
+    fn start_cloud_backup(&mut self) {
+        if self.has_unsaved_changes() {
+            self.set_status(
+                false,
+                "有改动还没保存：请先点「保存」或「保存配置」，再立即备份",
+            );
+            return;
+        }
+        if self.saved.webdav.server_url.trim().is_empty() {
+            self.set_status(
+                false,
+                "请先填写 WebDAV 服务器地址并点「保存配置」，再立即备份",
+            );
+            return;
+        }
+        let history = (*self.shared.history().entries()).clone();
+        let perf = match self.shared.perf().export_backup_json() {
+            Ok(v) => v,
+            Err(e) => {
+                self.set_status(false, format!("生成云端备份失败：{e}"));
+                return;
+            }
+        };
+        let payload = match backup::build_full_backup(&self.saved, &history, perf) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.set_status(false, format!("生成云端备份失败：{e:#}"));
+                return;
+            }
+        };
+        self.webdav_sync
+            .backup_to_cloud(self.saved.webdav.clone(), payload);
+    }
+
+    /// 点「恢复备份」：后台下载并校验云端完整备份，回来后弹确认框再覆盖本机数据。
+    fn start_cloud_restore(&mut self) {
+        if self.has_unsaved_changes() {
+            self.set_status(
+                false,
+                "有改动还没保存：请先点「保存」或「保存配置」，再恢复备份",
+            );
+            return;
+        }
+        if self.saved.webdav.server_url.trim().is_empty() {
+            self.set_status(
+                false,
+                "请先填写 WebDAV 服务器地址并点「保存配置」，再恢复备份",
+            );
+            return;
+        }
+        self.webdav_sync
+            .download_cloud_backup(self.saved.webdav.clone());
+    }
+
+    /// 确认恢复云端备份：先把当前配置另存退路，再覆盖配置、历史记录与性能统计并立即生效。
+    ///
+    /// WebDAV 密码不进入备份：服务器与用户名没变时保留本机当前密码（避免恢复后
+    /// 云端同步立刻掉线）；变了就清空，由主人重新填写。
+    fn apply_cloud_restore(
+        &mut self,
+        ctx: &egui::Context,
+        preview: backup::FullBackupPreview,
+    ) -> anyhow::Result<()> {
+        let mut cfg = preview.config;
+        let current = &self.saved.webdav;
+        if cfg.webdav.server_url.trim() == current.server_url.trim()
+            && cfg.webdav.username.trim() == current.username.trim()
+        {
+            cfg.webdav.password = current.password.clone();
+        }
+        self.apply_import(ctx, cfg)?;
+        self.shared
+            .history()
+            .replace_all(preview.history)
+            .map_err(|e| anyhow::anyhow!("配置已恢复，但历史记录恢复失败：{e}"))?;
+        self.shared
+            .perf()
+            .replace_from_backup_json(preview.perf)
+            .map_err(|e| anyhow::anyhow!("配置已恢复，但性能统计恢复失败：{e}"))?;
+        // 性能统计页缓存的单价输入框与麦克风探测结果要按恢复后的数据重新加载
+        self.perf_price_inputs.clear();
+        self.perf_mic_probe = None;
+        self.perf_mic_probed_for = None;
+        self.perf_clear_confirm = None;
+        Ok(())
+    }
+
+    /// 云端完整备份恢复确认框：展示备份摘要，点确认才真正覆盖本机数据
+    fn cloud_restore_dialog(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(preview) = self.cloud_restore_preview.clone() else {
+            return;
+        };
+        enum Choice {
+            Confirm,
+            Cancel,
+        }
+        let mut choice = None;
+        let modal =
+            egui::Modal::new(egui::Id::new("bbvoxi_cloud_restore_confirm")).show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(heading("从云端恢复备份？").color(p.text));
+                ui.add_space(6.0);
+                let keys = if preview.has_any_key() {
+                    "含 API Key"
+                } else {
+                    "没有填 API Key"
+                };
+                ui.label(
+                    body(format!(
+                        "备份时间：{}\n备份来自：v{}\n当前服务商：{}\n个人词典：{} 个词 ｜ 敏感词：{} 个 ｜ {}\n历史记录：{} 条 ｜ 含性能统计",
+                        preview.exported_at,
+                        preview.app_version,
+                        preview.config.provider.label(),
+                        preview.hotword_count(),
+                        preview.sensitive_count(),
+                        keys,
+                        preview.history_count(),
+                    ))
+                    .color(p.text),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    small(
+                        "会覆盖当前全部设置（API Key / 接口地址 / 模型 / 开关 / 快捷键 / 主题等）、历史记录与性能统计并立即生效；当前配置会先另存为 config.before-import.json。备份不含 WebDAV 密码：服务器与用户名没变时保留本机当前密码，否则恢复后需重新填写。",
+                    )
+                    .color(p.muted),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ghost_button(ui, p, "取消").clicked() {
+                        choice = Some(Choice::Cancel);
+                    }
+                    if primary_button(ui, p, "恢复并生效", 112.0, 32.0).clicked() {
+                        choice = Some(Choice::Confirm);
+                    }
+                });
+            });
+        if modal.should_close() && choice.is_none() {
+            choice = Some(Choice::Cancel);
+        }
+        match choice {
+            Some(Choice::Confirm) => {
+                self.cloud_restore_preview = None;
+                match self.apply_cloud_restore(ctx, preview) {
+                    Ok(()) => {
+                        self.shared.repaint();
+                        self.set_status(true, "已从云端恢复备份并立即生效");
+                    }
+                    Err(e) => self.set_status(false, format!("{e:#}")),
+                }
+            }
+            Some(Choice::Cancel) => {
+                self.cloud_restore_preview = None;
+            }
+            None => {}
+        }
+    }
+
     /// 停顿断句：停顿超过多久就认为一句话说完（千问 / 豆包支持，腾讯 Hy-ASR 没有可调开关）。
     ///
     /// 只给安全档位（`SILENCE_CHOICES`）：天然落在千问 [200,6000] 与
@@ -1765,13 +1972,15 @@ impl SettingsApp {
         // 窗口太矮时保底 HISTORY_LIST_MIN_H，页面整体滚动仍能看全。
         let list_h = (ui.available_height() - CARD_BOTTOM_PAD).max(HISTORY_LIST_MIN_H);
         ui.push_id("history_list", |ui| {
+            // 虚拟滚动：只排版/绘制当前可见的几行（500 条历史时省掉屏幕外几百条的排版
+            // 缓存与字形栅格化，外观与滚动范围不变）。行高/间距与 history_entry 固定一致。
+            ui.spacing_mut().item_spacing.y = HISTORY_ROW_GAP;
             egui::ScrollArea::vertical()
                 .max_height(list_h)
                 .auto_shrink([false, false])
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 5.0;
-                    for entry in entries.iter() {
+                .show_rows(ui, HISTORY_ROW_H, entries.len(), |ui, range| {
+                    for entry in &entries[range] {
                         if history_entry(ui, p, entry, &today) {
                             match crate::clipboard::write_text_verified(&entry.text) {
                                 Ok(true) => {
@@ -2797,6 +3006,8 @@ impl SettingsApp {
         enum DavUiAction {
             Test,
             SyncNow,
+            BackupNow,
+            RestoreNow,
             SaveConfig,
         }
         let snap: WebdavSnapshot = self.webdav_sync.snapshot();
@@ -2927,13 +3138,14 @@ impl SettingsApp {
             });
             wrap_label(
                 ui,
-                small("留空为服务器根目录；如填 xime → 远端文件为 dav/xime/clipboard/current.json")
+                small("留空为服务器根目录；如填 xime → 剪贴板为 dav/xime/clipboard/current.json，云端备份为 dav/xime/bbvoxi/backup.json")
                     .color(p.muted),
             );
 
             sep_tight(ui, p);
             let testing = snap.testing;
             let sync_busy = snap.manual_sync_busy || testing;
+            let cloud_busy = snap.cloud_op.is_some();
             let test_label = if testing {
                 "测试中…"
             } else {
@@ -2944,11 +3156,20 @@ impl SettingsApp {
             } else {
                 "立即同步"
             };
+            let backup_label = if snap.cloud_op == Some(CloudOp::Backup) {
+                "备份中…"
+            } else {
+                "立即备份"
+            };
+            let restore_label = if snap.cloud_op == Some(CloudOp::Restore) {
+                "读取中…"
+            } else {
+                "恢复备份"
+            };
+            // 第一行：剪贴板同步操作（测试连接 / 立即同步），两颗等宽铺满内容框
             ui.horizontal(|ui| {
-                // 三颗操作按钮等宽铺满整条内容框（右边缘贴齐卡片内容区右边），
-                // 不再在右侧留一大截空白；窗口变宽变窄都自动三等分。
                 let gap = ui.spacing().item_spacing.x;
-                let btn_w = ((ui.available_width() - gap * 2.0) / 3.0).max(72.0);
+                let btn_w = ((ui.available_width() - gap) / 2.0).max(72.0);
                 if ui
                     .add_enabled_ui(!testing, |ui| {
                         secondary_button(ui, p, test_label, btn_w, FORM_CTRL_H)
@@ -2968,10 +3189,54 @@ impl SettingsApp {
                 {
                     action = Some(DavUiAction::SyncNow);
                 }
+            });
+            ui.add_space(6.0);
+            // 第二行：配置与云端完整备份（立即备份 / 恢复备份 / 保存配置），三颗等宽铺满内容框
+            ui.horizontal(|ui| {
+                let gap = ui.spacing().item_spacing.x;
+                let btn_w = ((ui.available_width() - gap * 2.0) / 3.0).max(84.0);
+                if ui
+                    .add_enabled_ui(!cloud_busy, |ui| {
+                        secondary_button(ui, p, backup_label, btn_w, FORM_CTRL_H)
+                    })
+                    .inner
+                    .on_disabled_hover_text("正在与云端通信，请稍候…")
+                    .clicked()
+                {
+                    action = Some(DavUiAction::BackupNow);
+                }
+                if ui
+                    .add_enabled_ui(!cloud_busy, |ui| {
+                        secondary_button(ui, p, restore_label, btn_w, FORM_CTRL_H)
+                    })
+                    .inner
+                    .on_disabled_hover_text("正在与云端通信，请稍候…")
+                    .clicked()
+                {
+                    action = Some(DavUiAction::RestoreNow);
+                }
                 if primary_button(ui, p, "保存配置", btn_w, FORM_CTRL_H).clicked() {
                     action = Some(DavUiAction::SaveConfig);
                 }
             });
+            if let Some(op) = snap.cloud_op {
+                let busy_text = match op {
+                    CloudOp::Backup => "正在备份到云端…",
+                    CloudOp::Restore => "正在读取云端备份…",
+                };
+                wrap_label(ui, small(busy_text).color(p.accent));
+            }
+            if let Some(res) = &snap.cloud_result {
+                wrap_label(
+                    ui,
+                    bold_small(res.message.clone()).color(if res.ok { p.ok } else { p.danger }),
+                );
+            }
+            wrap_label(
+                ui,
+                small("云端备份：把全部设置（含明文 API Key）、识别历史与性能统计保存到远程目录的 bbvoxi/backup.json（不含本机 WebDAV 密码与局域网配对信息）；点「恢复备份」会用云端备份覆盖本机现有数据。")
+                    .color(p.muted),
+            );
 
             sep(ui, p);
             ui.label(bold_body("同步状态").color(p.text));
@@ -3033,7 +3298,7 @@ impl SettingsApp {
             }
             wrap_label(
                 ui,
-                small("说明：密码用 Windows DPAPI 加密保存在本机，不写入日志、不导出到配置备份；只有勾选「启用 WebDAV 同步」并保存后才会把剪贴板内容上传。")
+                small("说明：密码用 Windows DPAPI 加密保存在本机，不写入日志、不进入配置备份与云端备份；只有勾选「启用 WebDAV 同步」并保存后才会把剪贴板内容上传。")
                     .color(p.muted),
             );
         });
@@ -3056,6 +3321,8 @@ impl SettingsApp {
                     self.webdav_sync.sync_now();
                 }
             }
+            Some(DavUiAction::BackupNow) => self.start_cloud_backup(),
+            Some(DavUiAction::RestoreNow) => self.start_cloud_restore(),
             Some(DavUiAction::SaveConfig) => {
                 self.save();
             }
@@ -5276,6 +5543,13 @@ const CARD_BOTTOM_PAD: f32 = 14.0;
 const CLEAR_BTN_W: f32 = 64.0;
 /// 每条记录里的「复制」按钮宽度
 const COPY_BTN_W: f32 = 48.0;
+/// 历史记录每条固定排版高度（当前字体/边距下实测 42：紧凑单行内容 + Frame 上下内边距；
+/// 布局测试 `history_list_virtualizes_offscreen_rows` 钉住 42+5=47 的行距）。
+/// 虚拟滚动按它计算总高度并只绘制可见的几行，外观与逐条排版完全一致；历史存满 500 条时
+/// 不再为屏幕外的几百条建排版缓存与字形栅格化。
+const HISTORY_ROW_H: f32 = 42.0;
+/// 历史记录行间距（放进 `show_rows` 计算滚动总高时与 `HISTORY_ROW_H` 相加）
+const HISTORY_ROW_GAP: f32 = 5.0;
 
 /// 标题左侧的蓝紫小徽章：圆角方底 + 时钟图标
 fn paint_history_badge(ui: &mut egui::Ui, p: &Palette) {
@@ -7758,6 +8032,8 @@ mod layout {
                 "远程目录",
                 "测试连接",
                 "立即同步",
+                "立即备份",
+                "恢复备份",
                 "保存配置",
                 "同步状态",
                 "连接状态：",
@@ -7770,8 +8046,8 @@ mod layout {
                     "{w} 宽的设备互联页缺少 WebDAV 控件「{label}」"
                 );
             }
-            // 三颗操作按钮（测试连接 / 立即同步 / 保存配置）等宽铺满整条内容框：
-            // 左起贴齐卡片内容区左边、右到卡片内容区右边，行内不再留一大截空白。
+            // 操作按钮分成两行、各自等宽铺满内容框：
+            // 第一行 测试连接 / 立即同步；第二行 立即备份 / 恢复备份 / 保存配置。
             let p = Palette::of(false);
             let card = snap
                 .rects
@@ -7799,7 +8075,7 @@ mod layout {
                     .iter()
                     .filter(|r| {
                         (28.0..=36.0).contains(&r.h)
-                            && r.w > 80.0
+                            && r.w > 60.0
                             && cx >= r.x
                             && cx <= r.x + r.w
                             && cy >= r.y
@@ -7810,16 +8086,18 @@ mod layout {
             };
             let b_test = button_of("测试连接");
             let b_sync = button_of("立即同步");
+            let b_backup = button_of("立即备份");
+            let b_restore = button_of("恢复备份");
             let b_save = button_of("保存配置");
-            let btns = [b_test, b_sync, b_save];
             assert!(
-                btns.iter().all(|b| (b.w - btns[0].w).abs() <= 1.0),
-                "{w} 宽时三个按钮应等宽：{:?}",
-                btns.iter().map(|b| b.w).collect::<Vec<_>>()
+                (b_test.w - b_sync.w).abs() <= 1.0,
+                "{w} 宽时第一行两颗按钮应等宽：{} vs {}",
+                b_test.w,
+                b_sync.w
             );
             assert!(
-                btns.iter().all(|b| (b.y - btns[0].y).abs() <= 1.0),
-                "{w} 宽时三个按钮应在同一行"
+                (b_test.y - b_sync.y).abs() <= 1.0,
+                "{w} 宽时测试连接与立即同步应在同一行"
             );
             assert!(
                 (b_test.x - content_left).abs() <= 1.5,
@@ -7828,10 +8106,40 @@ mod layout {
                 content_left
             );
             assert!(
+                ((b_sync.x + b_sync.w) - content_right).abs() <= 1.5,
+                "{w} 宽时第一行最后一颗按钮右边缘 {:.1} 没贴齐卡片内容区右边 {:.1}",
+                b_sync.x + b_sync.w,
+                content_right
+            );
+            let row2 = [b_backup, b_restore, b_save];
+            assert!(
+                row2.iter().all(|b| (b.w - row2[0].w).abs() <= 1.0),
+                "{w} 宽时第二行三颗按钮应等宽：{:?}",
+                row2.iter().map(|b| b.w).collect::<Vec<_>>()
+            );
+            assert!(
+                row2.iter().all(|b| (b.y - row2[0].y).abs() <= 1.0),
+                "{w} 宽时立即备份、恢复备份、保存配置应在同一行"
+            );
+            assert!(
+                (b_backup.x - content_left).abs() <= 1.5,
+                "{w} 宽时第二行第一颗按钮左边缘 {:.1} 没贴齐卡片内容区左边 {:.1}",
+                b_backup.x,
+                content_left
+            );
+            assert!(
                 ((b_save.x + b_save.w) - content_right).abs() <= 1.5,
-                "{w} 宽时最后一颗按钮右边缘 {:.1} 没贴齐卡片内容区右边 {:.1}",
+                "{w} 宽时保存配置右边缘 {:.1} 没贴齐卡片内容区右边 {:.1}",
                 b_save.x + b_save.w,
                 content_right
+            );
+            assert!(
+                b_backup.x < b_restore.x && b_restore.x < b_save.x,
+                "{w} 宽时立即备份、恢复备份必须依次排在保存配置左边"
+            );
+            assert!(
+                b_backup.y > b_test.y + 10.0,
+                "{w} 宽时备份按钮行应在同步按钮行下方"
             );
             let widest = snap.rects.iter().map(|r| r.w).fold(0.0f32, f32::max);
             assert!(
@@ -7839,6 +8147,113 @@ mod layout {
                 "{w} 宽的 WebDAV 设置把面板撑宽了：{widest}"
             );
         }
+    }
+
+    /// 云端备份/恢复必须要求先保存改动，没填 WebDAV 地址时明确提示；
+    /// 恢复确认框展示备份摘要（历史条数、是否含 API Key 等），确认前不动本机数据。
+    #[test]
+    fn cloud_backup_and_restore_guards_and_confirm_dialog() {
+        // 1) 有未保存改动：立即备份 / 恢复备份都要拦住并提示先保存
+        let mut app = test_util::app(Config::default(), |_| {});
+        app.edit.qwen.api_key = "sk-还没保存".into();
+        app.start_cloud_backup();
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|s| !s.ok && s.text.contains("保存")),
+            "未保存时立即备份应被拦住并提示先保存"
+        );
+        app.status = None;
+        app.start_cloud_restore();
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|s| !s.ok && s.text.contains("保存")),
+            "未保存时恢复备份应被拦住并提示先保存"
+        );
+        assert!(
+            app.webdav_sync.snapshot().cloud_op.is_none(),
+            "被拦住时不能发起后台操作"
+        );
+
+        // 2) 没有未保存改动但没填服务器地址：提示先填地址并保存
+        let mut app = test_util::app(Config::default(), |_| {});
+        app.start_cloud_backup();
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|s| !s.ok && s.text.contains("WebDAV 服务器地址")),
+            "没填服务器地址要明确提示"
+        );
+        app.status = None;
+        app.start_cloud_restore();
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|s| !s.ok && s.text.contains("WebDAV 服务器地址")),
+            "恢复备份同样要求先填服务器地址"
+        );
+        assert!(app.webdav_sync.snapshot().cloud_op.is_none());
+
+        // 3) 恢复确认框：展示备份摘要与覆盖提醒。
+        // 弹窗（Area）第一帧不知道自身尺寸、第二帧才按实际尺寸定位绘制，所以跑两帧。
+        let mut cfg = Config::default();
+        cfg.qwen.api_key = "sk-test".into();
+        let history = vec![crate::history::Entry {
+            at: "2026-12-24 12:00:00".into(),
+            ms: 800,
+            text: "备份里的历史".into(),
+        }];
+        let perf = serde_json::json!({"version": crate::perf::PERF_FILE_VERSION});
+        let bytes = backup::build_full_backup(&cfg, &history, perf).unwrap();
+        let preview = backup::parse_full_backup(&bytes).unwrap();
+        require_cjk_font();
+        let ctx = egui::Context::default();
+        crate::setup_cjk_font(&ctx);
+        setup_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        let mut modal_app = test_util::app(Config::default(), |_| {});
+        modal_app.tab = Tab::P2P;
+        modal_app.cloud_restore_preview = Some(preview.clone());
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(580.0, 1500.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input(), |ui| modal_app.ui(ui));
+        let output = ctx.run_ui(input(), |ui| modal_app.ui(ui));
+        let mut snap = Snapshot {
+            w: 580.0,
+            h: 1500.0,
+            texts: Vec::new(),
+            rects: Vec::new(),
+        };
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut snap);
+        }
+        for text in ["从云端恢复备份？", "恢复并生效", "取消"] {
+            assert!(
+                snap.text_y(text).is_some(),
+                "恢复确认框缺少「{text}」；当前文字：{:?}",
+                snap.texts.iter().map(|t| t.s.as_str()).collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            snap.texts.iter().any(|t| t.s.contains("历史记录：1 条")),
+            "确认框要展示备份里的历史记录条数"
+        );
+        assert!(
+            snap.texts.iter().any(|t| t.s.contains("含 API Key")),
+            "确认框要提醒备份里含 API Key"
+        );
+
+        // 4) 窗口收起时清掉待确认的备份预览
+        let mut app = test_util::app(Config::default(), |_| {});
+        app.cloud_restore_preview = Some(preview);
+        app.dismiss_transient_dialogs();
+        assert!(
+            app.cloud_restore_preview.is_none(),
+            "收起窗口要清掉旧的恢复确认框"
+        );
     }
 
     /// 第二步版面：四页都要有对应的卡片标题，且按「卡片标题 → 卡片内容」从上往下排；
@@ -11572,5 +11987,130 @@ mod layout {
             app.has_unsaved_changes(),
             "只同步给测试识别，不能悄悄把编辑区标成已保存"
         );
+    }
+
+    /// 历史记录虚拟滚动：存满 500 条时只排版/绘制可见的几十条（省掉屏幕外几百条的
+    /// 排版缓存和字形栅格化），但首条位置/行距与逐条排版时一致、最后一条不会被画出。
+    #[test]
+    fn history_list_virtualizes_offscreen_rows() {
+        let snap = probe_tab(
+            Config::default(),
+            580.0,
+            1500.0,
+            |shared| {
+                for i in 0..500u32 {
+                    let text: String = (0..24u32)
+                        .map(|j| char::from_u32(0x4E00 + ((i * 37 + j * 13) % 3000)).unwrap())
+                        .collect();
+                    shared.history().record(
+                        "2026-12-24 12:00:00".into(),
+                        Duration::from_millis(800),
+                        format!("历史条目{i}-{text}"),
+                    );
+                }
+            },
+            Tab::Service,
+        );
+        // 历史记录最新在最前面：最后记入的 499 在第一条，0 在最底下。
+        let row0 = snap
+            .texts
+            .iter()
+            .find(|t| t.s.starts_with("历史条目499-"))
+            .expect("最新一条历史必须画出来");
+        let row1 = snap
+            .texts
+            .iter()
+            .find(|t| t.s.starts_with("历史条目498-"))
+            .expect("第二条历史必须画出来");
+        assert!(
+            ((row1.y - row0.y) - (HISTORY_ROW_H + HISTORY_ROW_GAP)).abs() <= 0.75,
+            "行距必须仍是 {}+{}={}：实际 {}",
+            HISTORY_ROW_H,
+            HISTORY_ROW_GAP,
+            HISTORY_ROW_H + HISTORY_ROW_GAP,
+            row1.y - row0.y
+        );
+        assert!(
+            !snap.texts.iter().any(|t| t.s.starts_with("历史条目0-")),
+            "屏幕外很远的最后一条不应排版绘制（虚拟滚动必须生效）"
+        );
+        let drawn = snap
+            .texts
+            .iter()
+            .filter(|t| t.s.starts_with("历史条目"))
+            .count();
+        assert!(
+            drawn > 0 && drawn < 100,
+            "500 条历史只应绘制可见的几十条，实际画了 {drawn} 条"
+        );
+    }
+
+    /// 事件驱动重绘的调度依据：空闲不申请下一帧；更新中才轮询；状态条按剩余时间收尾；
+    /// 只有设备互联页需要 0.5 秒级实时刷新。
+    #[test]
+    fn repaint_scheduling_helpers_only_ask_when_needed() {
+        let mut app = test_util::app(Config::default(), |_| {});
+        assert!(!app.update_polling_needed(), "空闲时不应要求轮询后台更新");
+        assert!(app.status_remaining().is_none(), "没有状态消息不应安排重绘");
+        assert!(!app.needs_live_refresh(), "默认语音服务页不需要实时刷新");
+        app.tab = Tab::P2P;
+        assert!(
+            app.needs_live_refresh(),
+            "设备互联页需要低频刷新同步状态/配对倒计时"
+        );
+        app.set_status(true, "已保存");
+        let remain = app
+            .status_remaining()
+            .expect("刚设置的状态应当有剩余显示时间");
+        assert!(
+            remain <= STATUS_TTL && remain > STATUS_TTL - Duration::from_secs(1),
+            "剩余时间应接近 {STATUS_TTL:?}，实际 {remain:?}"
+        );
+        app.update = UpdateState::Checking;
+        assert!(app.update_polling_needed());
+        app.update = UpdateState::Downloading {
+            version: "1.9.2".into(),
+            done: 0,
+            total: 0,
+        };
+        assert!(app.update_polling_needed());
+        app.update = UpdateState::Restarting {
+            version: "1.9.2".into(),
+        };
+        assert!(app.update_polling_needed());
+        for idle in [
+            UpdateState::Idle,
+            UpdateState::Failed("下载失败".into()),
+            UpdateState::Installed {
+                version: "1.9.2".into(),
+            },
+        ] {
+            app.update = idle;
+            assert!(
+                !app.update_polling_needed(),
+                "不在等待后台更新时不应安排 100ms 轮询"
+            );
+        }
+        // 界面当帧改了状态、要主程序下一帧跑 logic 的动作：必须立刻补一帧
+        assert!(!app.needs_immediate_logic_tick());
+        app.hide_requested = true;
+        assert!(
+            app.needs_immediate_logic_tick(),
+            "收起窗口后必须立刻叫醒主程序下一帧处理"
+        );
+        app.hide_requested = false;
+        app.restart_requested = true;
+        assert!(
+            app.needs_immediate_logic_tick(),
+            "重启退出后必须立刻叫醒主程序下一帧处理"
+        );
+        app.restart_requested = false;
+        app.overlay_pos_reset = true;
+        assert!(
+            app.needs_immediate_logic_tick(),
+            "悬浮条重新定位后必须立刻叫醒主程序下一帧处理"
+        );
+        app.overlay_pos_reset = false;
+        assert!(!app.needs_immediate_logic_tick());
     }
 }

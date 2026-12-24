@@ -31,4 +31,4 @@ pub use protocol::is_https;
 pub use service::WebdavService;
 #[cfg(test)]
 pub use state::ContentKind;
-pub use state::{WebdavPhase, WebdavSnapshot};
+pub use state::{CloudOp, WebdavPhase, WebdavSnapshot};

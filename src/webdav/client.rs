@@ -27,6 +27,8 @@ const TIMEOUT_REQUEST: Duration = Duration::from_secs(30);
 const MAX_PROFILE_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// PUT/MKCOL/PROPFIND 的响应体只用来看状态码，最多读这么多（避免被超大响应拖住）。
 const SMALL_RESPONSE_LIMIT: usize = 1024 * 1024;
+/// 云端完整备份的最大字节数（配置 + 历史 + 统计，正常远小于这个数；防止异常响应占满内存）
+const MAX_BACKUP_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DavErrorKind {
@@ -511,6 +513,61 @@ impl WebdavClient {
             profile,
             attachment: Some(blob_resp.body),
         })
+    }
+
+    /// 云端完整备份文件 URL：`{davUrl}/{remotePath}/bbvoxi/backup.json`。
+    fn backup_url(&self) -> Result<String, DavError> {
+        protocol::build_backup_url(&self.base_url, &self.remote_path)
+            .ok_or_else(|| config_error("未填写 WebDAV 服务器地址"))
+    }
+
+    /// 上传云端完整备份到 `{remotePath}/bbvoxi/backup.json`（父目录不存在会自动 MKCOL）。
+    ///
+    /// 备份与剪贴板是两个不同文件：这里临时保存/恢复 ETag 缓存，避免把备份文件的
+    /// ETag 误写进剪贴板的 ETag 缓存（即使调用方复用了同一个客户端也不受影响）。
+    pub fn upload_backup(&mut self, bytes: &[u8]) -> Result<(), DavError> {
+        if bytes.len() > MAX_BACKUP_BYTES {
+            return Err(DavError::new(
+                DavErrorKind::TooLarge,
+                format!(
+                    "备份内容过大（{} 字节，超过 16 MB 上限），未上传",
+                    bytes.len()
+                ),
+            ));
+        }
+        let url = self.backup_url()?;
+        let prev_etag = self.take_etag();
+        let result = self.put_with_mkcol(&url, "application/json", bytes);
+        self.set_etag(prev_etag);
+        result
+    }
+
+    /// 下载云端完整备份文件。远端还没有备份时返回明确提示。
+    pub fn download_backup(&mut self) -> Result<Vec<u8>, DavError> {
+        let url = self.backup_url()?;
+        let resp = match self.send("GET", &url, &[], None, MAX_BACKUP_BYTES) {
+            Ok(resp) => resp,
+            Err(e) if e.kind == DavErrorKind::TooLarge => {
+                return Err(DavError::new(
+                    DavErrorKind::TooLarge,
+                    "云端备份文件超过大小上限（16 MB），已拒绝下载",
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        match resp.status {
+            200..=299 => {
+                if resp.body.is_empty() {
+                    return Err(DavError::new(DavErrorKind::Server, "云端备份文件是空的"));
+                }
+                Ok(resp.body)
+            }
+            404 => Err(DavError::new(
+                DavErrorKind::Server,
+                "云端还没有备份文件，请先点「立即备份」",
+            )),
+            other => Err(status_error(other)),
+        }
     }
 
     /// 测试连接：PROPFIND（Depth: 0）探测 clipboard 目录。

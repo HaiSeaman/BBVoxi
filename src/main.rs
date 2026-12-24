@@ -25,7 +25,7 @@ mod webdav;
 
 use anyhow::Result;
 use eframe::egui;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
@@ -164,13 +164,21 @@ impl WakeEvent {
         }
     }
 
-    /// 是否收到了唤醒（会自动复位）
+    /// 是否收到了唤醒（会自动复位；现在由后台等待线程消费，测试仍直接轮询）
+    #[cfg(test)]
     fn poll(&self) -> bool {
         use windows::Win32::Foundation::WAIT_OBJECT_0;
         use windows::Win32::System::Threading::WaitForSingleObject;
         unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
     }
 }
+
+/// 托盘菜单事件队列：托盘库在它自己的线程回调，事件先存这里，主线程下一帧取走处理。
+/// 原先靠主循环每 100ms 空转 `try_recv` 轮询；改成事件回调 + `request_repaint` 后，
+/// 空闲时就再也不用为了看有没有托盘事件而持续重绘（GPU 长期 2%~3% 的根因）。
+static TRAY_MENU_EVENTS: Mutex<Vec<MenuEvent>> = Mutex::new(Vec::new());
+/// 托盘图标左键「打开设置」请求（事件回调里只记要不要开窗，避免把无关的悬停事件也变成重绘）
+static TRAY_OPEN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// 任何 panic 都写进日志再交给默认处理器。
 /// 之前点「测试连接」直接闪退就是因为 panic 没留下任何线索，只能靠猜。
@@ -280,6 +288,65 @@ fn single_instance_lock_waiting(timeout: Duration) -> bool {
     }
 }
 
+/// 把系统字体文件以只读方式映射进内存，返回进程生命周期内都有效的字节切片。
+///
+/// 为什么不用 `fs::read` 整份读进堆：egui 0.35 创建 FontFace 时会把 `Owned` 字体字节
+/// 再复制一份（微软雅黑 18.8 MB + 微软雅黑粗体 16.1 MB 在堆里变成两份，实测仅加载
+/// 字体就多占约 74 MB 私有内存）。映射出来交给 `FontData::from_static`（Borrowed）
+/// 后，字体定义与 FontFace 共享同一段只读映射，堆里不再存字体字节，没画到的字形页
+/// 也不会被读进内存；界面/字体文件与原来完全一致。
+///
+/// 映射失败（文件异常/权限）返回 None，由调用方退回原来的整份读取。
+#[cfg(windows)]
+fn map_font_file(path: &str) -> Option<&'static [u8]> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Memory::{
+        CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY,
+    };
+    let file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let len_usize = usize::try_from(len).ok().filter(|&n| n > 0)?;
+    let mapping = unsafe {
+        CreateFileMappingW(
+            HANDLE(file.as_raw_handle()),
+            None,
+            PAGE_READONLY,
+            (len >> 32) as u32,
+            len as u32,
+            None,
+        )
+        .ok()?
+    };
+    let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) };
+    // 关闭映射对象与文件句柄不会撤销视图：系统会保持文件打开直到最后一个视图解除映射。
+    // 字体视图要活到进程退出（'static），所以句柄不用留着。
+    unsafe {
+        let _ = CloseHandle(mapping);
+    }
+    drop(file);
+    let ptr = view.Value;
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: ptr 指向刚建立的只读文件映射视图，长度取自文件元数据；视图永不解除映射
+    //（句柄关闭后仍有效，见上），因此等价于进程生命周期内的 'static 切片。
+    Some(unsafe { std::slice::from_raw_parts(ptr as *const u8, len_usize) })
+}
+
+#[cfg(not(windows))]
+fn map_font_file(_path: &str) -> Option<&'static [u8]> {
+    None
+}
+
+/// 读取一个系统字体作为 egui 字体数据：优先只读映射（省掉两份堆拷贝），失败退回整份读取。
+fn load_font_data(path: &str) -> Option<egui::FontData> {
+    if let Some(bytes) = map_font_file(path) {
+        return Some(egui::FontData::from_static(bytes));
+    }
+    std::fs::read(path).ok().map(egui::FontData::from_owned)
+}
+
 /// egui 默认字体不含中文字形，必须挂系统字体，否则中文全是豆腐块。
 ///
 /// 字体分工（「统一清爽紫调」第一步精修）：
@@ -306,28 +373,21 @@ fn setup_cjk_font(ctx: &egui::Context) {
 
     // 英文/数字字体（找不到就跳过，交给后面的中文/默认字体兜底）
     let mut latin_ok = false;
-    if let Ok(data) = std::fs::read(LATIN) {
-        fonts
-            .font_data
-            .insert("latin".to_owned(), egui::FontData::from_owned(data).into());
+    if let Some(data) = load_font_data(LATIN) {
+        fonts.font_data.insert("latin".to_owned(), data.into());
         latin_ok = true;
     }
     let mut latin_bold_ok = false;
-    if let Ok(data) = std::fs::read(LATIN_BOLD) {
-        fonts.font_data.insert(
-            "latin_bold".to_owned(),
-            egui::FontData::from_owned(data).into(),
-        );
+    if let Some(data) = load_font_data(LATIN_BOLD) {
+        fonts.font_data.insert("latin_bold".to_owned(), data.into());
         latin_bold_ok = true;
     }
 
     // 中文：常规 + 粗体；等宽族（键帽、设备 ID）仍让自带等宽字体排第一、中文兜底。
     let mut cjk_ok = false;
-    match CJK_CANDIDATES.iter().find_map(|p| std::fs::read(p).ok()) {
+    match CJK_CANDIDATES.iter().find_map(|p| load_font_data(p)) {
         Some(data) => {
-            fonts
-                .font_data
-                .insert("cjk".to_owned(), egui::FontData::from_owned(data).into());
+            fonts.font_data.insert("cjk".to_owned(), data.into());
             fonts
                 .families
                 .entry(egui::FontFamily::Monospace)
@@ -338,11 +398,8 @@ fn setup_cjk_font(ctx: &egui::Context) {
         None => log::log("未找到系统中文字体，界面中文可能显示为方块"),
     }
     let mut cjk_bold_ok = false;
-    if let Ok(data) = std::fs::read(CJK_BOLD) {
-        fonts.font_data.insert(
-            "cjk_bold".to_owned(),
-            egui::FontData::from_owned(data).into(),
-        );
+    if let Some(data) = load_font_data(CJK_BOLD) {
+        fonts.font_data.insert("cjk_bold".to_owned(), data.into());
         cjk_bold_ok = true;
     }
 
@@ -470,8 +527,10 @@ struct App {
     ever_shown: bool,
     /// 正常居中的窗口位置（见 `window_geometry`）
     win_pos: [f32; 2],
-    /// 重复启动 exe 时的唤醒通道
+    /// 重复启动 exe 时的唤醒通道（本身由后台等待线程消费，这里保留句柄有效）
     wake: Option<WakeEvent>,
+    /// 唤醒等待线程收到「重复启动」信号后置位，主线程在下一帧取走并弹窗
+    wake_pending: Arc<AtomicBool>,
     /// 首次真正跑进事件循环后再清更新备份：配置读取/界面初始化失败时备份仍留着可回滚
     startup_cleanup_pending: bool,
     /// 上一次设置给 Windows 标题栏的深浅（只在变化时调一次系统接口）
@@ -549,6 +608,64 @@ impl App {
             webdav_sync.clone(),
         );
 
+        // 托盘菜单事件：由托盘库回调线程写队列并立刻叫醒界面（替代主循环 10Hz 空转轮询）
+        let menu_ctx = cc.egui_ctx.clone();
+        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            TRAY_MENU_EVENTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(event);
+            menu_ctx.request_repaint();
+        }));
+        // 托盘左键点击：只记「要打开设置窗」并重绘；悬停/移入移出等无关事件不触发重绘
+        let tray_ctx = cc.egui_ctx.clone();
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+            let opens_settings = match event {
+                TrayIconEvent::Click {
+                    button,
+                    button_state,
+                    ..
+                } => tray_click_opens_settings(button, Some(button_state)),
+                TrayIconEvent::DoubleClick { button, .. } => {
+                    tray_click_opens_settings(button, None)
+                }
+                _ => false,
+            };
+            if opens_settings {
+                TRAY_OPEN_REQUESTED.store(true, Ordering::Release);
+                tray_ctx.request_repaint();
+            }
+        }));
+
+        // 重复启动唤醒：后台线程阻塞等命名事件，一置位就记标记并叫醒界面（不再 10Hz 轮询）
+        let wake_pending = Arc::new(AtomicBool::new(false));
+        if let Some(w) = wake.as_ref() {
+            use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+            use windows::Win32::System::Threading::WaitForSingleObject;
+            let raw_handle = w.0 .0 as isize;
+            let pending = Arc::clone(&wake_pending);
+            let wake_ctx = cc.egui_ctx.clone();
+            let spawn = std::thread::Builder::new()
+                .name("bbvoxi-wake-wait".into())
+                .spawn(move || loop {
+                    let waited = unsafe {
+                        WaitForSingleObject(HANDLE(raw_handle as *mut core::ffi::c_void), u32::MAX)
+                    };
+                    if waited == WAIT_OBJECT_0 {
+                        pending.store(true, Ordering::Release);
+                        wake_ctx.request_repaint();
+                    } else {
+                        // 句柄失效等异常：别忙等
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                });
+            if let Err(e) = spawn {
+                log::log(format!(
+                    "启动重复唤醒等待线程失败：重复双击 exe 将无法唤醒本窗口（程序仍可正常使用）：{e}"
+                ));
+            }
+        }
+
         Self {
             settings,
             shared,
@@ -569,6 +686,7 @@ impl App {
             ever_shown: start_visible,
             win_pos,
             wake,
+            wake_pending,
             startup_cleanup_pending: true,
             titlebar_dark: None,
             open_item: MenuItem::new("打开设置", true, None),
@@ -744,6 +862,31 @@ impl App {
     }
 }
 
+impl App {
+    /// 按需安排下一帧重绘（替代原来「窗口可见/隐藏都每 100ms 重绘一次」的空转）：
+    /// - 检查更新/下载/重启：每 100ms 收一次后台线程消息；
+    /// - 底部状态条：到自动消失那个时间点再画一帧把它收起；
+    /// - 设备互联页：每 0.5 秒刷新一次配对倒计时与 WebDAV/P2P 同步状态（它们由后台线程更新）。
+    ///
+    /// 其余情况完全靠输入事件、托盘事件、重复启动唤醒、录音状态变化（Shared::update）触发重绘。
+    fn schedule_repaint(&self, ctx: &egui::Context) {
+        if self.settings.needs_immediate_logic_tick() {
+            // 收起窗口/重启退出/悬浮条重新定位：这些都是界面当帧改了状态、要主程序下一帧
+            // 跑 logic 执行的，必须立刻补一帧（否则事件驱动下没人叫醒下一帧）。
+            ctx.request_repaint();
+        }
+        if self.settings.update_polling_needed() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if let Some(remain) = self.settings.status_remaining() {
+            ctx.request_repaint_after(remain);
+        }
+        if self.settings.needs_live_refresh() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+}
+
 impl eframe::App for App {
     /// eframe 0.35：窗口隐藏时仍会调用 logic，托盘状态都在这里维护
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -804,8 +947,8 @@ impl eframe::App for App {
             self.show_settings(ctx);
         }
 
-        // 重复启动 exe：第二个实例已退出，这里收到唤醒后弹出设置窗
-        let wake_triggered = self.wake.as_ref().is_some_and(WakeEvent::poll);
+        // 重复启动 exe：第二个实例已退出，后台等待线程收到命名事件并置位，这里弹窗
+        let wake_triggered = self.wake.is_some() && self.wake_pending.swap(false, Ordering::AcqRel);
         if wake_triggered {
             log::log("收到重复启动请求，打开设置窗");
             self.show_settings(ctx);
@@ -860,7 +1003,12 @@ impl eframe::App for App {
             }
         }
 
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
+        let menu_events: Vec<MenuEvent> = TRAY_MENU_EVENTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for event in menu_events {
             if event.id == self.open_item.id() {
                 self.show_settings(ctx);
             } else if event.id == self.record_item.id() {
@@ -919,23 +1067,9 @@ impl eframe::App for App {
                 }
             }
         }
-        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            let opens_settings = match event {
-                TrayIconEvent::Click {
-                    button,
-                    button_state,
-                    ..
-                } => tray_click_opens_settings(button, Some(button_state)),
-                // Windows 双击会先发单击再发双击；这里兜住只收到双击的情况
-                TrayIconEvent::DoubleClick { button, .. } => {
-                    tray_click_opens_settings(button, None)
-                }
-                _ => false,
-            };
-            if opens_settings {
-                log::log("托盘：左键点击图标，直接打开设置窗");
-                self.show_settings(ctx);
-            }
+        if TRAY_OPEN_REQUESTED.swap(false, Ordering::AcqRel) {
+            log::log("托盘：左键点击图标，直接打开设置窗");
+            self.show_settings(ctx);
         }
 
         // 拖动刚结束：把新位置落盘（用「已保存的配置 + 新位置」，不带未保存的改动）
@@ -960,13 +1094,37 @@ impl eframe::App for App {
         // 录音/识别中注册悬浮条视口，空闲时让 egui 自动关闭它（不占资源）
         self.overlay.frame(ctx);
 
-        // ponytail: 隐藏窗口时也要轮询托盘事件，10Hz 轮询代价可忽略
-        ctx.request_repaint_after(Duration::from_millis(100));
+        // 事件驱动重绘：不再无条件每 100ms 重绘一次（原来空闲也持续画帧，显卡驱动
+        // 一直占 2%~3% GPU）。窗口可见时由 `ui()` 末尾按需安排下一帧；这里只管
+        // 隐藏窗口时还需要继续轮询的后台更新流程与「刚显示窗口、跨帧补发焦点」。
+        if self.settings.update_polling_needed() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if self.tray.is_none() {
+            // 托盘没建出来时（开机太早、外壳没起来）仍按 30 秒重试：
+            // 没有托盘就没有任何可见入口，事件驱动下必须自己安排下一次重试的帧。
+            let wait = self
+                .tray_failed_at
+                .map(|t| TRAY_RETRY_INTERVAL.saturating_sub(t.elapsed()))
+                .unwrap_or(TRAY_RETRY_INTERVAL);
+            ctx.request_repaint_after(wait.max(Duration::from_secs(1)));
+        }
+        if self.pending_focus_at.is_some() {
+            // 抢前台要等累计 pass 数变大后再补发 Focus（见 show_settings 的说明）
+            ctx.request_repaint();
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // 版面由设置界面自己安排（底部面板 + 中央面板），这里不要再套一层
         self.settings.ui(ui);
+        // 这一帧有用户输入（点击/按键/滚轮等）就再画一帧：本软件的弹窗关闭、状态消息
+        // 等有些是在绘制完成后才改状态，需要下一帧才能反映出来；空闲无输入时不会重绘。
+        if ui.ctx().input(|i| !i.events.is_empty()) {
+            ui.ctx().request_repaint();
+        }
+        // 事件驱动重绘：只在确实需要下一帧时安排（空闲完全不重绘，GPU 占用归零）
+        self.schedule_repaint(ui.ctx());
     }
 
     /// 清屏统一用全透明黑：主窗口由设置页自己铺不透明底色；悬浮条前景窗口只画波形/时间，
@@ -1011,6 +1169,51 @@ static ICON_WINDOW: &[u8] = include_bytes!("../assets/rgba128_window.bin");
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 系统字体必须走只读文件映射并保持 Borrowed，不能再以 Owned 方式整份塞进堆：
+    /// egui 0.35 会把 Owned 字体再复制一份给 FontFace，微软雅黑常规 + 粗体在堆里变成
+    /// 两份（实测仅加载字体就多占约 74 MB 私有内存）。映射失败时才允许退回整份读取。
+    #[test]
+    fn system_fonts_are_memory_mapped_and_borrowed_not_copied() {
+        let path = "C:\\Windows\\Fonts\\msyh.ttc";
+        assert!(
+            std::path::Path::new(path).exists(),
+            "测试需要系统微软雅黑字体：{path}"
+        );
+        let data = load_font_data(path).expect("应能映射系统字体");
+        let file_len = std::fs::metadata(path).unwrap().len();
+        match &data.font {
+            std::borrow::Cow::Borrowed(bytes) => {
+                assert_eq!(bytes.len() as u64, file_len, "映射长度必须等于字体文件大小");
+                assert!(bytes.len() >= 12, "映射出来的必须是完整字体文件字节");
+            }
+            std::borrow::Cow::Owned(_) => {
+                panic!("字体必须保持 Borrowed（只读映射），Owned 会让 egui 在堆里复制两份")
+            }
+        }
+        // 映射出来的字体能真正送给 egui 排版出中文（保证映射/解析/绘制链路正常）
+        let ctx = egui::Context::default();
+        setup_cjk_font(&ctx);
+        ui::setup_style(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(580.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            ui.label("中文字体映射检查 123");
+        });
+        assert!(
+            ctx.fonts(|f| f.num_galleys_in_cache()) > 0,
+            "映射字体必须能正常排版出文字"
+        );
+
+        // 不存在的字体文件不能 panic，返回 None 让调用方回退
+        assert!(map_font_file("C:\\Windows\\Fonts\\__bbvoxi_not_exist__.ttf").is_none());
+        assert!(load_font_data("C:\\Windows\\Fonts\\__bbvoxi_not_exist__.ttf").is_none());
+    }
 
     /// 唤醒机制的内核对象语义（不启 UI、不开窗口）：
     /// 同名事件是同一个内核对象；置位后 poll 能看到一次，且自动复位

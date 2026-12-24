@@ -1286,6 +1286,10 @@ impl OverlayBridge {
                 res
             }
             None => {
+                // 淡出结束/收尾帧：主循环改成事件驱动后不再 10Hz 空转，这里主动叫醒
+                // 主窗口跑下一帧，让 overlay.frame() 把已结束的悬浮视口注销、释放毛玻璃窗口。
+                // 注意必须点名 ROOT：这里是子视口的回调，直接 request_repaint 只会重绘本视口。
+                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
                 let last = self.ui.lock().unwrap_or_else(|e| e.into_inner()).last;
                 match last {
                     // 只在收尾后的短暂窗口期沿用上一帧；超时说明视口早就该注销了，
@@ -1374,6 +1378,9 @@ impl OverlayBridge {
                     if let Some(p) = saved {
                         self.persist_pos([p[0].round() as i32, p[1].round() as i32]);
                     }
+                    // 拖动结束：叫醒主窗口下一帧把新位置落盘并同步给设置页（事件驱动后
+                    // 这里不再由主循环 10Hz 轮询顺带处理）。
+                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
                 } else if let Some(cur_phys) = global_cursor_physical() {
                     let cur = [cur_phys[0] / ppp, cur_phys[1] / ppp];
                     if let Some(last) = st.last_cursor {

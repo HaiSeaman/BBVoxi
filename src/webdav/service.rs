@@ -19,12 +19,15 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 
+use crate::backup::FullBackupPreview;
 use crate::config::WebdavConfig;
 
 use super::client::{DavErrorKind, PullOutcome, TestKind, WebdavClient};
 use super::image_clipboard::{self, ClipboardImageRead};
 use super::protocol::{self, RemoteItem, WireProfile, DEFAULT_SOURCE};
-use super::state::{ContentKind, WebdavPhase, WebdavSnapshot, WebdavTestResult};
+use super::state::{
+    CloudOp, ContentKind, WebdavCloudResult, WebdavPhase, WebdavSnapshot, WebdavTestResult,
+};
 use super::sync_logic::{
     LocalClip, LocalDecision, RemoteCandidate, RemoteDecision, SyncCore, SyncOptions,
 };
@@ -211,6 +214,8 @@ pub struct WebdavService {
     snapshot: Arc<Mutex<WebdavSnapshot>>,
     cmd_tx: Option<Sender<WebdavCmd>>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// 后台下载并校验好、等界面取走确认的云端完整备份（确认前不动本机数据）
+    pending_restore: Arc<Mutex<Option<FullBackupPreview>>>,
 }
 
 impl WebdavService {
@@ -235,6 +240,7 @@ impl WebdavService {
             snapshot: Arc::new(Mutex::new(WebdavSnapshot::initial(false, true))),
             cmd_tx: None,
             thread: Mutex::new(None),
+            pending_restore: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -253,6 +259,7 @@ impl WebdavService {
                 snapshot,
                 cmd_tx: Some(tx),
                 thread: Mutex::new(Some(handle)),
+                pending_restore: Arc::new(Mutex::new(None)),
             }),
             Err(e) => {
                 let msg = format!("WebDAV 后台线程启动失败：{e}");
@@ -266,6 +273,7 @@ impl WebdavService {
                     snapshot,
                     cmd_tx: None,
                     thread: Mutex::new(None),
+                    pending_restore: Arc::new(Mutex::new(None)),
                 })
             }
         }
@@ -340,6 +348,143 @@ impl WebdavService {
                 at: Instant::now(),
             });
         }
+    }
+
+    /// 「立即备份」：在独立短线程里把整份数据上传到云端 `{remotePath}/bbvoxi/backup.json`。
+    ///
+    /// 不依赖「启用 WebDAV 同步」开关（剪贴板同步可以不开，只用云端备份）；
+    /// `cfg` 是已保存的 WebDAV 配置（含解封后的内存密码，只用于本次请求，不落日志）。
+    pub fn backup_to_cloud(&self, cfg: WebdavConfig, payload: Vec<u8>) {
+        let snapshot = Arc::clone(&self.snapshot);
+        {
+            let mut s = lock_snapshot(&snapshot);
+            if s.cloud_op.is_some() {
+                return; // 防连点：上一项云端备份/恢复操作还没结束
+            }
+            s.cloud_op = Some(CloudOp::Backup);
+            s.cloud_result = None;
+        }
+        let result = std::thread::Builder::new()
+            .name("bbvoxi-webdav-backup".into())
+            .spawn(move || {
+                let outcome = (|| -> Result<String, String> {
+                    let mut client = WebdavClient::new(
+                        &cfg.server_url,
+                        &cfg.username,
+                        &cfg.password,
+                        &cfg.remote_path,
+                    )
+                    .map_err(|e| e.message)?;
+                    client.upload_backup(&payload).map_err(|e| e.message)?;
+                    let kb = payload.len().div_ceil(1024).max(1);
+                    Ok(format!(
+                        "已备份到云端（配置 + 历史记录 + 性能统计，共 {kb} KB）：{}",
+                        crate::history::now_local_timestamp()
+                    ))
+                })();
+                match &outcome {
+                    Ok(msg) => crate::log::log(format!("WebDAV 云端备份成功：{msg}")),
+                    Err(msg) => crate::log::log(format!("WebDAV 云端备份失败：{msg}")),
+                }
+                let mut s = lock_snapshot(&snapshot);
+                s.cloud_op = None;
+                s.cloud_result = Some(WebdavCloudResult {
+                    ok: outcome.is_ok(),
+                    message: match &outcome {
+                        Ok(msg) => msg.clone(),
+                        Err(msg) => format!("云端备份失败：{msg}"),
+                    },
+                    at: Instant::now(),
+                });
+            });
+        if let Err(e) = result {
+            let mut s = lock_snapshot(&self.snapshot);
+            s.cloud_op = None;
+            s.cloud_result = Some(WebdavCloudResult {
+                ok: false,
+                message: format!("启动云端备份线程失败：{e}"),
+                at: Instant::now(),
+            });
+        }
+    }
+
+    /// 「恢复备份」：在独立短线程里下载并校验云端完整备份。
+    ///
+    /// 成功后暂存到 `pending_restore`，由界面通过 [`Self::take_pending_restore`] 取走并
+    /// 弹窗确认；**确认前不动本机任何数据**（校验失败只回报错误）。
+    pub fn download_cloud_backup(&self, cfg: WebdavConfig) {
+        let snapshot = Arc::clone(&self.snapshot);
+        let pending = Arc::clone(&self.pending_restore);
+        {
+            let mut s = lock_snapshot(&snapshot);
+            if s.cloud_op.is_some() {
+                return; // 防连点
+            }
+            s.cloud_op = Some(CloudOp::Restore);
+            s.cloud_result = None;
+        }
+        let result = std::thread::Builder::new()
+            .name("bbvoxi-webdav-restore".into())
+            .spawn(move || {
+                let outcome = (|| -> Result<FullBackupPreview, String> {
+                    let mut client = WebdavClient::new(
+                        &cfg.server_url,
+                        &cfg.username,
+                        &cfg.password,
+                        &cfg.remote_path,
+                    )
+                    .map_err(|e| e.message)?;
+                    let bytes = client.download_backup().map_err(|e| e.message)?;
+                    crate::backup::parse_full_backup(&bytes).map_err(|e| format!("{e:#}"))
+                })();
+                match outcome {
+                    Ok(preview) => {
+                        crate::log::log(format!(
+                            "WebDAV 云端备份已下载并校验通过（备份时间：{}，来自 v{}）",
+                            preview.exported_at, preview.app_version
+                        ));
+                        *pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(preview);
+                        let mut s = lock_snapshot(&snapshot);
+                        s.cloud_op = None;
+                        s.cloud_result = None;
+                    }
+                    Err(msg) => {
+                        crate::log::log(format!("WebDAV 读取云端备份失败：{msg}"));
+                        let mut s = lock_snapshot(&snapshot);
+                        s.cloud_op = None;
+                        s.cloud_result = Some(WebdavCloudResult {
+                            ok: false,
+                            message: format!("读取云端备份失败：{msg}"),
+                            at: Instant::now(),
+                        });
+                    }
+                }
+            });
+        if let Err(e) = result {
+            let mut s = lock_snapshot(&self.snapshot);
+            s.cloud_op = None;
+            s.cloud_result = Some(WebdavCloudResult {
+                ok: false,
+                message: format!("启动读取备份线程失败：{e}"),
+                at: Instant::now(),
+            });
+        }
+    }
+
+    /// 取走后台下载并校验好的云端备份（没有则返回 None）。
+    pub fn take_pending_restore(&self) -> Option<FullBackupPreview> {
+        self.pending_restore
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    /// 丢弃还没弹窗确认的云端备份（窗口收起时调用，避免下次打开突然弹出旧确认框）。
+    pub fn clear_pending_restore(&self) {
+        *self
+            .pending_restore
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// 程序退出时调用：停止监听与后台线程并关闭网络资源。

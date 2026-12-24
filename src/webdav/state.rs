@@ -63,6 +63,24 @@ impl WebdavPhase {
     }
 }
 
+/// 正在进行的云端完整备份/恢复操作种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudOp {
+    /// 「立即备份」：把整份数据上传到云端
+    Backup,
+    /// 「恢复备份」：从云端下载并校验备份（确认弹窗之前）
+    Restore,
+}
+
+/// 一次云端备份/恢复操作的结果（后台线程返回，界面显示）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebdavCloudResult {
+    pub ok: bool,
+    pub message: String,
+    /// 仅用于界面按需刷新/调试，不持久化
+    pub at: Instant,
+}
+
 /// 一次「测试连接」的结果（后台线程返回，界面显示）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebdavTestResult {
@@ -101,6 +119,10 @@ pub struct WebdavSnapshot {
     pub test_result: Option<WebdavTestResult>,
     /// 手动「立即同步」请求是否待处理/正在跑（界面禁用按钮用）
     pub manual_sync_busy: bool,
+    /// 正在进行的云端完整备份/恢复操作（None = 空闲；界面禁用按钮用）
+    pub cloud_op: Option<CloudOp>,
+    /// 最近一次云端备份/恢复操作的结果（成功或失败说明）
+    pub cloud_result: Option<WebdavCloudResult>,
 }
 
 impl WebdavSnapshot {
@@ -126,6 +148,8 @@ impl WebdavSnapshot {
             testing: false,
             test_result: None,
             manual_sync_busy: false,
+            cloud_op: None,
+            cloud_result: None,
         }
     }
 }

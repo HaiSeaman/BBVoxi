@@ -3,7 +3,7 @@
 > 目标：把三家语音识别服务**官方真实支持**的可调功能，做成软件里看得见、拨得动、拨了真生效的开关；
 > 同时把现在那些「拨了也不接线」的假开关修掉。
 >
-> 核对时间：2026-12-15；最新增补：2026-12-24（v1.9.1，见 §二十五；v1.9.0 见 §二十四；v1.8.2 见 §二十三；v1.8.1 见 §二十二；v1.8.0 见 §二十一）。官方文档随时会变，所有结论都标了来源链接（见文末）。
+> 核对时间：2026-12-15；最新增补：2026-12-24（v1.9.2，见 §二十六；v1.9.1 见 §二十五；v1.9.0 见 §二十四；v1.8.2 见 §二十三；v1.8.1 见 §二十二；v1.8.0 见 §二十一）。官方文档随时会变，所有结论都标了来源链接（见文末）。
 >
 > **状态：已实施，随 v1.5.0（2026-12-15）发布。** 实施结果与偏差记录见 §5.4 与 §7 的说明；
 > 实际测试为 258 条通过 / 0 失败 / 8 条标 `ignore` 的手动用例。
@@ -1244,5 +1244,19 @@ HMAC-SHA1 签名；而 **腾讯云 TokenHub 大模型服务平台**的语音识�
 - **清理与缺陷修复**：删除废弃 `src/stats.rs`（旧顶部栏统计，顶部胶囊删除后只写不读、与新性能统计重复且每次识别多写一次 `stats.json`）：`main.rs` 去掉 `mod stats` 与加载，`session.rs` `Shared` 去掉 `stats` 字段/参数/方法及 `run_session` 的 `stats().record`，`ui.rs`「全部清除」去掉 `stats().reset` 与旧顶部累计文案，`history.rs`/`perf.rs` 注释同步；旧 `stats.json` 不再读写。修复测试识别路径空白 bug：`ui.rs::sync_to_shared()` 写入 `shared_cfg` 前先 `trim_text_fields()`（此前粘贴带首尾空格/换行的密钥或接口地址能通过 `credentials_ready` 校验，但会话线程拿未去空白串导致测试识别连接失败；保存路径本就会 trim），并补回归测试。依赖审查：23 个直接依赖（含 windows 各项 feature）全部有使用，无未用运行时依赖；生产与测试 clippy 无 dead_code。
 - **验证（v1.9.1）**：`cargo fmt --all -- --check`、`cargo check --locked`、`cargo clippy --all-targets --locked -- -D warnings` 零警告；`cargo test --locked` **550 通过 / 0 失败 / 11 ignored**；`cargo build --release --locked` 成功；配置版本仍 3；产物 `dist\BBVoxi-1.9.1.exe`，**11,011,072 字节**，SHA-256 `06A214F005F34CC8130A51CD64D014AE84EDDD44CF4BD22ABABF2A9D0D94F04C`。
 - **未实测项**：未做 GUI / 弹窗人工测试；未用真实 API Key 在线回归 ASR（ASR 代码零改动）；11 条 ignored 手动用例未运行。
+
+---
+
+## 二十六、v1.9.2 补充：云端完整备份/恢复、字体只读映射、事件驱动重绘与历史虚拟滚动（2026-12-24，当前实现）
+
+> 本节是 v1.9.2 的现行状态说明；**语音识别三家协议、开关字段与请求参数没有任何变化**，`src/asr/` 本版零改动，§十九～§二十五中的 ASR 实现与开关映射仍为当前版本；v1.9.2 的云端备份、字体加载、重绘调度与历史列表现状以本节为准。完整记录见 [RELEASE_v1.9.2.md](./RELEASE_v1.9.2.md)、[版本简介](./v1.9.2-版本简介.md) 与 [实现报告](./云端备份与内存GPU优化实现报告-v1.9.2.md)。
+
+- **不改 ASR / 配置**：千问 / 豆包 / 混元 (腾讯云) 识别客户端（`src/asr/`）零改动；配置版本仍为 3，`perf.json` 结构版本仍为 4，开关字段与默认值与 v1.9.1 完全一致；直接依赖仍 23 个无增删，`Cargo.lock` 仅 `bbvoxi` 版本号变为 `1.9.2`。
+- **WebDAV 云端完整备份 / 恢复备份（`src/backup.rs`、`src/history.rs`、`src/perf.rs`、`src/webdav/`、`src/ui.rs`）**：复用现有 WebDAV 设置与连接（RFC 4918 原生支持 PUT/GET/MKCOL，无需第二套 WebDAV），备份存 `{远程目录}/bbvoxi/backup.json`，与手机 XIME 的 `clipboard/current.json`、`clipboard/blobs/` 分开；格式 `bbvoxi-full-backup` v1 = 全部设置（含明文三家 API Key，导出前清空 WebDAV 明文密码与 `password_enc`）+ 历史（≤500 条）+ 性能统计（v4 落盘结构），不含 WebDAV 密码、P2P 身份/配对表与日志。`parse_full_backup` 先查 format/version 再校验配置 `normalize_imported`、`hotkey::parse` 与 `perf::validate_backup_json`；`History::replace_all` 与 `Perf::replace_from_backup_json` 持 `write_lock` 整份替换并写盘失败回滚；`WebdavService` 新增独立短线程 `backup_to_cloud`/`download_cloud_backup`（不依赖剪贴板同步开关）、快照 `cloud_op`/`cloud_result`、`pending_restore` 与 `take_pending_restore`/`clear_pending_restore`；界面 WebDAV 卡片按钮两行等宽（测试连接/立即同步；立即备份/恢复备份/保存配置），恢复前弹确认框展示摘要，确认后复用 `apply_import`（先另存 `config.before-import.json`）并整份替换历史/统计，服务器与用户名一致时保留本机 WebDAV 密码，清理性能统计页缓存；有未保存改动或未填服务器地址时拦截提示。
+- **系统字体只读映射（`src/main.rs`）**：`setup_cjk_font` 改用 `map_font_file`（`CreateFileMappingW(PAGE_READONLY)` + `MapViewOfFile`，关闭句柄后视图活到进程退出）+ `load_font_data`（优先 `FontData::from_static` 的 `Cow::Borrowed`，失败退回整份读取兜底），消除 egui 0.35 对 `Cow::Owned` 字体再复制一份（约 73.4MB 私有堆）的问题；探针字体+首帧私有增量 76,128KB→860KB、工作集 82,084KB→7,452KB；字体文件、字族、外观与排版性能不变。剩余约 100MB 大头为 NVIDIA OpenGL 驱动 + eframe/egui 框架，本版不换渲染后端、不减字体。
+- **事件驱动重绘（`src/main.rs`、`src/overlay.rs`、`src/ui.rs`）**：移除 `App::logic` 末尾无条件 100ms 重绘（原 10Hz 空转导致空闲 GPU 2%~3%）；托盘 `MenuEvent`/`TrayIconEvent::set_event_handler` 回调（菜单事件入 `TRAY_MENU_EVENTS`，左键只置 `TRAY_OPEN_REQUESTED`）、重复启动唤醒改后台线程阻塞等待命名事件 + `Arc<AtomicBool> wake_pending`；`schedule_repaint` 按需调度（即时逻辑帧/更新轮询 100ms/状态条到期帧/仅设备互联页 500ms）、输入事件多补一帧；悬浮条收尾帧与拖动结束用 `request_repaint_of(ROOT)` 唤醒主窗口；隐藏时保留更新轮询、托盘缺失 30 秒重试与 `pending_focus_at` 补帧。
+- **历史记录虚拟滚动（`src/ui.rs`）**：`ScrollArea::show_rows`（`HISTORY_ROW_H=42.0`、`HISTORY_ROW_GAP=5.0`，测试钉住 47px 行距），只排版/绘制可见几十条；500 条中文样本 Service 页私有增量 18,372KB→3,664KB、工作集增量 30,400KB→15,476KB、字体图集 4MB→2MB、galleys 1039→53。
+- **验证（v1.9.2）**：`cargo fmt --all -- --check`、`cargo check --locked`、`cargo clippy --all-targets --locked -- -D warnings` 零警告；`cargo test --locked` **561 通过 / 0 失败 / 11 ignored**（v1.9.1 为 550/11，新增 11 条）；`cargo test --release` 验证字体为 Borrowed；`cargo build --release --locked` 成功（本机 Rust 1.100.1）；产物 `dist\BBVoxi-1.9.2.exe`，**11,126,784 字节**，SHA-256 `7C613F754AD17CFB01DF33A196DF3112A62E709D89CE48B97BAAADFD746096C6`。
+- **未实测项**：未做 GUI / 弹窗人工测试；未用真实 API Key 在线回归 ASR（ASR 代码零改动）；未连接真实 WebDAV 服务器做本版在线回归（用模拟 WebDAV 服务器覆盖 403→MKCOL 行为）；11 条 ignored 手动用例未运行。
 
 ---

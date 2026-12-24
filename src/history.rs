@@ -156,6 +156,25 @@ impl History {
         Ok(())
     }
 
+    /// 用备份里的条目整份替换历史记录并立刻写盘（云端恢复备份用）。
+    /// 写盘失败时把内存恢复原状并返回错误，避免界面显示已恢复、磁盘还是旧记录。
+    pub fn replace_all(&self, entries: Vec<Entry>) -> Result<(), String> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = entries;
+        next.truncate(MAX_ENTRIES);
+        let old = {
+            let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *guard, Arc::new(next))
+        };
+        if let Err(e) = self.persist() {
+            let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+            *guard = old;
+            crate::log::log(format!("恢复历史记录写盘失败，已保留内存中的原记录：{e}"));
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// 写盘（调用方必须持有 `write_lock`，保证磁盘顺序与内存一致）
     fn persist(&self) -> Result<(), String> {
         let Some(path) = &self.path else {
@@ -371,6 +390,63 @@ mod tests {
             1,
             "写盘失败后内存里的旧记录要恢复，界面不能显示成已清空"
         );
+        cleanup(&dir);
+    }
+
+    /// 恢复备份：replace_all 整份替换内存并写盘；写盘失败要回滚内存并报错。
+    #[test]
+    fn replace_all_replaces_entries_and_rolls_back_on_failure() {
+        let dir = test_dir("replace_all");
+        let path = dir.join("history.json");
+        let history = History::load_from(path.clone());
+        history.record(
+            "2026-12-20 01:00:00".into(),
+            Duration::from_millis(500),
+            "旧记录".into(),
+        );
+        let restored = vec![Entry {
+            at: "2026-12-19 10:00:00".into(),
+            ms: 900,
+            text: "备份里的新记录".into(),
+        }];
+        history
+            .replace_all(restored.clone())
+            .expect("恢复历史写盘应成功");
+        assert_eq!(history.entries().as_slice(), restored.as_slice());
+        assert_eq!(
+            History::load_from(path.clone()).entries().as_slice(),
+            restored.as_slice(),
+            "恢复后重启必须还是备份里的内容"
+        );
+
+        // 写盘失败（路径被同目录占据）：内存必须回滚到恢复前的内容
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        let err = history
+            .replace_all(vec![Entry {
+                at: "2026-12-21 00:00:00".into(),
+                ms: 1,
+                text: "不该生效".into(),
+            }])
+            .unwrap_err();
+        assert!(!err.is_empty());
+        assert_eq!(
+            history.entries().as_slice(),
+            restored.as_slice(),
+            "写盘失败必须回滚，不能界面显示已恢复而内存是半截数据"
+        );
+
+        // 超过上限的备份条目会被截断
+        let too_many: Vec<Entry> = (0..(MAX_ENTRIES + 5))
+            .map(|i| Entry {
+                at: "2026-12-20 00:00:00".into(),
+                ms: 1,
+                text: format!("第{i}条"),
+            })
+            .collect();
+        let capped = History::memory();
+        capped.replace_all(too_many).unwrap();
+        assert_eq!(capped.entries().len(), MAX_ENTRIES);
         cleanup(&dir);
     }
 

@@ -16,6 +16,10 @@ use std::fmt::Write as _;
 
 /// 剪贴板文件名（相对 remotePath），与 Xime 官方插件一致
 pub const CLIPBOARD_FILE: &str = "clipboard/current.json";
+/// 云端完整备份的子目录与文件名（相对 remotePath；与剪贴板的 clipboard/ 目录分开，
+/// 复用同一个 WebDAV 连接但互不覆盖）
+pub const BACKUP_DIR: &str = "bbvoxi";
+pub const BACKUP_FILE_NAME: &str = "backup.json";
 /// 附件目录名（相对 clipboard 目录）
 pub const BLOB_DIR: &str = "blobs";
 /// 单张图片最长边（像素）：与 Xime `ClipboardImageStore::MAX_IMAGE_EDGE` 一致
@@ -168,6 +172,30 @@ pub fn build_file_url(dav_url: &str, remote_path: &str) -> Option<String> {
 /// 剪贴板目录 URL（文件 URL 去掉最后一段文件名；用于 PROPFIND 探测）。
 pub fn clipboard_dir_url(file_url: &str) -> Option<String> {
     file_url.rsplit_once('/').map(|(dir, _)| dir.to_string())
+}
+
+/// 云端完整备份文件 URL：`{davUrl}/{remotePath}/bbvoxi/backup.json`。
+///
+/// WebDAV（RFC 4918）本身就是通用文件存储：PUT/GET 任意非集合资源、MKCOL 建目录，
+/// 所以同一个服务器、同一个账号与远程目录就能顺带存备份，不需要另填一套 WebDAV；
+/// 放在独立的 `bbvoxi/` 子目录里，不会与手机 XIME 的 `clipboard/current.json`
+/// 和 `clipboard/blobs/` 相互覆盖。
+pub fn build_backup_url(dav_url: &str, remote_path: &str) -> Option<String> {
+    let base = strip_trailing_slashes(dav_url.trim());
+    if base.is_empty() {
+        return None;
+    }
+    let path = strip_slashes(remote_path.trim());
+    let mut url = base.to_string();
+    if !path.is_empty() {
+        url.push('/');
+        url.push_str(path);
+    }
+    url.push('/');
+    url.push_str(BACKUP_DIR);
+    url.push('/');
+    url.push_str(BACKUP_FILE_NAME);
+    Some(url)
 }
 
 /// 附件名白名单：`^[A-Za-z0-9][A-Za-z0-9._-]*$`（与官方 `dav-url.ts` 一致，顺带挡路径穿越）。
@@ -482,6 +510,32 @@ mod tests {
             "https://host:8080/dav/a/b/clipboard/current.json"
         );
         assert!(build_file_url("", "xime").is_none());
+    }
+
+    #[test]
+    fn 云端备份地址放在独立的_bbvoxi_子目录() {
+        assert_eq!(
+            build_backup_url("https://dav.example.com/dav/", "xime_backup").unwrap(),
+            "https://dav.example.com/dav/xime_backup/bbvoxi/backup.json"
+        );
+        assert_eq!(
+            build_backup_url("https://dav.example.com/dav", "").unwrap(),
+            "https://dav.example.com/dav/bbvoxi/backup.json"
+        );
+        assert!(build_backup_url("", "xime").is_none());
+        // 与剪贴板路径不同文件、不同目录，MKCOL 只建到 bbvoxi 这一级
+        let backup = build_backup_url("https://host/dav/", "xime_backup").unwrap();
+        assert_ne!(
+            backup,
+            build_file_url("https://host/dav/", "xime_backup").unwrap()
+        );
+        assert_eq!(
+            dir_urls_to_create("https://host/dav/", &backup),
+            vec![
+                "https://host/dav/xime_backup".to_string(),
+                "https://host/dav/xime_backup/bbvoxi".to_string(),
+            ]
+        );
     }
 
     #[test]

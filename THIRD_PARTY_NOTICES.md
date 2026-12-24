@@ -1,6 +1,6 @@
 # BBVoxi 第三方组件、版权与许可证声明
 
-适用范围：BBVoxi **1.9.1** 源码仓库与发布的可执行文件。
+适用范围：BBVoxi **1.9.2** 源码仓库与发布的可执行文件。
 BBVoxi 自身代码以 **GPL-3.0-or-later** 发布，完整条款见根目录 [LICENSE](./LICENSE)（GNU 官方 `gpl-3.0.txt` 原文，SHA-256 `3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986`）。
 
 本文件汇总随项目分发的主要第三方组件、内嵌素材与对应许可证。各组件的版权归各自作者所有；**具体许可证与版本以 `Cargo.lock` 锁定的实际依赖版本为准**。
@@ -53,6 +53,7 @@ BBVoxi 自身代码以 **GPL-3.0-or-later** 发布，完整条款见根目录 [L
 - 原字体：**M PLUS Rounded 1c ExtraBold**，Copyright 2021 The M+ FONTS Project Authors（<https://github.com/coz-m/MPLUS_FONTS>）。
 - 许可证：**SIL Open Font License 1.1**（完整原文已保留在 `assets/fonts/OFL.txt`）。
 - 使用方式：裁剪为仅保留数字与冒号的子集，重命名为 `BBVoxiHudDigits.ttf`；不再使用原字体保留名称，仅用于悬浮条计时显示。
+- 系统字体（Segoe UI / 微软雅黑等）**不随本软件分发**：v1.9.2 起运行时以只读文件映射读取本机 Windows 自带字体文件（`C:\Windows\Fonts\`），项目与发布包不包含这些字体文件，也不修改字体文件。
 
 ### 2. egui 默认字体（随 `eframe` 的 `default_fonts` 编入 EXE）
 

@@ -16,6 +16,10 @@ const BACKUP_VERSION: u32 = 1;
 /// 备份固定放在 exe 同目录，文件名固定，导出覆盖、导入读它
 pub const BACKUP_FILE_NAME: &str = "bbvoxi-backup.json";
 
+/// 云端完整备份格式标识（与只含配置的本地备份 `bbvoxi-backup` 区分）
+const FULL_BACKUP_FORMAT: &str = "bbvoxi-full-backup";
+const FULL_BACKUP_VERSION: u32 = 1;
+
 #[derive(Debug, Serialize, Deserialize)]
 struct BackupFile {
     format: String,
@@ -132,6 +136,128 @@ fn read_backup(path: &Path) -> Result<ImportPreview> {
         exported_at: file.exported_at,
         app_version: file.app_version,
         path: path.to_path_buf(),
+    })
+}
+
+// —— 云端完整备份（配置 + 历史记录 + 性能统计）——
+
+/// 落盘的完整备份文件结构：比本地配置备份多了历史记录与性能统计。
+#[derive(Debug, Serialize, Deserialize)]
+struct FullBackupFile {
+    format: String,
+    format_version: u32,
+    exported_at: String,
+    app_version: String,
+    config: Config,
+    #[serde(default)]
+    history: HistoryFile,
+    #[serde(default)]
+    perf: serde_json::Value,
+}
+
+/// 历史记录落盘结构（与 history.json 同构）
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct HistoryFile {
+    entries: Vec<crate::history::Entry>,
+}
+
+/// 云端完整备份解析并校验后的结果（恢复确认弹窗用）
+#[derive(Debug, Clone)]
+pub struct FullBackupPreview {
+    pub config: Config,
+    pub exported_at: String,
+    pub app_version: String,
+    pub history: Vec<crate::history::Entry>,
+    pub perf: serde_json::Value,
+}
+
+impl FullBackupPreview {
+    pub fn hotword_count(&self) -> usize {
+        crate::asr::hotword_list(&self.config.options.hotwords).len()
+    }
+    pub fn sensitive_count(&self) -> usize {
+        crate::asr::hotword_list(&self.config.options.sensitive_words).len()
+    }
+    pub fn has_any_key(&self) -> bool {
+        !self.config.qwen.api_key.trim().is_empty()
+            || !self.config.doubao.api_key.trim().is_empty()
+            || !self.config.tencent.app_id.trim().is_empty()
+            || !self.config.tencent.secret_id.trim().is_empty()
+            || !self.config.tencent.secret_key.trim().is_empty()
+            || !self.config.tencent.api_key.trim().is_empty()
+    }
+    pub fn history_count(&self) -> usize {
+        self.history.len()
+    }
+}
+
+/// 把当前全部数据打包成云端完整备份 JSON。
+///
+/// 与本地配置备份同一安全口径：**WebDAV 密码（明文与 DPAPI 密文）不进入备份**；
+/// 三家 API Key 是明文（恢复后要能直接使用），界面会提醒主人不要外传备份文件。
+pub fn build_full_backup(
+    cfg: &Config,
+    history: &[crate::history::Entry],
+    perf: serde_json::Value,
+) -> Result<Vec<u8>> {
+    let mut exported = cfg.clone();
+    exported.webdav.clear_password();
+    let mut entries = history.to_vec();
+    entries.truncate(crate::history::MAX_ENTRIES);
+    let file = FullBackupFile {
+        format: FULL_BACKUP_FORMAT.to_string(),
+        format_version: FULL_BACKUP_VERSION,
+        exported_at: crate::history::now_local_timestamp(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        config: exported,
+        history: HistoryFile { entries },
+        perf,
+    };
+    serde_json::to_vec_pretty(&file).context("序列化云端备份失败")
+}
+
+/// 解析并校验从云端下载的完整备份：格式、版本、配置（含快捷键）、历史、性能统计
+/// 全部先校验通过，才允许主人确认覆盖本机数据。
+pub fn parse_full_backup(bytes: &[u8]) -> Result<FullBackupPreview> {
+    let raw: serde_json::Value =
+        serde_json::from_slice(bytes).context("云端备份不是合法的 JSON（可能已损坏）")?;
+    if raw.get("format").and_then(|v| v.as_str()) != Some(FULL_BACKUP_FORMAT) {
+        bail!("这不是 BBVoxi 的云端完整备份文件");
+    }
+    // 版本号先于完整反序列化检查：未来新版备份里出现本版不认识的字段时，
+    // 要提示「版本较新，请先升级软件」，而不是误导成「内容格式不对」。
+    let version_num = raw
+        .get("format_version")
+        .and_then(|v| v.as_u64())
+        .context("云端备份缺少有效的 format_version")?;
+    if version_num > FULL_BACKUP_VERSION as u64 {
+        bail!(
+            "云端备份版本较新（v{}），当前软件最高支持 v{}，请先升级软件",
+            version_num,
+            FULL_BACKUP_VERSION
+        );
+    }
+    if version_num == 0 {
+        bail!("云端备份版本无效（0）");
+    }
+    let file: FullBackupFile =
+        serde_json::from_value(raw).context("云端备份内容不完整或格式不对")?;
+    if file.format_version != version_num as u32 {
+        bail!("云端备份版本号格式不正确");
+    }
+    let config = crate::config::normalize_imported(file.config);
+    crate::hotkey::parse(&config.hotkey).context("云端备份里的快捷键格式无效，已拒绝恢复")?;
+    crate::perf::validate_backup_json(&file.perf)
+        .map_err(|e| anyhow::anyhow!("云端备份里的性能统计无效：{e}"))?;
+    let mut history = file.history.entries;
+    history.truncate(crate::history::MAX_ENTRIES);
+    Ok(FullBackupPreview {
+        config,
+        exported_at: file.exported_at,
+        app_version: file.app_version,
+        history,
+        perf: file.perf,
     })
 }
 
@@ -359,5 +485,128 @@ mod tests {
             crate::config::DOUBAO_RESOURCE
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 云端完整备份：配置 + 历史 + 性能统计能完整还原；WebDAV 密码绝不进入备份。
+    #[test]
+    fn full_backup_roundtrip_and_never_contains_webdav_password() {
+        let mut cfg = sample_cfg();
+        cfg.webdav.enabled = true;
+        cfg.webdav.server_url = "https://dav.example.com/dav".into();
+        cfg.webdav.username = "alice".into();
+        cfg.webdav.password = "绝不该上传的密码".into();
+        cfg.webdav.password_enc = "ZmFrZS1kcGFwaQ==".into();
+        let history = vec![
+            crate::history::Entry {
+                at: "2026-12-24 10:00:00".into(),
+                ms: 800,
+                text: "第一条".into(),
+            },
+            crate::history::Entry {
+                at: "2026-12-24 10:01:00".into(),
+                ms: 900,
+                text: "第二条".into(),
+            },
+        ];
+        let perf = serde_json::json!({
+            "version": crate::perf::PERF_FILE_VERSION,
+            "models": [],
+            "successes": 3,
+            "failures": 1,
+        });
+        let bytes = build_full_backup(&cfg, &history, perf.clone()).unwrap();
+        let raw = String::from_utf8(bytes.clone()).unwrap();
+        assert!(!raw.contains("绝不该上传的密码"), "备份不能有明文密码");
+        assert!(!raw.contains("password_enc"), "备份不能带 DPAPI 密文");
+        assert!(!raw.contains("ZmFrZS1kcGFwaQ=="), "密文值也不能出现");
+        assert!(raw.contains("sk-qwen-test"), "API Key 要随备份保存");
+
+        let preview = parse_full_backup(&bytes).unwrap();
+        assert_eq!(
+            preview.config,
+            crate::config::normalize_imported(cfg.clone())
+        );
+        assert!(preview.config.webdav.password.is_empty());
+        assert!(preview.config.webdav.password_enc.is_empty());
+        assert_eq!(preview.history, history);
+        assert_eq!(preview.history_count(), 2);
+        assert_eq!(preview.perf, perf);
+        assert_eq!(preview.hotword_count(), 2);
+        assert_eq!(preview.sensitive_count(), 2);
+        assert!(preview.has_any_key());
+        assert_eq!(preview.app_version, env!("CARGO_PKG_VERSION"));
+        assert!(!preview.exported_at.is_empty());
+    }
+
+    /// 云端备份格式不对 / 损坏 / 版本较新 / 性能统计无效 / 快捷键非法都要拒绝。
+    #[test]
+    fn full_backup_rejects_bad_format_version_and_payload() {
+        let raw = serde_json::json!({
+            "format": "other",
+            "format_version": 1,
+        });
+        let err = parse_full_backup(raw.to_string().as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("不是 BBVoxi"), "{err}");
+
+        let err = parse_full_backup(b"not json").unwrap_err().to_string();
+        assert!(err.contains("JSON"), "{err}");
+
+        let maybe = |format_version: u64, config: serde_json::Value, perf: serde_json::Value| {
+            serde_json::json!({
+                "format": FULL_BACKUP_FORMAT,
+                "format_version": format_version,
+                "exported_at": "2026-12-24 12:00:00",
+                "app_version": "9.9.9",
+                "config": config,
+                "history": {"entries": []},
+                "perf": perf,
+            })
+            .to_string()
+        };
+
+        // 未来版本：先报版本较新，不误报内容格式错误
+        let future = maybe(
+            2,
+            serde_json::json!({"provider": "future_provider"}),
+            serde_json::json!({}),
+        );
+        let err = parse_full_backup(future.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("版本较新"), "{err}");
+
+        // 版本 0：无效
+        let zero = maybe(0, serde_json::json!({}), serde_json::json!({}));
+        let err = parse_full_backup(zero.as_bytes()).unwrap_err().to_string();
+        assert!(err.contains("无效"), "{err}");
+
+        // 快捷键非法：拒绝恢复
+        let bad_hotkey = maybe(
+            1,
+            serde_json::json!({"hotkey": "只按一个键"}),
+            serde_json::json!({"version": crate::perf::PERF_FILE_VERSION}),
+        );
+        let err = parse_full_backup(bad_hotkey.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("快捷键"), "{err}");
+
+        // 缺少性能统计 / 性能统计版本较新：拒绝恢复
+        let missing_perf = maybe(1, serde_json::json!({}), serde_json::Value::Null);
+        let err = parse_full_backup(missing_perf.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("性能统计"), "{err}");
+        let future_perf = maybe(
+            1,
+            serde_json::json!({}),
+            serde_json::json!({"version": crate::perf::PERF_FILE_VERSION + 1}),
+        );
+        let err = parse_full_backup(future_perf.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("版本较新"), "{err}");
     }
 }

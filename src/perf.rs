@@ -996,6 +996,31 @@ impl Perf {
         Ok(())
     }
 
+    /// 导出性能统计的落盘结构副本（云端备份用；不修改内存与磁盘）。
+    pub fn export_backup_json(&self) -> Result<serde_json::Value, String> {
+        let guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        serde_json::to_value(&*guard).map_err(|e| format!("序列化性能统计失败：{e}"))
+    }
+
+    /// 用备份里的性能统计整份替换当前数据并立刻写盘（云端恢复备份用）。
+    /// 写盘失败时回滚内存，避免界面显示已恢复而磁盘还是旧数据。
+    pub fn replace_from_backup_json(&self, value: serde_json::Value) -> Result<(), String> {
+        let next = parse_backup_disk(value)?;
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (before, after) = {
+            let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+            let before = std::mem::replace(&mut *guard, next);
+            (before, guard.clone())
+        };
+        if let Err(e) = self.persist(&after) {
+            let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = before;
+            crate::log::log(format!("恢复性能统计写盘失败，已保留内存中的原数据：{e}"));
+            return Err(e);
+        }
+        Ok(())
+    }
+
     fn persist(&self, disk: &Disk) -> Result<(), String> {
         let Some(path) = &self.path else {
             return Ok(());
@@ -1084,6 +1109,37 @@ fn normalize(d: &mut Disk) {
         merged_providers.sort_by_key(|x| x.provider);
         bucket.providers = merged_providers;
     }
+}
+
+/// 把备份里的 `perf` JSON 解析成整理后的落盘结构（版本检查、合并重复、清理非法单价、
+/// 丢弃过旧时间片）。只做纯数据校验，不改内存与磁盘。
+fn parse_backup_disk(value: serde_json::Value) -> Result<Disk, String> {
+    if value.is_null() {
+        return Err("备份里没有性能统计数据".into());
+    }
+    let version = value
+        .get("version")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| "性能统计数据缺少有效的版本号".to_string())?;
+    if version == 0 {
+        return Err("性能统计数据版本无效（0）".into());
+    }
+    if version > PERF_FILE_VERSION as u64 {
+        return Err(format!(
+            "性能统计版本较新（v{version}），当前软件最高支持 v{PERF_FILE_VERSION}，请先升级软件"
+        ));
+    }
+    let mut disk: Disk =
+        serde_json::from_value(value).map_err(|e| format!("性能统计数据格式不对：{e}"))?;
+    disk.version = PERF_FILE_VERSION;
+    normalize(&mut disk);
+    prune_buckets(&mut disk, now_unix_secs());
+    Ok(disk)
+}
+
+/// 校验备份里的性能统计 JSON（不修改当前数据；云端恢复确认前先调用）
+pub fn validate_backup_json(value: &serde_json::Value) -> Result<(), String> {
+    parse_backup_disk(value.clone()).map(|_| ())
 }
 
 /// 把底层错误文本整理成可以落盘/展示的脱敏短句：
@@ -2490,6 +2546,69 @@ mod tests {
         assert_eq!(final_snap.successes, 0);
         assert_eq!(final_snap.failures, 0);
         assert!(final_snap.models.iter().any(|m| m.model == "d"));
+        cleanup(&dir);
+    }
+
+    /// 云端备份：导出的 JSON 能整份还原（内存 + 磁盘）；坏/缺版本/过新版本的数据
+    /// 必须被拒绝，且不能改动现有统计。
+    #[test]
+    fn backup_export_and_replace_roundtrip_and_rejects_bad_payload() {
+        let dir = test_dir("backup_replace");
+        let path = dir.join("perf.json");
+        let perf = Perf::load_from(path.clone());
+        perf.record_session_with_chars(
+            Provider::Qwen,
+            "m1",
+            12_000,
+            Outcome::Success,
+            Some(100),
+            Some(200),
+            8,
+        );
+        perf.set_price(Provider::Qwen, "m1", Some(1.5)).unwrap();
+        let exported = perf.export_backup_json().unwrap();
+        validate_backup_json(&exported).expect("导出的数据必须能通过备份校验");
+
+        let target = Perf::load_from(path.clone());
+        target.record_session(
+            Provider::Doubao,
+            "old",
+            500,
+            Outcome::Failure {
+                reason: "x".into(),
+                explanation: "y".into(),
+            },
+            None,
+            None,
+        );
+        target.replace_from_backup_json(exported.clone()).unwrap();
+        assert_eq!(
+            target.snapshot(),
+            perf.snapshot(),
+            "整份替换后内存数据应与备份一致"
+        );
+        assert_eq!(
+            Perf::load_from(path.clone()).snapshot(),
+            perf.snapshot(),
+            "恢复后重启必须还是备份里的数据"
+        );
+
+        // 空值 / 缺少版本号 / 版本过高：拒绝并保持现有数据不动
+        assert!(validate_backup_json(&serde_json::Value::Null).is_err());
+        let no_version = serde_json::json!({"models": []});
+        assert!(validate_backup_json(&no_version).is_err());
+        let mut future = exported.clone();
+        future["version"] = serde_json::json!(PERF_FILE_VERSION + 1);
+        let err = validate_backup_json(&future).unwrap_err();
+        assert!(err.contains("版本较新"), "过新版本要提示升级：{err}");
+        for bad in [serde_json::Value::Null, no_version, future] {
+            assert!(target.replace_from_backup_json(bad).is_err());
+            assert_eq!(
+                target.snapshot(),
+                perf.snapshot(),
+                "恢复失败时现有统计必须保持原样"
+            );
+        }
         cleanup(&dir);
     }
 }
