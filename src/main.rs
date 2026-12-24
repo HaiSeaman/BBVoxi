@@ -496,6 +496,8 @@ enum TrayMenuState {
 struct App {
     settings: ui::SettingsApp,
     shared: Arc<Shared>,
+    /// 插件系统管理器（退出时显式关闭，回收全部插件子进程）
+    plugins: plugins::PluginManager,
     /// 设备互联后台服务控制器（退出时显式关闭，避免留下监听线程）
     clipboard_sync: Arc<clipboard_sync::ClipboardSync>,
     /// WebDAV 云端剪贴板同步后台控制器（独立于 P2P，退出时同样显式关闭）
@@ -567,7 +569,10 @@ impl App {
             perf::Perf::load_default(),
         ));
         let cfg_shared = Arc::new(Mutex::new(cfg.clone()));
-        let cmd_tx = session::spawn(cfg_shared.clone(), shared.clone());
+        // 插件系统（v1）：只扫描一次程序目录，不启动任何插件进程。
+        // 没有任何已启用插件时，事件/文本钩子都是一次原子读直接返回，零后台线程零进程。
+        let plugins = plugins::PluginManager::with_default_dirs();
+        let cmd_tx = session::spawn(cfg_shared.clone(), shared.clone(), Some(plugins.clone()));
         let paused = Arc::new(AtomicBool::new(false));
         let overlay = overlay::OverlayBridge::new(shared.clone(), cfg_shared.clone());
         let locked = cfg.options.overlay_locked;
@@ -607,7 +612,11 @@ impl App {
             paused.clone(),
             clipboard_sync.clone(),
             webdav_sync.clone(),
+            plugins.clone(),
         );
+        // 启动事件：只异步派发给「已启用 + 已授权 receive_events + 订阅 app_start」的插件。
+        // 没装/没启用插件时内部快速返回，不创建线程也不启动任何进程。
+        plugins.dispatch_event(plugins::protocol::EVENT_APP_START, serde_json::json!({}));
 
         // 托盘菜单事件：由托盘库回调线程写队列并立刻叫醒界面（替代主循环 10Hz 空转轮询）
         let menu_ctx = cc.egui_ctx.clone();
@@ -670,6 +679,7 @@ impl App {
         Self {
             settings,
             shared,
+            plugins,
             clipboard_sync,
             webdav_sync,
             cfg_shared,
@@ -755,6 +765,14 @@ impl App {
         self.settings.on_settings_hidden();
         self.settings.dismiss_transient_dialogs();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    /// 程序退出前收尾插件系统：先向正在运行的已订阅插件发退出事件（绝不为发事件
+    /// 启动新进程），再停掉全部插件进程并唤醒空闲调度线程退出。
+    fn shutdown_plugins(&self) {
+        self.plugins
+            .dispatch_event_to_running(plugins::protocol::EVENT_APP_EXIT, serde_json::json!({}));
+        self.plugins.shutdown();
     }
 
     /// 托盘图标与菜单文案跟随录音状态
@@ -999,6 +1017,7 @@ impl eframe::App for App {
                 log::log("更新完成，退出本进程交给新版本");
                 self.clipboard_sync.shutdown();
                 self.webdav_sync.shutdown();
+                self.shutdown_plugins();
                 self.tray = None;
                 std::process::exit(0);
             }
@@ -1063,6 +1082,7 @@ impl eframe::App for App {
                     log::log("用户退出");
                     self.clipboard_sync.shutdown();
                     self.webdav_sync.shutdown();
+                    self.shutdown_plugins();
                     self.tray = None; // 先析构托盘图标：process::exit 不跑 Drop，图标会一直残留在托盘
                     std::process::exit(0);
                 }

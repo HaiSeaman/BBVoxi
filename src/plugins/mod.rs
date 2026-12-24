@@ -22,5 +22,7 @@ pub mod protocol;
 pub mod runtime;
 pub mod transport;
 
+pub use manager::PluginManager;
+
 #[cfg(test)]
 pub mod test_support;

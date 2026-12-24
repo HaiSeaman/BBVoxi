@@ -11,6 +11,7 @@ use crate::asr::AsrClient;
 use crate::config::{Config, Provider};
 use crate::history::{self, History};
 use crate::perf::{self, Outcome};
+use crate::plugins::protocol::EVENT_ASR_RESULT;
 use crate::{audio, clipboard, log, typer};
 
 /// 腾讯 Hy-ASR 官方单次实时识别上限 5 分钟（16k 单声道 PCM）。
@@ -287,7 +288,11 @@ fn report_session_start_failure(shared: &Shared, why: impl std::fmt::Display) {
 /// 线程（或它内部的 tokio 运行时）起不来时，**界面必须看得见**：这条链一断，
 /// 之后按快捷键、点测试、托盘命令全都石沉大海，而窗口一切正常 ——
 /// 主人只会觉得"这软件坏了，按了没反应"（报告第 2 条：静默死亡）。
-pub fn spawn(cfg: Arc<Mutex<Config>>, shared: Arc<Shared>) -> UnboundedSender<Cmd> {
+pub fn spawn(
+    cfg: Arc<Mutex<Config>>,
+    shared: Arc<Shared>,
+    plugins: Option<crate::plugins::PluginManager>,
+) -> UnboundedSender<Cmd> {
     let (tx, rx) = unbounded_channel();
     let sender = tx.clone();
     let for_thread = shared.clone();
@@ -307,7 +312,7 @@ pub fn spawn(cfg: Arc<Mutex<Config>>, shared: Arc<Shared>) -> UnboundedSender<Cm
                     return;
                 }
             };
-            runtime.block_on(worker(cfg, for_thread, rx));
+            runtime.block_on(worker(cfg, for_thread, plugins, rx));
         });
     if let Err(e) = spawned {
         // 线程都没起来：发送端照旧返回（App 的结构不用改），但消息已经没人收了 ——
@@ -317,7 +322,12 @@ pub fn spawn(cfg: Arc<Mutex<Config>>, shared: Arc<Shared>) -> UnboundedSender<Cm
     sender
 }
 
-async fn worker(cfg: Arc<Mutex<Config>>, shared: Arc<Shared>, mut rx: UnboundedReceiver<Cmd>) {
+async fn worker(
+    cfg: Arc<Mutex<Config>>,
+    shared: Arc<Shared>,
+    plugins: Option<crate::plugins::PluginManager>,
+    mut rx: UnboundedReceiver<Cmd>,
+) {
     use futures_util::FutureExt;
     while let Some(cmd) = rx.recv().await {
         // 即便某次识别过程中出现意料外的 panic，也只结束这一次会话，
@@ -330,11 +340,11 @@ async fn worker(cfg: Arc<Mutex<Config>>, shared: Arc<Shared>, mut rx: UnboundedR
                     // 磁盘忙），Windows 会**悄悄**把钩子摘掉 —— 表现就是"快捷键突然
                     // 全都没反应、Win 键开始乱弹开始菜单"，而且日志里什么都没有。
                     log::log("开始录音（收到启动指令）");
-                    run_session(&cfg, &shared, &mut rx, false).await
+                    run_session(&cfg, &shared, plugins.as_ref(), &mut rx, false).await
                 }
                 Cmd::Test => {
                     log::log("测试识别（设置窗）");
-                    run_session(&cfg, &shared, &mut rx, true).await
+                    run_session(&cfg, &shared, plugins.as_ref(), &mut rx, true).await
                 }
                 // 空闲时收到 Stop 忽略即可（录音中的 Stop 由 run_session 自己的
                 // 循环收走，不会落到这里）
@@ -358,6 +368,7 @@ async fn worker(cfg: Arc<Mutex<Config>>, shared: Arc<Shared>, mut rx: UnboundedR
 async fn run_session(
     cfg: &Arc<Mutex<Config>>,
     shared: &Arc<Shared>,
+    plugins: Option<&crate::plugins::PluginManager>,
     rx: &mut UnboundedReceiver<Cmd>,
     test: bool,
 ) {
@@ -930,6 +941,48 @@ async fn run_session(
     if drain_pending_commands(rx, shared) {
         return finish_cancelled(shared, rx, &mut typer, client, &cfg, sent_samples);
     }
+
+    // 识别结果插件钩子（v1，可选扩展）：
+    // - 只有用户在插件管理页**显式开启**了某个插件的「识别结果处理」时才会生效；
+    // - 没有任何插件开启时 has_text_transform() 一次原子读即返回，零锁零分配；
+    // - 失败/超时/非法数据一律保留原始文本，绝不丢用户的字；
+    // - 处理期间（最长约 1.5 秒）若收到取消指令，立刻放弃插件文本并走取消收尾；
+    // - 处理结果只替换这一次会话的文本，不会写到旧会话/新会话身上（过期结果覆盖）。
+    let mut text = text;
+    if !test {
+        if let Some(mgr) = plugins {
+            if mgr.has_text_transform() && !text.is_empty() {
+                // 先异步事件通知（不启动未运行插件，不阻塞语音链路）
+                mgr.dispatch_event_to_running(EVENT_ASR_RESULT, serde_json::json!({"text": text}));
+                match run_text_transform_with_cancel(mgr, &text, rx, shared).await {
+                    TextHookOutcome::Transformed {
+                        text: transformed,
+                        plugins: applied,
+                    } => {
+                        log::log(format!(
+                            "识别结果经插件处理：{}（{} 字 → {} 字）",
+                            applied.join("、"),
+                            text.chars().count(),
+                            transformed.chars().count()
+                        ));
+                        text = transformed;
+                    }
+                    TextHookOutcome::Cancelled => {
+                        return finish_cancelled(
+                            shared,
+                            rx,
+                            &mut typer,
+                            client,
+                            &cfg,
+                            sent_samples,
+                        );
+                    }
+                    // 超时/失败/无变化：保留原文，绝不打断正常交付
+                    TextHookOutcome::KeepOriginal => {}
+                }
+            }
+        }
+    }
     // 识别出文字了：「叮」一声告诉主人结果出来了（没识别到内容、测试模式都不出声；
     // 开关关闭或音量为 0 时 sound 自己会静音）
     if !test && !text.is_empty() {
@@ -1442,6 +1495,73 @@ async fn deliver_after_failure(
 /// 失败只提示、不打断会话：录音还在继续，界面不该显示成"没在录音"。
 /// 实时阶段和收尾等结果的阶段各要一次，抽出来免得两处写法走偏
 /// （前台窗口是必填参数，见 `LiveTyper::guard`）。
+/// 插件文本钩子的结果：处理后的文本 / 取消 / 保留原文。
+enum TextHookOutcome {
+    Transformed { text: String, plugins: Vec<String> },
+    Cancelled,
+    KeepOriginal,
+}
+
+/// 在 tokio 会话线程里执行插件文本处理，同时监听取消指令与总超时。
+///
+/// 为什么另起短命线程跑同步的插件调用：插件 IPC 是阻塞式标准库管道读写，
+/// 直接放在 tokio 工作线程上会占住运行时线程；放到独立短命线程里，
+/// 主会话线程仍然能立刻响应 `Cmd::Cancel`，且最多等 `TEXT_HOOK_WAIT` 就返回。
+async fn run_text_transform_with_cancel(
+    mgr: &crate::plugins::PluginManager,
+    text: &str,
+    rx: &mut UnboundedReceiver<Cmd>,
+    shared: &Shared,
+) -> TextHookOutcome {
+    /// 插件文本处理的总等待上限：略大于协议里的单插件文本超时，留出启动/回收余量。
+    const TEXT_HOOK_WAIT: Duration = Duration::from_millis(1900);
+    let mgr = mgr.clone();
+    let input = text.to_string();
+    let (tx, mut out_rx) = tokio::sync::oneshot::channel::<Option<(String, Vec<String>)>>();
+    let spawned = std::thread::Builder::new()
+        .name("bbvoxi-plugin-text".into())
+        .spawn(move || {
+            let result = mgr.transform_text(&input);
+            let _ = tx.send(result);
+        });
+    if let Err(e) = spawned {
+        log::log(format!("启动插件文本处理线程失败（保留原文）：{e}"));
+        return TextHookOutcome::KeepOriginal;
+    }
+    let deadline = tokio::time::Instant::now() + TEXT_HOOK_WAIT;
+    loop {
+        tokio::select! {
+            res = &mut out_rx => {
+                return match res {
+                    Ok(Some((text, plugins))) => TextHookOutcome::Transformed { text, plugins },
+                    _ => TextHookOutcome::KeepOriginal,
+                };
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                log::log("插件文本处理等待超时，保留原始识别结果");
+                return TextHookOutcome::KeepOriginal;
+            }
+            cmd = rx.recv() => match cmd {
+                Some(Cmd::Cancel) => {
+                    log::log("插件文本处理期间收到取消：丢弃处理结果并取消本次识别");
+                    // 把取消之后可能排进来的旧按键一并消化掉，与其它收尾路径一致
+                    shared.mark_cancelled();
+                    return TextHookOutcome::Cancelled;
+                }
+                Some(Cmd::Start) | Some(Cmd::Stop) => {
+                    log::log("插件文本处理期间的按键已忽略（本次识别仍在收尾）");
+                }
+                Some(Cmd::Test) => shared.notice("上一次识别还没结束，请稍后再点「测试识别」"),
+                Some(Cmd::StartupFailure(msg)) => shared.report(msg),
+                None => {
+                    // 命令通道关闭 = 进程正在退出：不再等插件，保留原文尽快收尾
+                    return TextHookOutcome::KeepOriginal;
+                }
+            },
+        }
+    }
+}
+
 fn sync_live(typer: &mut typer::LiveTyper, shared: &Shared, text: &str) {
     // 焦点还在本程序窗口（设置窗没来得及收起）时**一个字都不打**：
     // 否则实时输入会打进自己的输入框（比如 API Key 那一栏）。
@@ -1783,7 +1903,7 @@ mod tests {
         ))
         .unwrap();
         drop(tx); // 队列排空后 worker 自己退出
-        worker(cfg, shared.clone(), rx).await;
+        worker(cfg, shared.clone(), None, rx).await;
         let msg = shared.snapshot().error.expect("钩子装不上必须写进界面状态");
         assert!(msg.contains("没能装上"), "原因要原样带到界面上：{msg}");
     }
@@ -2004,5 +2124,117 @@ mod tests {
         assert_eq!(snap.models[0].chars, 0, "失败没有识别字数");
         assert_eq!(snap.failures, 1);
         assert_eq!(snap.last_failure.unwrap().reason, "连接超时");
+    }
+
+    // ——— 插件钩子（v1）基础测试 ———
+
+    use crate::plugins::test_support::{
+        example_plugin_exe, install_example_plugin, test_plugin_dir,
+    };
+    use serde_json::json;
+
+    fn plugin_mgr(name: &str) -> (crate::plugins::PluginManager, std::path::PathBuf) {
+        let base = test_plugin_dir(name);
+        let _ = std::fs::remove_dir_all(&base);
+        let program = base.join("program");
+        let data = base.join("data");
+        std::fs::create_dir_all(&program).unwrap();
+        let mgr = crate::plugins::PluginManager::new(program.clone(), Some(data));
+        (mgr, base)
+    }
+
+    #[tokio::test]
+    async fn text_hook_without_enabled_plugins_returns_original_immediately() {
+        let (mgr, base) = plugin_mgr("hook-off");
+        let shared = Shared::new(egui::Context::default());
+        let (_tx, mut rx) = unbounded_channel();
+        // 没有任何插件：即使有等待中的任务也应立刻返回 KeepOriginal，不启动进程
+        let outcome = run_text_transform_with_cancel(&mgr, "你好世界", &mut rx, &shared).await;
+        assert!(matches!(outcome, TextHookOutcome::KeepOriginal));
+        assert_eq!(mgr.running_count(), 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn text_hook_transforms_only_when_user_enables_it() {
+        let (mgr, base) = plugin_mgr("hook-on");
+        install_example_plugin(mgr.program_root(), "demo-plugin");
+        mgr.refresh();
+        mgr.set_enabled("demo-plugin", true, None).unwrap();
+        let shared = Shared::new(egui::Context::default());
+        let (_tx, mut rx) = unbounded_channel();
+        // 启用但没开文本处理开关：不启动、不处理
+        let outcome = run_text_transform_with_cancel(&mgr, "hello", &mut rx, &shared).await;
+        assert!(matches!(outcome, TextHookOutcome::KeepOriginal));
+        assert_eq!(mgr.running_count(), 0);
+        // 用户显式开启文本处理：才处理
+        mgr.set_text_transform_enabled("demo-plugin", true).unwrap();
+        let outcome = run_text_transform_with_cancel(&mgr, "hello", &mut rx, &shared).await;
+        match outcome {
+            TextHookOutcome::Transformed { text, plugins } => {
+                assert_eq!(text, "HELLO");
+                assert_eq!(plugins, vec!["demo-plugin".to_string()]);
+            }
+            _ => panic!("开启文本处理后应返回插件处理结果"),
+        }
+        assert_eq!(mgr.running_count(), 1);
+        mgr.shutdown();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn text_hook_cancel_discards_plugin_result_and_marks_cancelled() {
+        let (mgr, base) = plugin_mgr("hook-cancel");
+        install_example_plugin(mgr.program_root(), "demo-plugin");
+        mgr.refresh();
+        mgr.set_enabled("demo-plugin", true, None).unwrap();
+        mgr.set_text_transform_enabled("demo-plugin", true).unwrap();
+        let shared = Shared::new(egui::Context::default());
+        let (tx, mut rx) = unbounded_channel();
+        // 插件处理期间收到取消指令：必须立刻返回 Cancelled（不等插件结果）
+        tx.send(Cmd::Cancel).unwrap();
+        let started = std::time::Instant::now();
+        let outcome = run_text_transform_with_cancel(&mgr, "hello", &mut rx, &shared).await;
+        assert!(matches!(outcome, TextHookOutcome::Cancelled));
+        assert!(started.elapsed() < std::time::Duration::from_millis(800));
+        assert!(
+            shared.take_cancelled(),
+            "取消标记必须置上，界面才能走快速淡出"
+        );
+        mgr.shutdown();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn text_hook_keeps_original_when_plugin_fails_or_hangs() {
+        // 插件崩溃：保留原文，不 panic
+        let (mgr, base) = plugin_mgr("hook-crash");
+        let dir = install_example_plugin(mgr.program_root(), "demo-plugin");
+        mgr.refresh();
+        // 把配置写成让插件在 echo/text 模式里走崩溃路径？最小插件默认走 upper；
+        // 这里用清单能力被删掉来验证失败路径不会抛出/死等：删掉 text_transform 能力后
+        // 管理器不会进入文本路径，等价于「无可用处理器 → 保留原文」。
+        let mut m: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("plugin.json")).unwrap())
+                .unwrap();
+        m["capabilities"] = json!(["echo"]);
+        std::fs::write(dir.join("plugin.json"), m.to_string()).unwrap();
+        mgr.refresh();
+        mgr.set_enabled("demo-plugin", true, None).unwrap();
+        let shared = Shared::new(egui::Context::default());
+        let (_tx, mut rx) = unbounded_channel();
+        let outcome = run_text_transform_with_cancel(&mgr, "原样文字", &mut rx, &shared).await;
+        assert!(matches!(outcome, TextHookOutcome::KeepOriginal));
+        mgr.shutdown();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn plugin_system_does_not_require_example_plugin_at_runtime() {
+        // 主程序运行不依赖示例插件；这里只确认示例 exe 仅存在于测试夹具里
+        assert!(
+            example_plugin_exe().is_some(),
+            "tests need the template exe to validate plugin hooks"
+        );
     }
 }

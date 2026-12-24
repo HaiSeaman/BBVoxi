@@ -534,6 +534,10 @@ pub struct SettingsApp {
     clipboard_sync: Arc<ClipboardSync>,
     /// WebDAV 云端剪贴板同步控制器（独立后台线程，与 P2P 互不影响）
     webdav_sync: Arc<WebdavService>,
+    /// 插件系统管理器（发现/启用禁用/安装卸载/权限授权、按需启动与空闲退出）
+    /// 阶段六「插件管理」页接入后去掉这行 allow
+    #[allow(dead_code)]
+    plugins: crate::plugins::PluginManager,
     /// 输入手机配对码的文本框
     p2p_code_input: String,
     /// 配对码输入格式错误（前端即时校验，不经过后台）
@@ -560,6 +564,7 @@ pub struct SettingsApp {
 }
 
 impl SettingsApp {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cfg: Config,
         shared_cfg: Arc<Mutex<Config>>,
@@ -568,6 +573,7 @@ impl SettingsApp {
         paused: Arc<AtomicBool>,
         clipboard_sync: Arc<ClipboardSync>,
         webdav_sync: Arc<WebdavService>,
+        plugins: crate::plugins::PluginManager,
     ) -> Self {
         let autostart = autostart::is_enabled();
         let saved = cfg.clone();
@@ -605,6 +611,7 @@ impl SettingsApp {
             overlay_pos_reset: false,
             clipboard_sync,
             webdav_sync,
+            plugins,
             p2p_code_input: String::new(),
             p2p_error: None,
             p2p_remove_confirm: None,
@@ -6565,6 +6572,7 @@ mod test_util {
             Arc::new(AtomicBool::new(false)),
             ClipboardSync::for_tests(),
             WebdavService::for_tests(),
+            crate::plugins::PluginManager::for_tests(),
         )
     }
 }

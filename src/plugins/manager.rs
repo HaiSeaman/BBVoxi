@@ -247,6 +247,17 @@ impl PluginManager {
         Self::new(program_root, super::config::plugins_data_root())
     }
 
+    /// 界面单元测试用：不扫描真实插件目录、不启动进程、不碰真实用户数据目录。
+    #[cfg(test)]
+    pub fn for_tests() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "bbvoxi-plugins-ui-test-{}-{}",
+            std::process::id(),
+            super::protocol::next_request_id()
+        ));
+        Self::new(root.join("program"), Some(root.join("data")))
+    }
+
     pub fn program_root(&self) -> &Path {
         &self.inner.program_root
     }
@@ -728,6 +739,26 @@ impl PluginManager {
             });
     }
 
+    /// 只向**已经在运行中**且订阅了该事件的插件同步发送通知（不启动任何新进程）。
+    /// 用于程序退出这类「不该为了发通知再去拉起插件」的场景。
+    pub fn dispatch_event_to_running(&self, event: &str, payload: Value) {
+        if !self.has_enabled() {
+            return;
+        }
+        let targets: Vec<Arc<RunningPlugin>> = {
+            let entries = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries
+                .iter()
+                .filter(|e| entry_subscribes(e, event))
+                .filter_map(|e| e.running.clone())
+                .filter(|rp| rp.is_alive())
+                .collect()
+        };
+        for rp in targets {
+            rp.notify_event(event, payload.clone());
+        }
+    }
+
     /// 识别结果文本处理入口：**只**对用户明确开启文本处理的插件生效。
     ///
     /// - 没有任何已开启文本处理的插件时直接返回 None（零锁零分配）；
@@ -1132,6 +1163,19 @@ impl PluginManager {
 pub struct RemoveSummary {
     pub id: String,
     pub data_kept: bool,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // 兜底：管理器最后一个句柄销毁时（例如 App 被 Drop 而没走显式 shutdown 路径）
+        // 停掉仍在运行的插件，绝不留下孤儿进程。
+        let entries = self.entries.get_mut().unwrap_or_else(|e| e.into_inner());
+        for e in entries.iter_mut() {
+            if let Some(rp) = e.running.take() {
+                rp.stop();
+            }
+        }
+    }
 }
 
 /// 事件 APP_START：只对已启用且订阅的插件异步派发。
