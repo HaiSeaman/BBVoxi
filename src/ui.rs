@@ -12,8 +12,8 @@ use crate::backup;
 use crate::clipboard_sync::{self, ClipboardSync, PeerConnectivity, SyncPhase, SyncSnapshot};
 use crate::config::{
     canonical_qwen_vad_model, canonical_tencent_engine, qwen_model_is_31, qwen_model_is_message,
-    qwen_model_supports_context, CommonFeature, Config, DoubaoDelay, OverlaySize, Provider,
-    ThemeMode, ZhVariant, QWEN_CONTEXT_RECENT_MAX, QWEN_CONTEXT_RECENT_MIN, QWEN_MODELS,
+    qwen_model_supports_context, CommonFeature, Config, DoubaoDelay, DoubleTapSpeed, OverlaySize,
+    Provider, ThemeMode, ZhVariant, QWEN_CONTEXT_RECENT_MAX, QWEN_CONTEXT_RECENT_MIN, QWEN_MODELS,
     QWEN_VAD_FAR, QWEN_VAD_NEAR, SOUND_VOLUME_MAX, TENCENT_ENGINE, WEBDAV_IMAGE_MAX_MB_MAX,
     WEBDAV_IMAGE_MAX_MB_MIN, WEBDAV_PULL_INTERVAL_MAX_SECS, WEBDAV_PULL_INTERVAL_MIN_SECS,
 };
@@ -454,12 +454,52 @@ impl Tab {
     }
 }
 
-/// 快捷键录制模式：普通语音快捷键 / 插件语音快捷键（互不串用，各自保存）。
+/// 快捷键录制模式：普通语音快捷键 / 插件语音快捷键 / 持久输入开始 / 持久输入暂停。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum CaptureKind {
     #[default]
     Normal,
     PluginVoice,
+    PersistentStart,
+    PersistentStop,
+}
+
+impl CaptureKind {
+    fn is_persistent(self) -> bool {
+        matches!(self, Self::PersistentStart | Self::PersistentStop)
+    }
+}
+
+/// 持久输入要录制的目标：开始手势或暂停手势。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PersistentTarget {
+    Start,
+    Stop,
+}
+
+/// 持久输入手势录制的纯状态机（可单测）：
+/// 同时识别「快速连按两下同一个修饰键」和「按住组合键（可含 Win）」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct GestureCaptureState {
+    /// 当前按住的修饰键
+    mods_down: hotkey::Mods,
+    /// 本次按下期间累积按过的修饰键（用于组合键结算）
+    combo_mods: hotkey::Mods,
+    /// 本次按下期间按过的主键
+    main_vk: Option<u32>,
+    /// 主键当前是否还按着
+    main_down: bool,
+    /// 正在计时的修饰键（0 = 无；1 = Ctrl，2 = Alt，3 = Shift）
+    tap_key: u8,
+    tap_down_at: u64,
+    tap_clean: bool,
+    /// 上一次干净单击的修饰键编码与松开时刻
+    candidate_kind: u8,
+    candidate_at: u64,
+    /// 已经产出候选（后续事件不再处理）
+    done: bool,
+    /// 录制提示：0 = 无，1 = 单修饰键超时，2 = Win 不支持单独双击，3 = 普通键不能单独用
+    hint_code: u8,
 }
 
 /// 性能统计页两张统计卡片各自的「全部清除」目标：
@@ -514,6 +554,14 @@ pub struct SettingsApp {
     plugin_hotkey_candidate: Option<Hotkey>,
     /// 插件语音快捷键录制/确认/保存的提示或错误
     plugin_hotkey_error: Option<String>,
+    /// 持久输入手势录到的候选（等待确认保存）
+    persistent_candidate: Option<(PersistentTarget, hotkey::Gesture)>,
+    /// 持久输入设置/录制的错误提示
+    persistent_error: Option<String>,
+    /// 持久输入手势录制状态机（按事件时间顺序喂入）
+    gesture_capture_state: GestureCaptureState,
+    /// 录制中的提示（单键超时 / Win 不支持等）
+    gesture_capture_hint: Option<String>,
     /// 插件页当前展开「详情」的插件 ID（`None` = 都在列表态）
     plugin_detail_id: Option<String>,
     /// 当前停在哪个页签（默认语音服务：首次运行最要紧的事就是填凭据）
@@ -634,6 +682,10 @@ impl SettingsApp {
             capture_kind: CaptureKind::Normal,
             plugin_hotkey_candidate: None,
             plugin_hotkey_error: None,
+            persistent_candidate: None,
+            persistent_error: None,
+            gesture_capture_state: GestureCaptureState::default(),
+            gesture_capture_hint: None,
             plugin_detail_id: None,
             tab: Tab::Service,
             pending_mods: None,
@@ -1062,6 +1114,10 @@ impl SettingsApp {
         self.plugin_notice = None;
         self.plugin_hotkey_candidate = None;
         self.plugin_hotkey_error = None;
+        // 持久输入手势的候选/错误/录制提示同样属于临时状态
+        self.persistent_candidate = None;
+        self.persistent_error = None;
+        self.gesture_capture_hint = None;
     }
 
     /// 界面已经不在（`ui()` 迟迟没被绘制）就结束改键捕捉，返回是否结束了。
@@ -1544,10 +1600,15 @@ impl SettingsApp {
             .set_from_csv(&self.edit.options.hotwords);
         self.hotkey_error = None;
         self.shown_key = None;
+        self.persistent_error = None;
         if let Err(e) = hotkey::apply_from_config(&self.saved.hotkey) {
             self.hotkey_error = Some(format!("导入的快捷键生效失败：{e}"));
         }
         self.apply_plugin_hotkey_to_hook();
+        if let Err(e) = self.validate_persistent_edit() {
+            self.persistent_error = Some(format!("导入的持久输入手势无效：{e}"));
+        }
+        self.apply_persistent_to_hook();
         apply_theme(ctx, self.saved.theme);
         self.sync_to_shared();
         // 导入的配置可能改了麦克风设备：性能统计页下次进入时按新生效的选择重新探测
@@ -2196,8 +2257,10 @@ impl SettingsApp {
         });
         ui.add_space(CARD_GAP);
         card(p, ui, |ui, p| {
-            card_header(ui, p, "快捷键与设备", "快捷键、麦克风与提示音");
+            card_header(ui, p, "快捷键与设备", "快捷键、持久输入、麦克风与提示音");
             self.hotkey_row(ui, p);
+            sep(ui, p);
+            self.persistent_section(ui, p);
             sep(ui, p);
             self.mic_row(ui, p);
             sep(ui, p);
@@ -4704,6 +4767,233 @@ impl SettingsApp {
         }
     }
 
+    /// 持久输入（Toggle）设置区：开关、开始手势、暂停手势、双击速度与录制/候选确认。
+    fn persistent_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        enum Act {
+            Toggle(bool),
+            BeginStart,
+            BeginStop,
+            CancelCapture,
+            ConfirmCandidate,
+            CancelCandidate,
+            ResetStop,
+            Speed(DoubleTapSpeed),
+        }
+        const BTN_W: f32 = 80.0;
+        let ctx = ui.ctx().clone();
+        let mut act: Option<Act> = None;
+        let mut enabled = self.edit.persistent.enabled;
+        if setting_row(
+            ui,
+            p,
+            "持久输入",
+            "按一下开始持久录音，再按一下停止（普通语音）",
+            &mut enabled,
+            true,
+        ) {
+            act = Some(Act::Toggle(enabled));
+        }
+        ui.add_space(4.0);
+
+        let start_parsed = hotkey::Gesture::parse(&self.edit.persistent.start).ok();
+        let start_display = start_parsed
+            .map(|g| g.display())
+            .unwrap_or_else(|| self.edit.persistent.start.clone());
+        let stop_display = match self.edit.persistent.stop.as_deref() {
+            Some(s) => hotkey::Gesture::parse(s)
+                .map(|g| g.display())
+                .unwrap_or_else(|_| s.to_string()),
+            None => match start_parsed {
+                Some(hotkey::Gesture::DoubleTap(kind)) | Some(hotkey::Gesture::SingleTap(kind)) => {
+                    format!("跟随开始键（单击 {}）", double_tap_label(kind))
+                }
+                Some(hotkey::Gesture::Combo(_)) => "跟随开始键（再按一次停）".to_string(),
+                None => "跟随开始键".to_string(),
+            },
+        };
+
+        // 开始 / 暂停手势并排两列：egui 的 columns 自动按可用宽度减去列距等分，
+        // 不会因为列宽多算 8px 把卡片横向撑出窗口（布局测试会量）。
+        ui.columns(2, |cols| {
+            for (idx, (target, title, display)) in [
+                (PersistentTarget::Start, "开始手势", start_display),
+                (PersistentTarget::Stop, "暂停手势", stop_display),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let ui = &mut cols[idx];
+                let capture_kind = if target == PersistentTarget::Start {
+                    CaptureKind::PersistentStart
+                } else {
+                    CaptureKind::PersistentStop
+                };
+                let capturing_this = self.capturing && self.capture_kind == capture_kind;
+                let candidate = self.persistent_candidate.filter(|(t, _)| *t == target);
+                let can_reset =
+                    target == PersistentTarget::Stop && self.edit.persistent.stop.is_some();
+                ui.label(bold_body(title).color(p.text));
+                if capturing_this {
+                    ui.add(
+                        egui::Label::new(small("按下组合键或双击修饰键…").color(p.accent))
+                            .truncate(),
+                    );
+                    ui.horizontal(|ui| {
+                        if ghost_button(ui, p, "取消").clicked() {
+                            act = Some(Act::CancelCapture);
+                        }
+                    });
+                } else if let Some((_, g)) = candidate {
+                    ui.add(
+                        egui::Label::new(
+                            bold_body(format!("识别到：{}", g.display())).color(p.accent),
+                        )
+                        .truncate(),
+                    );
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, p, "确认", 56.0, FORM_CTRL_H).clicked() {
+                            act = Some(Act::ConfirmCandidate);
+                        }
+                        if ghost_button(ui, p, "取消").clicked() {
+                            act = Some(Act::CancelCandidate);
+                        }
+                    });
+                } else {
+                    ui.add(egui::Label::new(body(display.clone()).color(p.text)).truncate());
+                    ui.horizontal(|ui| {
+                        if secondary_button(ui, p, "重新录制", BTN_W, FORM_CTRL_H).clicked() {
+                            act = Some(if target == PersistentTarget::Start {
+                                Act::BeginStart
+                            } else {
+                                Act::BeginStop
+                            });
+                        }
+                        if can_reset
+                            && secondary_button(ui, p, "恢复跟随", BTN_W, FORM_CTRL_H).clicked()
+                        {
+                            act = Some(Act::ResetStop);
+                        }
+                    });
+                }
+            }
+        });
+        // 录制提示（整行显示，文字可换行，不会撑宽）
+        if self.capturing && self.capture_kind.is_persistent() {
+            let capturing_stop = self.capture_kind == CaptureKind::PersistentStop;
+            egui::Frame::new()
+                .fill(tint_over(p.card, p.accent))
+                .stroke(Stroke::new(1.0, blend_over(p.border, p.accent, 0.6)))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if capturing_stop {
+                        ui.label(
+                            bold_body(
+                                "请单击一个修饰键（Ctrl / Alt / Shift / Win），或按一下组合键",
+                            )
+                            .color(p.accent),
+                        );
+                    } else {
+                        ui.label(
+                            bold_body(
+                                "请按一下组合键，或快速连按两下同一个键（Ctrl / Alt / Shift）",
+                            )
+                            .color(p.accent),
+                        );
+                    }
+                    if let Some(hint) = &self.gesture_capture_hint {
+                        ui.label(small(hint.clone()).color(p.danger));
+                    } else if capturing_stop {
+                        ui.label(
+                            small("单击松开就识别；组合键如 Win+Shift；Esc 取消").color(p.muted),
+                        );
+                    } else {
+                        ui.label(
+                            small("Win 请搭配其他键组成组合键（如 Win+Alt）；Esc 取消")
+                                .color(p.muted),
+                        );
+                    }
+                });
+        }
+
+        // 双击判定速度三档（标题/说明一行，选择器另起一行，避免与长文案挤宽卡片）
+        ui.horizontal(|ui| {
+            ui.label(bold_body("双击速度").color(p.text));
+            ui.label(small("两下之间的最长间隔").color(p.muted));
+        });
+        let mut speed = self.edit.persistent.double_tap_speed;
+        if let Some(picked) = segmented(
+            ui,
+            p,
+            p.card,
+            &mut speed,
+            &[
+                DoubleTapSpeed::Fast,
+                DoubleTapSpeed::Normal,
+                DoubleTapSpeed::Slow,
+            ],
+            |s| s.label(),
+            false,
+        ) {
+            act = Some(Act::Speed(picked));
+        }
+
+        if let Some(err) = self.persistent_error.clone() {
+            wrap_label(ui, small(err).color(p.danger));
+        }
+        wrap_label(
+            ui,
+            small("开始：双击或组合键；暂停：单击修饰键（含 Win）或组合键。").color(p.muted),
+        );
+
+        match act {
+            Some(Act::Toggle(on)) => {
+                self.edit.persistent.enabled = on;
+                self.apply_persistent_to_hook();
+            }
+            Some(Act::BeginStart) => {
+                self.begin_capture_kind(&ctx, CaptureKind::PersistentStart);
+            }
+            Some(Act::BeginStop) => {
+                self.begin_capture_kind(&ctx, CaptureKind::PersistentStop);
+            }
+            Some(Act::CancelCapture) => {
+                self.end_capture();
+            }
+            Some(Act::ConfirmCandidate) => {
+                if let Some((target, g)) = self.persistent_candidate.take() {
+                    let old = self.edit.persistent.clone();
+                    match target {
+                        PersistentTarget::Start => self.edit.persistent.start = g.to_config(),
+                        PersistentTarget::Stop => self.edit.persistent.stop = Some(g.to_config()),
+                    }
+                    if let Err(e) = self.validate_persistent_edit() {
+                        self.edit.persistent = old;
+                        self.set_status(false, format!("持久输入手势无效：{e}"));
+                    } else {
+                        self.apply_persistent_to_hook();
+                        self.set_status(true, format!("持久输入手势已改为 {}", g.display()));
+                    }
+                }
+            }
+            Some(Act::CancelCandidate) => {
+                self.persistent_candidate = None;
+                self.persistent_error = None;
+            }
+            Some(Act::ResetStop) => {
+                self.edit.persistent.stop = None;
+                self.persistent_error = None;
+                self.apply_persistent_to_hook();
+            }
+            Some(Act::Speed(s)) => {
+                self.edit.persistent.double_tap_speed = s;
+                self.apply_persistent_to_hook();
+            }
+            None => {}
+        }
+    }
+
     /// 插件管理 → 详情页里的通用「插件语音输入」设置卡片。
     ///
     /// 这是 BBVoxi 通用插件系统的语音入口（不绑定翻译插件 ID）：
@@ -4993,6 +5283,8 @@ impl SettingsApp {
                 self.saved = disk;
                 patch_shared_cfg(&self.shared_cfg, |cfg| cfg.plugin_voice.enabled = on);
                 self.apply_plugin_hotkey_to_hook();
+                // 插件语音启用/关闭会改变持久组合键的冲突关系，重新应用一次
+                self.apply_persistent_to_hook();
                 let msg = if on {
                     "已启用插件语音快捷键"
                 } else {
@@ -5042,6 +5334,8 @@ impl SettingsApp {
                 self.plugin_hotkey_error = None;
                 self.plugin_hotkey_candidate = None;
                 self.apply_plugin_hotkey_to_hook();
+                // 插件语音快捷键变了：持久组合键与它的冲突关系可能变化
+                self.apply_persistent_to_hook();
                 let msg = format!("插件语音快捷键已改为 {}", candidate.display());
                 self.plugin_notice = Some(msg.clone());
                 self.set_status(true, msg);
@@ -5545,6 +5839,12 @@ impl SettingsApp {
                 }
             }
         }
+        // 持久输入手势校验（格式/与普通或插件语音快捷键冲突/系统保留组合）：
+        // 通过时顺手把字符串规范成标准写法；失败时不落盘，错误显示在持久输入区
+        if let Err(e) = self.validate_persistent_edit() {
+            self.set_status(false, format!("持久输入手势无效：{e}"));
+            return false;
+        }
         // 提示音音量夹回合法范围（滑块本身有 clamping，这里再兜一层，防止配置被改坏）
         self.edit.options.sound_volume = self.edit.options.sound_volume.min(SOUND_VOLUME_MAX);
         // 粘贴进来的接口地址 / 模型名 / 资源 ID 的首尾空白在落盘前统一去掉（和导入备份同一处实现）
@@ -5554,6 +5854,7 @@ impl SettingsApp {
                 // 快捷键要立刻生效，不能等重启（否则用户改完按了没反应，以为坏了）
                 hotkey::set_current(hk);
                 self.apply_plugin_hotkey_to_hook();
+                self.apply_persistent_to_hook();
                 self.sync_to_shared();
                 // 记下"这一份已经落盘了"：关窗前"有没有没保存的改动"就靠它
                 self.saved = self.edit.clone();
@@ -5598,8 +5899,17 @@ impl SettingsApp {
             self.plugin_hotkey_error = None;
             self.plugin_hotkey_candidate = None;
         }
+        if kind.is_persistent() {
+            self.persistent_error = None;
+            self.persistent_candidate = None;
+            self.gesture_capture_state = GestureCaptureState::default();
+            self.gesture_capture_hint = None;
+        }
         // 上一轮留下的半截修饰键状态，不能带到这一轮来
         self.pending_mods = None;
+        // 持久手势录制期间让钩子把原始按键事件（含被吞的 Win）按时间顺序发到捕获通道；
+        // 普通录制不开启，避免产生垃圾事件。
+        hotkey::set_capture_gesture(kind.is_persistent());
         // 钩子那边的修饰键记账也清零：它可能卡死在一个"永远按着"的修饰键上
         // （锁屏/UAC 丢过松手事件），带着它录制会把主人没按的组合录进去。
         hotkey::reset_mods();
@@ -5616,8 +5926,13 @@ impl SettingsApp {
 
     fn end_capture(&mut self) {
         self.capturing = false;
+        let was_persistent = self.capture_kind.is_persistent();
         self.capture_kind = CaptureKind::Normal;
         self.pending_mods = None;
+        if was_persistent {
+            hotkey::set_capture_gesture(false);
+        }
+        self.gesture_capture_hint = None;
         self.paused.store(false, Ordering::Relaxed);
     }
 
@@ -5643,6 +5958,8 @@ impl SettingsApp {
                 hotkey::set_current(hk);
                 self.hotkey_error = None;
                 self.end_capture();
+                // 普通语音快捷键变了：持久组合键与它的冲突关系可能变化，重新应用一次
+                self.apply_persistent_to_hook();
                 self.set_status(true, format!("快捷键已改为 {}", hk.display()));
             }
             Err(e) => {
@@ -5679,6 +5996,12 @@ impl SettingsApp {
         // `current_mods()` 的变化就看不到、松手那一刻会漏掉
         ctx.request_repaint();
 
+        // 持久输入手势（双击修饰键 / 组合键）走独立的事件通道状态机，不复用组合键捕捉
+        if self.capture_kind.is_persistent() {
+            self.handle_persistent_capture(ctx);
+            return;
+        }
+
         // 主键只从 egui 事件里取；修饰键一律读钩子。
         //
         // 为什么不读 `i.modifiers`：egui 的 `Modifiers` 里**根本没有 Win 这一项**，
@@ -5711,6 +6034,122 @@ impl SettingsApp {
         };
         if let Some(hk) = capture_step(hotkey::current_mods(), main, &mut self.pending_mods) {
             self.commit_hotkey(hk);
+        }
+    }
+
+    /// 持久输入手势录制：按时间顺序消费钩子发来的原始按键事件，识别出候选后结束捕捉。
+    fn handle_persistent_capture(&mut self, ctx: &egui::Context) {
+        // 单独 Esc = 取消录制（带修饰键的 Esc 不参与手势录制）
+        let esc = ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                )
+            })
+        });
+        if esc && self.gesture_capture_state.mods_down == hotkey::Mods::default() {
+            self.end_capture();
+            return;
+        }
+        let window_ms = self.edit.persistent.double_tap_speed.window_ms();
+        // 暂停手势允许「单击修饰键」；开始手势仍只允许双击或组合键
+        let allow_single_tap = self.capture_kind == CaptureKind::PersistentStop;
+        for ev in hotkey::drain_capture_keys() {
+            if ev.vk == 0x1B {
+                if ev.down && self.gesture_capture_state.mods_down == hotkey::Mods::default() {
+                    self.end_capture();
+                    return;
+                }
+                continue;
+            }
+            if let Some(g) = gesture_capture_event(
+                &mut self.gesture_capture_state,
+                ev.vk,
+                ev.down,
+                ev.at_ms,
+                window_ms,
+                allow_single_tap,
+            ) {
+                let target = if self.capture_kind == CaptureKind::PersistentStop {
+                    PersistentTarget::Stop
+                } else {
+                    PersistentTarget::Start
+                };
+                self.persistent_candidate = Some((target, g));
+                self.end_capture();
+                return;
+            }
+        }
+        gesture_capture_tick(&mut self.gesture_capture_state, hotkey::now_ms(), window_ms);
+        self.gesture_capture_hint =
+            gesture_capture_hint_text(self.gesture_capture_state.hint_code).map(|s| s.to_string());
+    }
+
+    /// 按当前编辑中的持久输入配置（开关/手势/速度）立即刷新钩子。
+    ///
+    /// 手势非法或与普通/插件语音快捷键冲突时**不生效**（传 None 禁用），
+    /// 保存时 `save()` 会拦住并提示；这里只保证运行时不会带着坏配置乱触发。
+    fn apply_persistent_to_hook(&self) {
+        let normal = hotkey::parse(&self.edit.hotkey)
+            .map(|h| h.to_config())
+            .unwrap_or_default();
+        let plugin = if self.edit.plugin_voice.enabled {
+            hotkey::parse(&self.edit.plugin_voice.hotkey)
+                .ok()
+                .map(|h| h.to_config())
+        } else {
+            None
+        };
+        let (start, stop) = match hotkey::validate_persistent(
+            &self.edit.persistent.start,
+            self.edit.persistent.stop.as_deref(),
+            &normal,
+            plugin.as_deref(),
+        ) {
+            Ok((s, st)) => (Some(s), st),
+            Err(_) => (None, None),
+        };
+        hotkey::set_persistent(
+            self.edit.persistent.enabled,
+            start,
+            stop,
+            self.edit.persistent.double_tap_speed.window_ms(),
+        );
+    }
+
+    /// 校验当前编辑中的持久输入配置；通过时把字符串规范化成标准写法。
+    fn validate_persistent_edit(&mut self) -> Result<(), String> {
+        let normal = hotkey::parse(&self.edit.hotkey)
+            .map(|h| h.to_config())
+            .unwrap_or_default();
+        let plugin = if self.edit.plugin_voice.enabled {
+            hotkey::parse(&self.edit.plugin_voice.hotkey)
+                .ok()
+                .map(|h| h.to_config())
+        } else {
+            None
+        };
+        match hotkey::validate_persistent(
+            &self.edit.persistent.start,
+            self.edit.persistent.stop.as_deref(),
+            &normal,
+            plugin.as_deref(),
+        ) {
+            Ok((start, stop)) => {
+                self.edit.persistent.start = start.to_config();
+                self.edit.persistent.stop = stop.map(|g| g.to_config());
+                self.persistent_error = None;
+                Ok(())
+            }
+            Err(e) => {
+                self.persistent_error = Some(e.clone());
+                Err(e)
+            }
         }
     }
 
@@ -7195,6 +7634,237 @@ fn plugin_hotkey_validation(
 /// 表现为"我明明按了 Ctrl+Win，却提示至少要两个修饰键"。所以只记住凑齐得
 /// 最多的那一刻：数量更多才替换，同样多则取更晚的（中间误碰一下别的修饰键，
 /// 之后按的组合仍然盖得过去）。
+/// 持久输入手势录制：单下按住的时长上限（与运行时一致：超过就不算「一下」）。
+const GESTURE_TAP_MAX_MS: u64 = 300;
+
+/// 双击修饰键在界面上的中文名（与 `Gesture::display` 保持一致）。
+fn double_tap_label(kind: hotkey::ModKind) -> &'static str {
+    match kind {
+        hotkey::ModKind::Ctrl => "Ctrl",
+        hotkey::ModKind::Alt => "Alt",
+        hotkey::ModKind::Shift => "Shift",
+        hotkey::ModKind::Win => "Win",
+    }
+}
+
+fn gesture_kind_code(kind: hotkey::ModKind) -> u8 {
+    match kind {
+        hotkey::ModKind::Ctrl => 1,
+        hotkey::ModKind::Alt => 2,
+        hotkey::ModKind::Shift => 3,
+        hotkey::ModKind::Win => 4,
+    }
+}
+
+fn gesture_mods_has(mods: hotkey::Mods, kind: hotkey::ModKind) -> bool {
+    match kind {
+        hotkey::ModKind::Ctrl => mods.ctrl,
+        hotkey::ModKind::Alt => mods.alt,
+        hotkey::ModKind::Shift => mods.shift,
+        hotkey::ModKind::Win => mods.win,
+    }
+}
+
+fn gesture_mods_set(mut mods: hotkey::Mods, kind: hotkey::ModKind, on: bool) -> hotkey::Mods {
+    match kind {
+        hotkey::ModKind::Ctrl => mods.ctrl = on,
+        hotkey::ModKind::Alt => mods.alt = on,
+        hotkey::ModKind::Shift => mods.shift = on,
+        hotkey::ModKind::Win => mods.win = on,
+    }
+    mods
+}
+
+fn gesture_mods_only(kind: hotkey::ModKind) -> hotkey::Mods {
+    gesture_mods_set(hotkey::Mods::default(), kind, true)
+}
+
+fn gesture_mod_count(mods: hotkey::Mods) -> u8 {
+    mods.ctrl as u8 + mods.alt as u8 + mods.shift as u8 + mods.win as u8
+}
+
+/// 录制中的提示文案（0 = 无提示）。
+fn gesture_capture_hint_text(code: u8) -> Option<&'static str> {
+    match code {
+        1 => Some("单个修饰键不算手势：请快速连按两下，或按住它再搭配其他键组成组合键"),
+        2 => Some("Win 不支持单独双击：请把 Win 和其他键组成组合键（例如 Win+Alt）"),
+        3 => Some("这个键不能单独当快捷键：请搭配 Ctrl / Alt / Shift / Win 使用"),
+        4 => Some("请短按一下修饰键（不超过 0.3 秒），或按组合键"),
+        _ => None,
+    }
+}
+
+/// 持久输入手势录制状态机走一步：喂入一个原始按键事件（按下/松开 + 时间戳），
+/// 识别出「双击修饰键」「单击修饰键（仅暂停手势）」「组合键」时返回候选手势。
+///
+/// `allow_single_tap = true`（录制暂停手势）：任意修饰键（含 Win）干净短按松开后
+/// 立刻识别为「单击 XX」；`false`（录制开始手势）：单击修饰键要等第二下构成双击，
+/// 单 Win 不支持双击。
+/// 事件按钩子回调的真实先后顺序到达（含被吞掉的 Win），所以不需要轮询修饰键状态。
+fn gesture_capture_event(
+    st: &mut GestureCaptureState,
+    vk: u32,
+    down: bool,
+    at_ms: u64,
+    window_ms: u64,
+    allow_single_tap: bool,
+) -> Option<hotkey::Gesture> {
+    if st.done {
+        return None;
+    }
+    if down {
+        st.hint_code = 0;
+        if let Some(kind) = hotkey::classify_modifier(vk) {
+            if gesture_mods_has(st.mods_down, kind) {
+                return None; // 按住不放的自动重复
+            }
+            let others_before = st.mods_down != hotkey::Mods::default() || st.main_vk.is_some();
+            st.mods_down = gesture_mods_set(st.mods_down, kind, true);
+            st.combo_mods = gesture_mods_set(st.combo_mods, kind, true);
+            if others_before {
+                // 组合的一部分：取消单击/双击候选
+                st.tap_key = 0;
+                st.tap_clean = false;
+                st.candidate_kind = 0;
+                st.candidate_at = 0;
+                return None;
+            }
+            let code = gesture_kind_code(kind);
+            if allow_single_tap {
+                // 暂停手势：任意修饰键（含 Win）按下就开始计时，松开立刻识别为单击
+                st.candidate_kind = 0;
+                st.candidate_at = 0;
+                st.tap_key = code;
+                st.tap_down_at = at_ms;
+                st.tap_clean = true;
+                return None;
+            }
+            if kind != hotkey::ModKind::Win
+                && st.candidate_kind == code
+                && st.candidate_at != 0
+                && at_ms.saturating_sub(st.candidate_at) <= window_ms
+            {
+                // 双击完成（Win 不支持单独双击）
+                st.done = true;
+                st.tap_key = 0;
+                st.tap_clean = false;
+                st.candidate_kind = 0;
+                st.candidate_at = 0;
+                return Some(hotkey::Gesture::DoubleTap(kind));
+            }
+            st.candidate_kind = 0;
+            st.candidate_at = 0;
+            st.tap_key = if kind == hotkey::ModKind::Win {
+                0
+            } else {
+                code
+            };
+            st.tap_down_at = at_ms;
+            st.tap_clean = kind != hotkey::ModKind::Win;
+            return None;
+        }
+        // 主键按下
+        if st.main_vk.is_none() {
+            st.main_vk = Some(vk);
+            st.main_down = true;
+            st.tap_key = 0;
+            st.tap_clean = false;
+            st.candidate_kind = 0;
+            st.candidate_at = 0;
+        }
+        return None;
+    }
+    // —— 松开 ——
+    if let Some(kind) = hotkey::classify_modifier(vk) {
+        if !gesture_mods_has(st.mods_down, kind) {
+            return None;
+        }
+        st.mods_down = gesture_mods_set(st.mods_down, kind, false);
+        let code = gesture_kind_code(kind);
+        let single_ok = st.tap_key == code
+            && st.tap_clean
+            && at_ms.saturating_sub(st.tap_down_at) <= GESTURE_TAP_MAX_MS
+            && st.combo_mods == gesture_mods_only(kind)
+            && st.main_vk.is_none();
+        if allow_single_tap {
+            if single_ok {
+                // 暂停手势：干净短按松开 → 立刻产出「单击 XX」
+                st.done = true;
+                st.tap_key = 0;
+                st.tap_clean = false;
+                st.combo_mods = hotkey::Mods::default();
+                st.mods_down = hotkey::Mods::default();
+                st.main_vk = None;
+                st.main_down = false;
+                return Some(hotkey::Gesture::SingleTap(kind));
+            }
+        } else if kind != hotkey::ModKind::Win && single_ok {
+            // 干净单击：记录为双击候选（左右都认，同一类修饰键算同一下）
+            st.candidate_kind = code;
+            st.candidate_at = at_ms;
+        }
+        st.tap_key = 0;
+        st.tap_clean = false;
+    } else if st.main_vk == Some(vk) {
+        st.main_down = false;
+    }
+    // 所有键都松开：结算组合键
+    if st.mods_down == hotkey::Mods::default()
+        && !st.main_down
+        && (st.main_vk.is_some() || st.combo_mods != hotkey::Mods::default())
+    {
+        let combo = hotkey::Hotkey {
+            ctrl: st.combo_mods.ctrl,
+            alt: st.combo_mods.alt,
+            shift: st.combo_mods.shift,
+            win: st.combo_mods.win,
+            vk: st.main_vk.unwrap_or(0),
+        };
+        let mod_count = gesture_mod_count(st.combo_mods);
+        let single_mod = st.main_vk.is_none() && mod_count == 1;
+        if single_mod {
+            if allow_single_tap {
+                // 暂停手势里单击修饰键应已在松开时产出；走到这里说明长按/不干净
+                st.hint_code = 4;
+            } else if st.combo_mods.win {
+                st.hint_code = 2;
+            }
+        } else if st.main_vk.is_some() || mod_count >= 2 {
+            if hotkey::validate_hotkey(combo).is_ok() {
+                st.done = true;
+                st.combo_mods = hotkey::Mods::default();
+                st.main_vk = None;
+                st.main_down = false;
+                return Some(hotkey::Gesture::Combo(combo));
+            }
+            if st.main_vk.is_some() && mod_count == 0 {
+                st.hint_code = 3;
+            }
+        }
+        st.combo_mods = hotkey::Mods::default();
+        st.main_vk = None;
+        st.main_down = false;
+    }
+    None
+}
+
+/// 每帧调用：单修饰键单击后等待双击窗口过期 → 清候选并给出提示。
+fn gesture_capture_tick(st: &mut GestureCaptureState, now_ms: u64, window_ms: u64) {
+    if st.done {
+        return;
+    }
+    if st.candidate_kind != 0
+        && st.mods_down == hotkey::Mods::default()
+        && !st.main_down
+        && st.main_vk.is_none()
+        && now_ms.saturating_sub(st.candidate_at) > window_ms
+    {
+        st.candidate_kind = 0;
+        st.candidate_at = 0;
+        st.hint_code = 1;
+    }
+}
+
 fn capture_step(
     mods: hotkey::Mods,
     main: Option<u32>,
@@ -9144,6 +9814,280 @@ mod tests {
             "上次「立刻重启被拦下」的提示不能残留到下次打开"
         );
     }
+
+    // —— 持久输入手势录制状态机 ——
+
+    fn feed_gesture_with(
+        st: &mut GestureCaptureState,
+        events: &[(u32, bool, u64)],
+        window_ms: u64,
+        allow_single_tap: bool,
+    ) -> Option<hotkey::Gesture> {
+        for &(vk, down, at) in events {
+            if let Some(g) = gesture_capture_event(st, vk, down, at, window_ms, allow_single_tap) {
+                return Some(g);
+            }
+        }
+        None
+    }
+
+    /// 开始手势录制（不允许单击型）
+    fn feed_gesture(
+        st: &mut GestureCaptureState,
+        events: &[(u32, bool, u64)],
+        window_ms: u64,
+    ) -> Option<hotkey::Gesture> {
+        feed_gesture_with(st, events, window_ms, false)
+    }
+
+    /// 双击 Ctrl / Alt / Shift：左右都认（左 Ctrl + 右 Ctrl 混用也算双击）。
+    #[test]
+    fn gesture_capture_double_tap_and_mixed_left_right() {
+        let mut st = GestureCaptureState::default();
+        let g = feed_gesture(
+            &mut st,
+            &[(0xA2, true, 100), (0xA2, false, 180), (0xA2, true, 400)],
+            450,
+        );
+        assert_eq!(g, Some(hotkey::Gesture::DoubleTap(hotkey::ModKind::Ctrl)));
+        // 左 Ctrl（0xA2）+ 右 Ctrl（0xA3）混用也算同一类修饰键的双击
+        let mut st = GestureCaptureState::default();
+        let g = feed_gesture(
+            &mut st,
+            &[(0xA2, true, 100), (0xA2, false, 180), (0xA3, true, 400)],
+            450,
+        );
+        assert_eq!(g, Some(hotkey::Gesture::DoubleTap(hotkey::ModKind::Ctrl)));
+        let mut st = GestureCaptureState::default();
+        assert_eq!(
+            feed_gesture(
+                &mut st,
+                &[(0xA4, true, 100), (0xA4, false, 180), (0xA4, true, 400)],
+                450
+            ),
+            Some(hotkey::Gesture::DoubleTap(hotkey::ModKind::Alt))
+        );
+        let mut st = GestureCaptureState::default();
+        assert_eq!(
+            feed_gesture(
+                &mut st,
+                &[(0xA0, true, 100), (0xA0, false, 180), (0xA0, true, 400)],
+                450
+            ),
+            Some(hotkey::Gesture::DoubleTap(hotkey::ModKind::Shift))
+        );
+    }
+
+    /// 超过窗口不算双击；单修饰键单击等待超时后给出提示；长按不算一下。
+    #[test]
+    fn gesture_capture_window_timeout_and_long_press_hint() {
+        let mut st = GestureCaptureState::default();
+        // 第一下单击后超过窗口再按：不算双击
+        assert_eq!(
+            feed_gesture(
+                &mut st,
+                &[(0xA2, true, 100), (0xA2, false, 180), (0xA2, true, 700)],
+                450
+            ),
+            None
+        );
+        assert_eq!(feed_gesture(&mut st, &[(0xA2, false, 780)], 450), None);
+        assert_eq!(st.candidate_kind, 1);
+        // 候选过期 → tick 清候选并提示单修饰键超时
+        gesture_capture_tick(&mut st, 1300, 450);
+        assert_eq!(st.candidate_kind, 0);
+        assert_eq!(st.hint_code, 1);
+        // 长按（>300ms）不算单击
+        let mut st = GestureCaptureState::default();
+        assert_eq!(
+            feed_gesture(&mut st, &[(0xA2, true, 100), (0xA2, false, 500)], 450),
+            None
+        );
+        assert_eq!(st.candidate_kind, 0);
+    }
+
+    /// 组合键录制：纯修饰键（Ctrl+Alt）、含 Win（Win+Alt）、带主键（Ctrl+Shift+Space）、单独 F9。
+    #[test]
+    fn gesture_capture_combos_include_win_and_main_keys() {
+        let mut st = GestureCaptureState::default();
+        let g = feed_gesture(
+            &mut st,
+            &[
+                (0xA2, true, 100),
+                (0xA4, true, 150),
+                (0xA4, false, 250),
+                (0xA2, false, 300),
+            ],
+            450,
+        );
+        assert_eq!(
+            g,
+            Some(hotkey::Gesture::Combo(hotkey::parse("ctrl+alt").unwrap()))
+        );
+        // Win + Alt（Win 的按下/松开来自钩子事件，即使被钩子吞掉也能录）
+        let mut st = GestureCaptureState::default();
+        let g = feed_gesture(
+            &mut st,
+            &[
+                (0x5B, true, 100),
+                (0xA4, true, 150),
+                (0x5B, false, 250),
+                (0xA4, false, 300),
+            ],
+            450,
+        );
+        assert_eq!(
+            g,
+            Some(hotkey::Gesture::Combo(hotkey::parse("win+alt").unwrap()))
+        );
+        // Ctrl + Shift + Space（带主键）
+        let mut st = GestureCaptureState::default();
+        let g = feed_gesture(
+            &mut st,
+            &[
+                (0xA2, true, 100),
+                (0xA0, true, 120),
+                (0x20, true, 160),
+                (0x20, false, 200),
+                (0xA0, false, 240),
+                (0xA2, false, 280),
+            ],
+            450,
+        );
+        assert_eq!(
+            g,
+            Some(hotkey::Gesture::Combo(
+                hotkey::parse("ctrl+shift+space").unwrap()
+            ))
+        );
+        // 单独 F9（功能键可单独用）
+        let mut st = GestureCaptureState::default();
+        let g = feed_gesture(&mut st, &[(0x78, true, 100), (0x78, false, 180)], 450);
+        assert_eq!(
+            g,
+            Some(hotkey::Gesture::Combo(hotkey::parse("f9").unwrap()))
+        );
+        // 先按住 Ctrl 一会儿再按 Space：仍组成 Ctrl+Space
+        let mut st = GestureCaptureState::default();
+        let g = feed_gesture(
+            &mut st,
+            &[
+                (0xA2, true, 100),
+                (0x20, true, 500),
+                (0x20, false, 550),
+                (0xA2, false, 600),
+            ],
+            450,
+        );
+        assert_eq!(
+            g,
+            Some(hotkey::Gesture::Combo(hotkey::parse("ctrl+space").unwrap()))
+        );
+    }
+
+    /// 双击 Win 不支持（提示 2）；单独普通键不合法（提示 3）；自动重复的 keydown 被忽略。
+    #[test]
+    fn gesture_capture_rejects_double_win_and_plain_keys_with_hints() {
+        let mut st = GestureCaptureState::default();
+        let g = feed_gesture(
+            &mut st,
+            &[
+                (0x5B, true, 100),
+                (0x5B, false, 180),
+                (0x5B, true, 300),
+                (0x5B, false, 380),
+            ],
+            450,
+        );
+        assert_eq!(g, None);
+        assert_eq!(st.hint_code, 2);
+        let mut st = GestureCaptureState::default();
+        let g = feed_gesture(&mut st, &[(0x41, true, 100), (0x41, false, 160)], 450);
+        assert_eq!(g, None);
+        assert_eq!(st.hint_code, 3);
+        // 自动重复的 keydown 不打断候选
+        let mut st = GestureCaptureState::default();
+        assert_eq!(
+            feed_gesture(
+                &mut st,
+                &[
+                    (0xA2, true, 100),
+                    (0xA2, true, 100),
+                    (0xA2, false, 180),
+                    (0xA2, true, 400)
+                ],
+                450
+            ),
+            Some(hotkey::Gesture::DoubleTap(hotkey::ModKind::Ctrl))
+        );
+    }
+
+    /// 暂停手势录制：单击任意修饰键（含 Win）松开立刻识别为「单击 XX」；
+    /// 开始手势录制仍只允许双击/组合键。
+    #[test]
+    fn gesture_capture_single_tap_allowed_only_for_stop() {
+        for (vk, kind) in [
+            (0xA2u32, hotkey::ModKind::Ctrl),
+            (0xA4, hotkey::ModKind::Alt),
+            (0xA0, hotkey::ModKind::Shift),
+            (0x5B, hotkey::ModKind::Win),
+        ] {
+            let mut st = GestureCaptureState::default();
+            let g = feed_gesture_with(&mut st, &[(vk, true, 100), (vk, false, 180)], 450, true);
+            assert_eq!(
+                g,
+                Some(hotkey::Gesture::SingleTap(kind)),
+                "暂停手势单击 {kind:?} 应立刻识别"
+            );
+        }
+        // 开始手势录制（不允许单击）：Ctrl 单击不产出，Win 单击提示不支持双击
+        let mut st = GestureCaptureState::default();
+        assert_eq!(
+            feed_gesture_with(
+                &mut st,
+                &[(0xA2, true, 100), (0xA2, false, 180)],
+                450,
+                false
+            ),
+            None
+        );
+        assert_eq!(st.candidate_kind, 1);
+        let mut st = GestureCaptureState::default();
+        assert_eq!(
+            feed_gesture_with(
+                &mut st,
+                &[(0x5B, true, 100), (0x5B, false, 180)],
+                450,
+                false
+            ),
+            None
+        );
+        assert_eq!(st.hint_code, 2);
+        // 暂停手势录制：长按（>300ms）不算单击，给出提示 4
+        let mut st = GestureCaptureState::default();
+        assert_eq!(
+            feed_gesture_with(&mut st, &[(0xA2, true, 100), (0xA2, false, 500)], 450, true),
+            None
+        );
+        assert_eq!(st.hint_code, 4);
+        // 暂停手势录制：组合键仍照常识别
+        let mut st = GestureCaptureState::default();
+        let g = feed_gesture_with(
+            &mut st,
+            &[
+                (0x5B, true, 100),
+                (0xA0, true, 150),
+                (0x5B, false, 250),
+                (0xA0, false, 300),
+            ],
+            450,
+            true,
+        );
+        assert_eq!(
+            g,
+            Some(hotkey::Gesture::Combo(hotkey::parse("win+shift").unwrap()))
+        );
+    }
 }
 
 /// 无窗口布局实测。
@@ -9192,8 +10136,9 @@ mod layout {
     /// 底部区域（按需出现的极窄状态行 + 按钮行）占窗口最底下这一块，
     /// 量"内容总高"时整块排除
     const BOTTOM_RESERVED: f32 = 90.0;
-    /// 系统设置页高度预算（页面可滚动，只防无意撑高；第二步拆成三张带标题的卡片后放宽）
-    const GENERAL_MAX_H: f32 = 1200.0;
+    /// 系统设置页高度预算（页面可滚动，只防无意撑高；拆成三张带标题的卡片、
+    /// 新增「持久输入」设置区（开关/开始手势/暂停手势/双击速度）后按实测放宽到 1450）
+    const GENERAL_MAX_H: f32 = 1450.0;
     /// 识别选项页如今拆成「通用识别 / 专属设置 / 配置备份」三张卡片；
     /// 页面本身可滚动，给一个比旧预算宽裕的上限，只防布局异常撑高。
     const OPTIONS_MAX_H: f32 = 1250.0;
@@ -14300,5 +15245,94 @@ mod layout {
         // 录音中仍优先于插件处理中
         snap.recording = true;
         assert_eq!(pill_state(&snap, false, true, false, &p).1, "录音中");
+    }
+
+    /// 持久输入设置：录制暂停、候选确认/冲突回退、暂停手势与恢复跟随、保存前校验、配置往返。
+    #[test]
+    fn persistent_setting_candidate_validation_and_save() {
+        let mut app = plugin_voice_app(Config::default());
+        let ctx = egui::Context::default();
+        assert!(app.edit.persistent.enabled);
+        assert_eq!(app.edit.persistent.start, "double:ctrl");
+        assert_eq!(app.edit.persistent.stop, None);
+
+        // 进入开始手势录制：钩子暂停；退出恢复
+        app.begin_capture_kind(&ctx, CaptureKind::PersistentStart);
+        assert!(app.paused.load(Ordering::Relaxed));
+        assert_eq!(app.capture_kind, CaptureKind::PersistentStart);
+        app.end_capture();
+        assert!(!app.paused.load(Ordering::Relaxed));
+
+        // 候选确认（合法）：双击 Alt 写入编辑并立即应用
+        app.edit.persistent.start = "double:alt".into();
+        assert!(app.validate_persistent_edit().is_ok());
+        app.apply_persistent_to_hook();
+        assert!(app.has_unsaved_changes());
+        assert_eq!(app.edit.persistent.start, "double:alt");
+
+        // 冲突候选：Win+Alt 与插件语音默认快捷键冲突 → 校验失败并提示
+        app.edit.persistent.start = "combo:win+alt".into();
+        let err = app.validate_persistent_edit().unwrap_err();
+        assert!(err.contains("插件语音"), "{err}");
+        assert!(app
+            .persistent_error
+            .as_deref()
+            .is_some_and(|e| e.contains("插件语音")));
+        // 回退
+        app.edit.persistent.start = "double:alt".into();
+        app.persistent_error = None;
+
+        // 自定义暂停手势（双击 Shift）合法；与开始相同则拒绝；恢复跟随清空
+        app.edit.persistent.stop = Some("double:shift".into());
+        assert!(app.validate_persistent_edit().is_ok());
+        assert_eq!(app.edit.persistent.stop.as_deref(), Some("double:shift"));
+        app.edit.persistent.stop = Some("double:alt".into());
+        assert!(
+            app.validate_persistent_edit().is_err(),
+            "暂停手势不能与开始手势相同"
+        );
+        app.edit.persistent.stop = None;
+        assert!(app.validate_persistent_edit().is_ok());
+
+        // 暂停手势支持单击型（单击 Alt / Win 合法）；开始手势单击型被拒绝
+        app.edit.persistent.start = "double:alt".into();
+        app.edit.persistent.stop = Some("tap:alt".into());
+        assert!(app.validate_persistent_edit().is_ok());
+        assert_eq!(app.edit.persistent.stop.as_deref(), Some("tap:alt"));
+        app.edit.persistent.stop = Some("tap:win".into());
+        assert!(app.validate_persistent_edit().is_ok());
+        assert_eq!(app.edit.persistent.stop.as_deref(), Some("tap:win"));
+        app.edit.persistent.start = "tap:ctrl".into();
+        let err = app.validate_persistent_edit().unwrap_err();
+        assert!(err.contains("开始手势不能是单击"), "{err}");
+        app.edit.persistent.start = "double:alt".into();
+        app.edit.persistent.stop = None;
+        assert!(app.validate_persistent_edit().is_ok());
+
+        // 持久组合与普通语音快捷键冲突：保存前的校验必须拦住（save() 走同一处）
+        let mut app2 = plugin_voice_app(Config::default());
+        app2.edit.persistent.start = "combo:ctrl+win".into();
+        let err = app2.validate_persistent_edit().unwrap_err();
+        assert!(err.contains("普通语音"), "{err}");
+
+        // 合法配置：校验通过并规范化；序列化往返不丢字段
+        app2.edit.persistent.start = "combo:win+shift".into();
+        app2.edit.persistent.stop = Some("double:alt".into());
+        app2.edit.persistent.double_tap_speed = DoubleTapSpeed::Slow;
+        assert!(app2.validate_persistent_edit().is_ok());
+        assert_eq!(app2.edit.persistent.start, "combo:win+shift");
+        let json = serde_json::to_string(&app2.edit).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.persistent.start, "combo:win+shift");
+        assert_eq!(back.persistent.stop.as_deref(), Some("double:alt"));
+        assert_eq!(back.persistent.double_tap_speed, DoubleTapSpeed::Slow);
+
+        // 恢复默认持久配置（避免全局静态被测试改动影响其他用例）
+        hotkey::set_persistent(
+            true,
+            Some(hotkey::Gesture::DoubleTap(hotkey::ModKind::Ctrl)),
+            None,
+            450,
+        );
     }
 }

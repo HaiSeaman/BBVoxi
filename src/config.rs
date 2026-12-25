@@ -693,6 +693,88 @@ impl Default for PluginVoiceConfig {
     }
 }
 
+/// 持久输入（Toggle）手势的双击判定速度三档（两下之间的最大间隔）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DoubleTapSpeed {
+    /// 两下间隔 ≤ 300 毫秒
+    Fast,
+    /// 两下间隔 ≤ 450 毫秒（默认，接近 Windows 鼠标双击默认 500 毫秒）
+    #[default]
+    Normal,
+    /// 两下间隔 ≤ 600 毫秒
+    Slow,
+}
+
+impl DoubleTapSpeed {
+    /// 两下之间的最大间隔（毫秒）。
+    pub fn window_ms(self) -> u64 {
+        match self {
+            Self::Fast => 300,
+            Self::Normal => 450,
+            Self::Slow => 600,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "快 0.3 秒",
+            Self::Normal => "标准 0.45 秒",
+            Self::Slow => "慢 0.6 秒",
+        }
+    }
+}
+
+/// 持久输入（Toggle）配置：按一下开始、再按一下停止，走普通语音输入。
+///
+/// 手势字符串（由 `hotkey::Gesture` 解析）：
+/// - `double:ctrl` / `double:alt` / `double:shift`：快速连按两下同一个修饰键（左右都认）；
+/// - `combo:<组合键>`：按一下组合键开始、再按一下同一组合键停止（如 `combo:win+alt`）。
+///
+/// `stop` 为 `None` 时跟随开始键：双击型 → 单击同一个键停止；组合键型 → 再按一次停止。
+/// 所有字段带 `#[serde(default)]`：老配置没有这一段也能正常读入，使用默认值。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersistentInputConfig {
+    pub enabled: bool,
+    pub start: String,
+    pub stop: Option<String>,
+    pub double_tap_speed: DoubleTapSpeed,
+}
+
+/// 持久输入默认开始手势：双击 Ctrl（左右都认）。
+pub const DEFAULT_PERSISTENT_START: &str = "double:ctrl";
+
+impl Default for PersistentInputConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            start: DEFAULT_PERSISTENT_START.into(),
+            stop: None,
+            double_tap_speed: DoubleTapSpeed::Normal,
+        }
+    }
+}
+
+impl PersistentInputConfig {
+    /// 把配置里的手势字符串整理成规范写法：解析不了的开始手势、以及「开始手势是单击型」
+    /// （单击会抢占日常按键）都回退默认；解析不了的暂停手势清成「跟随开始键」，
+    /// 与开始键重复的暂停手势也清掉。
+    pub fn normalize(&mut self) {
+        self.start = crate::hotkey::Gesture::parse(&self.start)
+            .ok()
+            .filter(|g| !matches!(g, crate::hotkey::Gesture::SingleTap(_)))
+            .map(|g| g.to_config())
+            .unwrap_or_else(|| DEFAULT_PERSISTENT_START.to_string());
+        self.stop = self
+            .stop
+            .as_deref()
+            .and_then(|s| crate::hotkey::Gesture::parse(s).ok())
+            .map(|g| g.to_config())
+            .filter(|s| *s != self.start);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -710,6 +792,8 @@ pub struct Config {
     pub webdav: WebdavConfig,
     /// 插件语音输入（通用宿主能力，独立于普通语音快捷键）。
     pub plugin_voice: PluginVoiceConfig,
+    /// 持久输入（Toggle）：双击修饰键或组合键开始，再按一下停止（普通语音）。
+    pub persistent: PersistentInputConfig,
 }
 
 impl Default for Config {
@@ -729,6 +813,7 @@ impl Default for Config {
             clipboard_sync: ClipboardSyncConfig::default(),
             webdav: WebdavConfig::default(),
             plugin_voice: PluginVoiceConfig::default(),
+            persistent: PersistentInputConfig::default(),
         }
     }
 }
@@ -1044,6 +1129,8 @@ pub(crate) fn normalize_imported(mut cfg: Config) -> Config {
     let _ = normalize_qwen_options(&mut cfg);
     let _ = migrate(&mut cfg);
     cfg.trim_text_fields();
+    // 备份里的持久输入手势也整理成规范写法（坏值回退默认，不把坏配置带进运行时）
+    cfg.persistent.normalize();
     // 备份文件不携带 WebDAV 密码（也不接受手工塞进来的密文）：导入后需要重新填写
     cfg.webdav.clear_password();
     cfg
@@ -1073,6 +1160,10 @@ impl Config {
             if trimmed.len() != field.len() {
                 *field = trimmed.to_string();
             }
+        }
+        self.persistent.start = self.persistent.start.trim().to_string();
+        if let Some(stop) = &mut self.persistent.stop {
+            *stop = stop.trim().to_string();
         }
         let _ = self.webdav.normalize();
     }
@@ -2298,5 +2389,68 @@ mod tests {
         let (back, _) = load_from(&path).expect("密文解不开也不能阻止启动");
         assert!(back.webdav.password.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 持久输入默认配置：开关默认开、开始手势双击 Ctrl、暂停跟随开始键、标准速度。
+    #[test]
+    fn persistent_defaults_and_roundtrip() {
+        let cfg = Config::default();
+        assert!(cfg.persistent.enabled);
+        assert_eq!(cfg.persistent.start, "double:ctrl");
+        assert_eq!(cfg.persistent.stop, None);
+        assert_eq!(cfg.persistent.double_tap_speed, DoubleTapSpeed::Normal);
+        assert_eq!(DoubleTapSpeed::Fast.window_ms(), 300);
+        assert_eq!(DoubleTapSpeed::Normal.window_ms(), 450);
+        assert_eq!(DoubleTapSpeed::Slow.window_ms(), 600);
+
+        let mut cfg = Config::default();
+        cfg.persistent.start = "combo:win+shift".into();
+        cfg.persistent.stop = Some("double:alt".into());
+        cfg.persistent.double_tap_speed = DoubleTapSpeed::Slow;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.persistent, cfg.persistent);
+        assert!(json.contains("\"double_tap_speed\":\"slow\""), "{json}");
+    }
+
+    /// 老配置没有 persistent 字段时用默认值；导入时坏手势回退默认、重复的暂停手势清空。
+    #[test]
+    fn persistent_old_config_and_import_normalization() {
+        let mut value = serde_json::to_value(Config::default()).unwrap();
+        value.as_object_mut().unwrap().remove("persistent");
+        let old: Config = serde_json::from_value(value).unwrap();
+        assert_eq!(old.persistent, PersistentInputConfig::default());
+
+        let mut cfg = Config::default();
+        cfg.persistent.start = "double:win".into();
+        cfg.persistent.stop = Some("double:win".into());
+        let normalized = normalize_imported(cfg);
+        assert_eq!(normalized.persistent.start, "double:ctrl", "坏手势回退默认");
+        assert_eq!(normalized.persistent.stop, None, "坏暂停手势清空");
+
+        let mut cfg = Config::default();
+        cfg.persistent.start = "double:alt".into();
+        cfg.persistent.stop = Some("double:alt".into());
+        let normalized = normalize_imported(cfg);
+        assert_eq!(normalized.persistent.start, "double:alt");
+        assert_eq!(
+            normalized.persistent.stop, None,
+            "与开始键相同的暂停手势清成跟随"
+        );
+
+        // 开始手势不能是单击型（回退默认）；暂停手势的单击型保留
+        let mut cfg = Config::default();
+        cfg.persistent.start = "tap:ctrl".into();
+        cfg.persistent.stop = Some("tap:alt".into());
+        let normalized = normalize_imported(cfg);
+        assert_eq!(
+            normalized.persistent.start, "double:ctrl",
+            "开始手势不能是单击，回退默认"
+        );
+        assert_eq!(
+            normalized.persistent.stop.as_deref(),
+            Some("tap:alt"),
+            "暂停手势单击型保留"
+        );
     }
 }

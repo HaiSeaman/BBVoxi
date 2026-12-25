@@ -4,8 +4,9 @@
 
 use anyhow::{bail, Result};
 use eframe::egui;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -446,6 +447,23 @@ struct HookCtx {
     armed_mode: AtomicU32,
     /// 本次按住会话实际命中时用的快捷组合（普通语音或插件语音各自一份）
     armed_combo: AtomicU32,
+    /// 持久输入手势：当前按下的目标修饰键（0 = 无；1 = Ctrl，2 = Alt，3 = Shift）
+    tap_key: AtomicU32,
+    /// 持久输入手势：目标修饰键按下的时刻（毫秒时钟）
+    tap_down_at: AtomicU64,
+    /// 持久输入手势：本次按下期间是否保持「干净」（没按别的键、没组成组合）
+    tap_clean: AtomicBool,
+    /// 双击的第二下被吞掉的键码（0 = 无）：它的重复 keydown 与 keyup 都要吞
+    tap_swallow_vk: AtomicU32,
+    /// 上一次干净单击松开的时刻（0 = 无）与修饰键编码
+    tap_candidate_at: AtomicU64,
+    tap_candidate_kind: AtomicU32,
+    /// 当前是否处于持久录音中（钩子本地状态，供手势判定）
+    persistent_active: AtomicBool,
+    /// 持久录音启动时刻（毫秒时钟），用于异步启动宽限校正
+    persistent_started_at: AtomicU64,
+    /// 本次组合键按下已经触发过 Toggle（等所有键松开后复位）
+    toggle_triggered: AtomicBool,
 }
 
 static CTX: OnceLock<HookCtx> = OnceLock::new();
@@ -538,6 +556,7 @@ pub fn plugin_current() -> Option<Hotkey> {
 /// 录音途中进改键捕捉（`hook_proc` 的 paused 分支）。
 fn reset_hold(ctx: &HookCtx) {
     let was_armed = ctx.armed.swap(false, Ordering::Relaxed);
+    let was_persistent = ctx.persistent_active.swap(false, Ordering::Relaxed);
     ctx.held_vk.store(0, Ordering::Relaxed);
     ctx.pending_win.store(0, Ordering::Relaxed);
     ctx.session_win.store(0, Ordering::Relaxed);
@@ -545,7 +564,15 @@ fn reset_hold(ctx: &HookCtx) {
     ctx.replayed_vk.store(0, Ordering::Relaxed);
     ctx.armed_mode.store(MODE_NORMAL, Ordering::Relaxed);
     ctx.armed_combo.store(0, Ordering::Relaxed);
-    if was_armed {
+    ctx.tap_key.store(0, Ordering::Relaxed);
+    ctx.tap_down_at.store(0, Ordering::Relaxed);
+    ctx.tap_clean.store(false, Ordering::Relaxed);
+    ctx.tap_swallow_vk.store(0, Ordering::Relaxed);
+    ctx.tap_candidate_at.store(0, Ordering::Relaxed);
+    ctx.tap_candidate_kind.store(0, Ordering::Relaxed);
+    ctx.persistent_started_at.store(0, Ordering::Relaxed);
+    ctx.toggle_triggered.store(false, Ordering::Relaxed);
+    if was_armed || was_persistent {
         // 无界通道、发送不阻塞，在钩子回调里发是安全的（和发 Trigger 同一套规矩）
         let _ = ctx.tx.send(Cmd::Stop);
     }
@@ -646,6 +673,327 @@ pub fn apply_from_config(text: &str) -> Result<Hotkey> {
     set_current(hk);
     crate::log::log(format!("快捷键已生效：{}", hk.display()));
     Ok(hk)
+}
+
+// —— 持久输入（Toggle）手势 ——
+
+/// 持久输入手势：双击某个修饰键（左右都认）、单击某个修饰键（仅暂停手势），
+/// 或一个组合键（按一下开始、再按一下停止）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gesture {
+    /// 双击修饰键：只允许 Ctrl / Alt / Shift（单独双击 Win 不支持，Win 只用于组合键）
+    DoubleTap(ModKind),
+    /// 单击修饰键（仅用于暂停手势）：干净短按一下松开即停止；四个修饰键都支持（含 Win）
+    SingleTap(ModKind),
+    /// 组合键（可含 Win；按一下开始、再按一下同一组合键停止）
+    Combo(Hotkey),
+}
+
+impl Gesture {
+    /// 解析配置字符串：`double:ctrl|alt|shift`、`tap:ctrl|alt|shift|win`，
+    /// 或 `combo:<组合键>`；没写前缀的按普通组合键解析（兼容手写配置）。
+    pub fn parse(text: &str) -> Result<Self> {
+        let lower = text.trim().to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("double:") {
+            let kind = match rest.trim() {
+                "ctrl" | "control" => ModKind::Ctrl,
+                "alt" => ModKind::Alt,
+                "shift" => ModKind::Shift,
+                "win" | "super" | "meta" => {
+                    bail!("不支持单独双击 Win 键：请把 Win 和其他键组成组合键（例如 Win+Alt）")
+                }
+                other => {
+                    bail!("不支持的双击键：{other}（只支持 Ctrl / Alt / Shift）")
+                }
+            };
+            return Ok(Gesture::DoubleTap(kind));
+        }
+        if let Some(rest) = lower.strip_prefix("tap:") {
+            let kind = match rest.trim() {
+                "ctrl" | "control" => ModKind::Ctrl,
+                "alt" => ModKind::Alt,
+                "shift" => ModKind::Shift,
+                "win" | "super" | "meta" => ModKind::Win,
+                other => {
+                    bail!("不支持的单击键：{other}（只支持 Ctrl / Alt / Shift / Win）")
+                }
+            };
+            return Ok(Gesture::SingleTap(kind));
+        }
+        if let Some(rest) = lower.strip_prefix("combo:") {
+            return Ok(Gesture::Combo(parse(rest)?));
+        }
+        if lower.is_empty() {
+            bail!("手势不能为空");
+        }
+        Ok(Gesture::Combo(parse(&lower)?))
+    }
+
+    pub fn to_config(self) -> String {
+        match self {
+            Gesture::DoubleTap(kind) => match kind {
+                ModKind::Ctrl => "double:ctrl".into(),
+                ModKind::Alt => "double:alt".into(),
+                ModKind::Shift => "double:shift".into(),
+                // 解析时已拒绝双击 Win；这里只作兜底，不会写进配置
+                ModKind::Win => "double:ctrl".into(),
+            },
+            Gesture::SingleTap(kind) => match kind {
+                ModKind::Ctrl => "tap:ctrl".into(),
+                ModKind::Alt => "tap:alt".into(),
+                ModKind::Shift => "tap:shift".into(),
+                ModKind::Win => "tap:win".into(),
+            },
+            Gesture::Combo(hk) => format!("combo:{}", hk.to_config()),
+        }
+    }
+
+    pub fn display(self) -> String {
+        match self {
+            Gesture::DoubleTap(ModKind::Ctrl) => "双击 Ctrl".into(),
+            Gesture::DoubleTap(ModKind::Alt) => "双击 Alt".into(),
+            Gesture::DoubleTap(ModKind::Shift) => "双击 Shift".into(),
+            Gesture::DoubleTap(ModKind::Win) => "双击 Win".into(),
+            Gesture::SingleTap(ModKind::Ctrl) => "单击 Ctrl".into(),
+            Gesture::SingleTap(ModKind::Alt) => "单击 Alt".into(),
+            Gesture::SingleTap(ModKind::Shift) => "单击 Shift".into(),
+            Gesture::SingleTap(ModKind::Win) => "单击 Win".into(),
+            Gesture::Combo(hk) => hk.display(),
+        }
+    }
+}
+
+/// 校验并解析持久输入的「开始手势 / 暂停手势」：
+/// - 手势格式必须合法（组合键复用 `validate_hotkey`，且不能是系统保留/高风险组合）；
+/// - 组合键型不能与普通语音 / 已启用的插件语音快捷键重号（否则同时命中两套逻辑）；
+/// - 暂停手势不能与开始手势相同（相同就是跟随开始键，不需要单独设置）。
+///
+/// 返回解析后的 `(开始手势, 可选暂停手势)`；`Err` 是给界面/启动回退用的中文原因。
+pub fn validate_persistent(
+    start: &str,
+    stop: Option<&str>,
+    normal_hk: &str,
+    plugin_hk: Option<&str>,
+) -> std::result::Result<(Gesture, Option<Gesture>), String> {
+    let start_g = Gesture::parse(start).map_err(|e| e.to_string())?;
+    if matches!(start_g, Gesture::SingleTap(_)) {
+        return Err("开始手势不能是单击：会抢占日常按键（如 Ctrl+C），请改用双击或组合键".into());
+    }
+    let stop_g = match stop.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => Some(Gesture::parse(s).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    let normal = parse(normal_hk).ok();
+    let plugin = plugin_hk.and_then(|s| parse(s).ok());
+    for (label, g) in [("开始手势", Some(start_g)), ("暂停手势", stop_g)] {
+        let Some(Gesture::Combo(combo)) = g else {
+            continue;
+        };
+        if let Some(n) = normal {
+            if combo.same_combo(&n) {
+                return Err(format!(
+                    "{label}「{}」与普通语音快捷键冲突：请换一个组合",
+                    combo.display()
+                ));
+            }
+        }
+        if let Some(p) = plugin {
+            if combo.same_combo(&p) {
+                return Err(format!(
+                    "{label}「{}」与插件语音快捷键冲突：请先修改或关闭插件语音快捷键",
+                    combo.display()
+                ));
+            }
+        }
+        if let Some(hazard) = system_reserved_hazard(combo) {
+            return Err(format!("{hazard}：请换一个组合"));
+        }
+        if let Some(warn) = system_shortcut_warning(combo) {
+            return Err(format!("{warn}：请换一个组合"));
+        }
+    }
+    if let Some(stop_g) = stop_g {
+        if stop_g == start_g {
+            return Err("暂停手势不能和开始手势相同（相同就相当于跟随开始键）".into());
+        }
+    }
+    Ok((start_g, stop_g))
+}
+
+/// 把持久输入配置写入钩子（立即生效；不必重启）。
+///
+/// `start`/`stop` 传 `None` 表示禁用持久输入（开关关闭或解析失败）。
+/// 改设置时先清掉正在进行的按住/持久录音状态并补发 Stop（理由同 [`set_current`]）。
+pub fn set_persistent(
+    enabled: bool,
+    start: Option<Gesture>,
+    stop: Option<Gesture>,
+    window_ms: u64,
+) {
+    match (enabled, start) {
+        (true, Some(g)) => {
+            PERSISTENT_ENABLED.store(true, Ordering::Relaxed);
+            PERSISTENT_START.store(encode_gesture(g), Ordering::Relaxed);
+            let stop_code = match stop {
+                Some(s) if s != g => encode_gesture(s),
+                _ => 0,
+            };
+            PERSISTENT_STOP.store(stop_code, Ordering::Relaxed);
+            PERSISTENT_WINDOW_MS.store(window_ms.clamp(100, 2000) as u32, Ordering::Relaxed);
+        }
+        _ => {
+            PERSISTENT_ENABLED.store(false, Ordering::Relaxed);
+        }
+    }
+    if let Some(ctx) = CTX.get() {
+        reset_hold(ctx);
+    }
+}
+
+/// 当前生效的持久输入运行时配置（未启用/未解析返回 `None`）。
+fn persistent_runtime() -> Option<PersistentRuntime> {
+    if !PERSISTENT_ENABLED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let start = decode_gesture(PERSISTENT_START.load(Ordering::Relaxed))?;
+    let stop = decode_gesture(PERSISTENT_STOP.load(Ordering::Relaxed)).filter(|s| *s != start);
+    let window_ms = PERSISTENT_WINDOW_MS.load(Ordering::Relaxed) as u64;
+    Some(PersistentRuntime {
+        start,
+        stop,
+        window_ms,
+    })
+}
+
+/// 持久输入运行时配置（钩子回调里按原子变量实时读出来）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersistentRuntime {
+    pub start: Gesture,
+    pub stop: Option<Gesture>,
+    pub window_ms: u64,
+}
+
+/// 手势 ↔ 原子变量的紧凑编码（0 = 未设置；1/2/3 = 双击 Ctrl/Alt/Shift；
+/// 4/5/6/7 = 单击 Ctrl/Alt/Shift/Win；高 16 位带 1 表示组合键，低 16 位是 [`pack_hotkey`]）。
+fn encode_gesture(g: Gesture) -> u32 {
+    match g {
+        Gesture::DoubleTap(ModKind::Ctrl) => 1,
+        Gesture::DoubleTap(ModKind::Alt) => 2,
+        Gesture::DoubleTap(ModKind::Shift) => 3,
+        Gesture::DoubleTap(ModKind::Win) => 0,
+        Gesture::SingleTap(ModKind::Ctrl) => 4,
+        Gesture::SingleTap(ModKind::Alt) => 5,
+        Gesture::SingleTap(ModKind::Shift) => 6,
+        Gesture::SingleTap(ModKind::Win) => 7,
+        Gesture::Combo(hk) => (1 << 16) | pack_hotkey(&hk),
+    }
+}
+
+fn decode_gesture(code: u32) -> Option<Gesture> {
+    match code {
+        0 => None,
+        1 => Some(Gesture::DoubleTap(ModKind::Ctrl)),
+        2 => Some(Gesture::DoubleTap(ModKind::Alt)),
+        3 => Some(Gesture::DoubleTap(ModKind::Shift)),
+        4 => Some(Gesture::SingleTap(ModKind::Ctrl)),
+        5 => Some(Gesture::SingleTap(ModKind::Alt)),
+        6 => Some(Gesture::SingleTap(ModKind::Shift)),
+        7 => Some(Gesture::SingleTap(ModKind::Win)),
+        c if c & (1 << 16) != 0 => Some(Gesture::Combo(unpack_hotkey(c & 0xFFFF))),
+        _ => None,
+    }
+}
+
+/// 单下点击的最长按住时长（超过就不算「一下」，避免长按误触发）。
+const TAP_MAX_MS: u64 = 300;
+/// 持久录音启动后的状态校正宽限期：启动指令是异步发给会话线程的，
+/// 这段时间里 `recording` 标志可能还没来得及变 true，不能据此误判「会话已结束」。
+const PERSISTENT_START_GRACE_MS: u64 = 2000;
+
+/// 钩子回调里用的毫秒时钟（进程内单调递增）。
+pub fn now_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let t0 = EPOCH.get_or_init(Instant::now);
+    t0.elapsed().as_millis() as u64
+}
+
+// 持久输入运行时配置（改动后立即生效，与 CURRENT_VK/CURRENT_MODS 同一套做法）
+static PERSISTENT_ENABLED: AtomicBool = AtomicBool::new(true);
+static PERSISTENT_START: AtomicU32 = AtomicU32::new(1); // double:ctrl
+static PERSISTENT_STOP: AtomicU32 = AtomicU32::new(0); // 0 = 跟随开始键
+static PERSISTENT_WINDOW_MS: AtomicU32 = AtomicU32::new(450);
+
+/// 录制手势时钩子发给界面的原始按键事件（带时间戳与先后顺序，Win 被吞也能收到）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureKey {
+    pub vk: u32,
+    pub down: bool,
+    pub at_ms: u64,
+}
+
+static CAPTURE_TX: OnceLock<std::sync::mpsc::Sender<CaptureKey>> = OnceLock::new();
+static CAPTURE_RX: OnceLock<std::sync::Mutex<std::sync::mpsc::Receiver<CaptureKey>>> =
+    OnceLock::new();
+/// 只有「持久输入手势录制」期间才把按键事件写进捕获通道，普通录制不产生垃圾事件。
+static CAPTURE_GESTURE: AtomicBool = AtomicBool::new(false);
+
+fn init_capture_channel() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = CAPTURE_TX.set(tx);
+    let _ = CAPTURE_RX.set(std::sync::Mutex::new(rx));
+}
+
+/// 进入/退出「持久输入手势录制」：切换钩子是否往捕获通道写事件，并清掉上一轮残留。
+pub fn set_capture_gesture(active: bool) {
+    let _ = drain_capture_keys();
+    CAPTURE_GESTURE.store(active, Ordering::Relaxed);
+    let _ = drain_capture_keys();
+}
+
+/// 取走录制期间累积的按键事件（按发生顺序）。
+pub fn drain_capture_keys() -> Vec<CaptureKey> {
+    let mut out = Vec::new();
+    if let Some(rx) = CAPTURE_RX.get() {
+        if let Ok(rx) = rx.try_lock() {
+            while let Ok(ev) = rx.try_recv() {
+                out.push(ev);
+            }
+        }
+    }
+    out
+}
+
+/// 把 ModKind 编码成 u8（0 = 无，1 = Ctrl，2 = Alt，3 = Shift，4 = Win），用于状态传递。
+fn modkind_code(kind: ModKind) -> u8 {
+    match kind {
+        ModKind::Ctrl => 1,
+        ModKind::Alt => 2,
+        ModKind::Shift => 3,
+        ModKind::Win => 4,
+    }
+}
+
+/// 双击手势的目标修饰键（Win 不支持单独双击）。
+fn double_tap_kind(g: Option<Gesture>) -> Option<ModKind> {
+    match g {
+        Some(Gesture::DoubleTap(k)) if k != ModKind::Win => Some(k),
+        _ => None,
+    }
+}
+
+/// 单击手势的目标修饰键（仅用于暂停手势；四个修饰键都支持，含 Win）。
+fn single_tap_kind(g: Option<Gesture>) -> Option<ModKind> {
+    match g {
+        Some(Gesture::SingleTap(k)) => Some(k),
+        _ => None,
+    }
+}
+
+fn combo_of(g: Option<Gesture>) -> Option<Hotkey> {
+    match g {
+        Some(Gesture::Combo(hk)) => Some(hk),
+        _ => None,
+    }
 }
 
 /// 补发任务（钩子回调 → 补发线程）。
@@ -759,6 +1107,9 @@ pub fn spawn(
     recording: Arc<AtomicBool>,
 ) -> Result<()> {
     set_current(hk);
+    init_capture_channel();
+    // 预热毫秒时钟（避免首次在钩子回调里初始化）
+    let _ = now_ms();
     crate::log::log(format!("注册全局快捷键：{}", hk.display()));
     if CTX
         .set(HookCtx {
@@ -778,6 +1129,15 @@ pub fn spawn(
             replayed_vk: AtomicU32::new(0),
             armed_mode: AtomicU32::new(MODE_NORMAL),
             armed_combo: AtomicU32::new(0),
+            tap_key: AtomicU32::new(0),
+            tap_down_at: AtomicU64::new(0),
+            tap_clean: AtomicBool::new(false),
+            tap_swallow_vk: AtomicU32::new(0),
+            tap_candidate_at: AtomicU64::new(0),
+            tap_candidate_kind: AtomicU32::new(0),
+            persistent_active: AtomicBool::new(false),
+            persistent_started_at: AtomicU64::new(0),
+            toggle_triggered: AtomicBool::new(false),
         })
         .is_err()
     {
@@ -893,10 +1253,27 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
     // 顺带把「临时接管」的记账清掉：那次按下的 keyup 正好在这里被吞，
     // 留着的记账会在捕捉结束后拿着一次早已过期的 Win 去补发。
     if paused {
+        // 录制「持久输入手势」期间：把原始按键事件（含被吞掉的 Win）按时间顺序
+        // 发给设置界面，界面据此识别「双击修饰键」或「组合键」。
+        if CAPTURE_GESTURE.load(Ordering::Relaxed) {
+            if let Some(tx) = CAPTURE_TX.get() {
+                let _ = tx.send(CaptureKey {
+                    vk,
+                    down,
+                    at_ms: now_ms(),
+                });
+            }
+        }
         // 先把"还按着的那次 hold"收掉。位置很讲究：必须在下面 Win 那一支**之前**
         // ——松开的是 Win 时那一支会直接 return，收尾就被跳过了，而默认组合
         // 就是 Ctrl+Win，先松 Win 再松 Ctrl 太常见了。
-        if ctx.armed.load(Ordering::Relaxed) {
+        // 持久录音中进入改键捕捉同理：不补 Stop 的话麦克风会一直开着。
+        if ctx.armed.load(Ordering::Relaxed)
+            || ctx.persistent_active.load(Ordering::Relaxed)
+            || ctx.tap_key.load(Ordering::Relaxed) != 0
+            || ctx.tap_candidate_at.load(Ordering::Relaxed) != 0
+            || ctx.toggle_triggered.load(Ordering::Relaxed)
+        {
             reset_hold(ctx);
         }
         if classify_modifier(vk) == Some(ModKind::Win) {
@@ -930,6 +1307,17 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         match esc_action(down, recording, was_swallowed) {
             EscAction::Cancel => {
                 ctx.esc_swallowed.store(true, Ordering::Relaxed);
+                // 取消会结束整场会话：钩子本地的持久录音/双击候选状态一并清掉，
+                // 但不能再发 Stop（Cancel 已经在路上了，重复指令只会干扰收尾）。
+                ctx.persistent_active.store(false, Ordering::Relaxed);
+                ctx.persistent_started_at.store(0, Ordering::Relaxed);
+                ctx.tap_key.store(0, Ordering::Relaxed);
+                ctx.tap_down_at.store(0, Ordering::Relaxed);
+                ctx.tap_clean.store(false, Ordering::Relaxed);
+                ctx.tap_swallow_vk.store(0, Ordering::Relaxed);
+                ctx.tap_candidate_at.store(0, Ordering::Relaxed);
+                ctx.tap_candidate_kind.store(0, Ordering::Relaxed);
+                ctx.toggle_triggered.store(false, Ordering::Relaxed);
                 let _ = ctx.tx.send(Cmd::Cancel);
                 return LRESULT(1);
             }
@@ -958,8 +1346,27 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             session_win: ctx.session_win.load(Ordering::Relaxed),
             replayed_win: ctx.replayed_win.load(Ordering::Relaxed),
             replayed_vk: ctx.replayed_vk.load(Ordering::Relaxed),
+            tap_key: ctx.tap_key.load(Ordering::Relaxed) as u8,
+            tap_down_at: ctx.tap_down_at.load(Ordering::Relaxed),
+            tap_clean: ctx.tap_clean.load(Ordering::Relaxed),
+            tap_swallow_vk: ctx.tap_swallow_vk.load(Ordering::Relaxed),
+            tap_candidate_at: ctx.tap_candidate_at.load(Ordering::Relaxed),
+            tap_candidate_kind: ctx.tap_candidate_kind.load(Ordering::Relaxed) as u8,
+            persistent_active: ctx.persistent_active.load(Ordering::Relaxed),
+            persistent_started_at: ctx.persistent_started_at.load(Ordering::Relaxed),
+            toggle_triggered: ctx.toggle_triggered.load(Ordering::Relaxed),
         };
-        let decision = decide_with(current(), plugin_current(), mods, vk, down, hold);
+        let decision = decide_with_persistent(
+            current(),
+            plugin_current(),
+            persistent_runtime(),
+            mods,
+            vk,
+            down,
+            hold,
+            now_ms(),
+            ctx.recording.load(Ordering::Relaxed),
+        );
         // Win+X 的补发按下还在队列里/执行中，物理松开就先到了：不能直接放行（那样系统先
         // 收到抬起、后收到注入的按下，键会卡住），而是吞掉原始松开、把抬起排到同一队列后面。
         let releasing_injected = !down
@@ -980,6 +1387,23 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             .store(decision.replayed_win, Ordering::Relaxed);
         ctx.replayed_vk
             .store(decision.replayed_vk, Ordering::Relaxed);
+        ctx.tap_key
+            .store(decision.tap_key as u32, Ordering::Relaxed);
+        ctx.tap_down_at
+            .store(decision.tap_down_at, Ordering::Relaxed);
+        ctx.tap_clean.store(decision.tap_clean, Ordering::Relaxed);
+        ctx.tap_swallow_vk
+            .store(decision.tap_swallow_vk, Ordering::Relaxed);
+        ctx.tap_candidate_at
+            .store(decision.tap_candidate_at, Ordering::Relaxed);
+        ctx.tap_candidate_kind
+            .store(decision.tap_candidate_kind as u32, Ordering::Relaxed);
+        ctx.persistent_active
+            .store(decision.persistent_active, Ordering::Relaxed);
+        ctx.persistent_started_at
+            .store(decision.persistent_started_at, Ordering::Relaxed);
+        ctx.toggle_triggered
+            .store(decision.toggle_triggered, Ordering::Relaxed);
 
         // 还账：Win 的按下被我们接管了，主人真正想干的那件事交给**补发线程**去做
         // （见 `ReplayJob` 与 `replay_worker`）。
@@ -1026,6 +1450,10 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                     VoiceMode::Plugin => crate::session::InputMode::Plugin,
                 };
                 let _ = ctx.tx.send(Cmd::Start(mode));
+            }
+            Some(Trigger::StartPersistent) => {
+                // 持久输入只走普通语音（识别原文、不调用插件）；时长上限由会话线程兜底
+                let _ = ctx.tx.send(Cmd::StartPersistent);
             }
             Some(Trigger::Stop) => {
                 let _ = ctx.tx.send(Cmd::Stop);
@@ -1245,6 +1673,8 @@ pub enum VoiceMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
     Start,
+    /// 持久输入（Toggle）开始：普通语音，会话线程按 10 分钟上限兜底
+    StartPersistent,
     Stop,
 }
 
@@ -1272,6 +1702,23 @@ pub struct Hold {
     pub replayed_win: u32,
     /// 已经作为 Win+X 补发给系统、物理键还按着的主键（0 = 没有）
     pub replayed_vk: u32,
+    /// 持久输入手势：当前按下的目标修饰键（0 = 无；1 = Ctrl，2 = Alt，3 = Shift）
+    pub tap_key: u8,
+    /// 持久输入手势：目标修饰键按下的时刻（毫秒时钟）
+    pub tap_down_at: u64,
+    /// 持久输入手势：本次按下期间是否保持「干净」（没按别的键、没组成组合）
+    pub tap_clean: bool,
+    /// 双击的第二下被吞掉的键码（0 = 无）：它的重复 keydown 与 keyup 都要吞
+    pub tap_swallow_vk: u32,
+    /// 上一次干净单击松开的时刻（0 = 无）与修饰键编码
+    pub tap_candidate_at: u64,
+    pub tap_candidate_kind: u8,
+    /// 当前是否处于持久录音中（钩子本地状态，供手势判定）
+    pub persistent_active: bool,
+    /// 持久录音启动时刻（毫秒时钟），用于异步启动宽限校正
+    pub persistent_started_at: u64,
+    /// 本次组合键按下已经触发过 Toggle（等所有键松开后复位）
+    pub toggle_triggered: bool,
 }
 
 /// 需要钩子替主人补发的事件。
@@ -1322,6 +1769,16 @@ pub struct Decision {
     pub replayed_vk: u32,
     /// 需要补发的事件（不补就等于把主人的 Win 按键吃掉了）
     pub replay: Replay,
+    /// 处理之后的持久输入手势状态（含义见 [`Hold`] 同名字段）
+    pub tap_key: u8,
+    pub tap_down_at: u64,
+    pub tap_clean: bool,
+    pub tap_swallow_vk: u32,
+    pub tap_candidate_at: u64,
+    pub tap_candidate_kind: u8,
+    pub persistent_active: bool,
+    pub persistent_started_at: u64,
+    pub toggle_triggered: bool,
 }
 
 /// 状态原样保留、不触发、不补发的决策（绝大多数按键走这条）
@@ -1347,6 +1804,15 @@ fn after_keyup(after: Hold, swallow: bool, trigger: Option<Trigger>, replay: Rep
         replayed_win: after.replayed_win,
         replayed_vk: after.replayed_vk,
         replay,
+        tap_key: after.tap_key,
+        tap_down_at: after.tap_down_at,
+        tap_clean: after.tap_clean,
+        tap_swallow_vk: after.tap_swallow_vk,
+        tap_candidate_at: after.tap_candidate_at,
+        tap_candidate_kind: after.tap_candidate_kind,
+        persistent_active: after.persistent_active,
+        persistent_started_at: after.persistent_started_at,
+        toggle_triggered: after.toggle_triggered,
     }
 }
 
@@ -1393,6 +1859,7 @@ pub fn decide(hk: Hotkey, mods: Mods, vk: u32, down: bool, hold: Hold) -> Decisi
 ///
 /// 两组组合各自独立：按哪个组合就用哪种输入模式，整场会话不变；
 /// 插件语音组合未启用时传 `None`，完全不参与匹配。
+#[cfg(test)]
 pub fn decide_with(
     hk: Hotkey,
     plugin_hk: Option<Hotkey>,
@@ -1401,9 +1868,142 @@ pub fn decide_with(
     down: bool,
     hold: Hold,
 ) -> Decision {
+    decide_with_persistent(hk, plugin_hk, None, mods, vk, down, hold, 0, false)
+}
+
+/// 只有 `kind` 这一个修饰键按着的状态（判断「干净单键」用）。
+fn mods_with_only(kind: ModKind) -> Mods {
+    match kind {
+        ModKind::Ctrl => Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+        ModKind::Alt => Mods {
+            alt: true,
+            ..Mods::default()
+        },
+        ModKind::Shift => Mods {
+            shift: true,
+            ..Mods::default()
+        },
+        ModKind::Win => Mods {
+            win: true,
+            ..Mods::default()
+        },
+    }
+}
+
+/// 组合键型持久手势命中：按一下开始 / 再按一下停止（松开不触发 Stop，靠 `toggle_triggered`
+/// 防止按住不放重复触发；Win 键在命中时被收编进 `session_win`，松开吞掉、不弹开始菜单）。
+fn persistent_combo_decision(
+    hold: Hold,
+    combo: Hotkey,
+    vk: u32,
+    stopping: bool,
+    now_ms: u64,
+) -> Decision {
+    let mut after = hold;
+    after.armed = false;
+    after.armed_mode = VoiceMode::Normal;
+    after.armed_combo = combo;
+    after.toggle_triggered = true;
+    after.session_win = if hold.pending_win != 0 {
+        hold.pending_win
+    } else {
+        hold.session_win
+    };
+    after.pending_win = 0;
+    after.held_vk = if hold.held_vk != 0 { hold.held_vk } else { vk };
+    after.tap_key = 0;
+    after.tap_down_at = 0;
+    after.tap_clean = false;
+    after.tap_swallow_vk = 0;
+    after.tap_candidate_at = 0;
+    after.tap_candidate_kind = 0;
+    if stopping {
+        after.persistent_active = false;
+        after.persistent_started_at = 0;
+    } else {
+        after.persistent_active = true;
+        after.persistent_started_at = now_ms;
+    }
+    after_keyup(
+        after,
+        true,
+        Some(if stopping {
+            Trigger::Stop
+        } else {
+            Trigger::StartPersistent
+        }),
+        Replay::None,
+    )
+}
+
+/// 完整判定：在原有「按住说话」两组快捷键之上，叠加持久输入手势。
+///
+/// `persistent` 为 `None` 时行为与旧版完全一致（旧测试全部走这条）。
+/// 持久手势支持两种：
+/// - 双击修饰键（Ctrl/Alt/Shift，左右都认）：快速连按两下开始；录音中单击开始键停止；
+///   暂停手势若是双击型则双击停止；双击的第二下被吞掉，避免前台收到双击 Ctrl。
+/// - 组合键（可含 Win）：按一下开始、再按一下停止（松开不停止）；含 Win 时沿用
+///   Win 接管/收编记账，松开不补发、不弹开始菜单。
+///
+/// `now_ms` 是毫秒时钟（钩子里用 [`now_ms`]），`recording` 是会话是否还活着
+/// （`recording_flag`）：持久录音在会话自行结束（取消/托盘停止/超时/失败）后，
+/// 过了启动宽限期会在下一次按键时自动校正回「未持久录音」。
+#[allow(clippy::too_many_arguments)]
+pub fn decide_with_persistent(
+    hk: Hotkey,
+    plugin_hk: Option<Hotkey>,
+    persistent: Option<PersistentRuntime>,
+    mods: Mods,
+    vk: u32,
+    down: bool,
+    hold: Hold,
+    now_ms: u64,
+    recording: bool,
+) -> Decision {
+    let mut hold = hold;
+    // 持久录音状态校正：会话已经结束（recording=false）且过了异步启动宽限期
+    if hold.persistent_active
+        && !recording
+        && hold.persistent_started_at != 0
+        && now_ms.saturating_sub(hold.persistent_started_at) > PERSISTENT_START_GRACE_MS
+    {
+        hold.persistent_active = false;
+        hold.persistent_started_at = 0;
+        hold.tap_candidate_at = 0;
+        hold.tap_candidate_kind = 0;
+        hold.tap_swallow_vk = 0;
+    }
+    // 持久输入关闭时清掉手势中间状态，避免残留候选
+    if persistent.is_none() {
+        hold.tap_key = 0;
+        hold.tap_clean = false;
+        hold.tap_swallow_vk = 0;
+        hold.tap_candidate_at = 0;
+        hold.tap_candidate_kind = 0;
+        hold.toggle_triggered = false;
+    }
+    let start_g = persistent.map(|p| p.start);
+    let stop_g = persistent.and_then(|p| p.stop);
+    let start_dt = double_tap_kind(start_g);
+    let start_combo = combo_of(start_g);
+    let stop_dt = double_tap_kind(stop_g);
+    let stop_single = single_tap_kind(stop_g);
+    let stop_combo = combo_of(stop_g);
+    let window_ms = persistent.map(|p| p.window_ms).unwrap_or(0);
+    let recording_now = recording || hold.persistent_active;
     let is_win = classify_modifier(vk) == Some(ModKind::Win);
-    // 只有启用的组合里带 Win 时才接管 Win 键
-    let owns_win = hk.win || plugin_hk.is_some_and(|p| p.win);
+    let mod_kind = classify_modifier(vk);
+    // 只要任何生效的快捷键组合里带 Win（普通语音 / 插件语音 / 持久输入开始或暂停），
+    // 就必须接管 Win 键：否则单按 Win 或 Win+某键会被外壳吃掉/弹开始菜单。
+    // 「暂停手势 = 单击 Win」同理需要接管 Win（录音中吞掉并停止，平时仍补发开始菜单）。
+    let owns_win = hk.win
+        || plugin_hk.is_some_and(|p| p.win)
+        || start_combo.is_some_and(|c| c.win)
+        || stop_combo.is_some_and(|c| c.win)
+        || stop_single == Some(ModKind::Win);
 
     if down {
         // Win+X 已经补发出去、物理 Win 还按着：之后的 Win keydown 只是系统自动重复，
@@ -1432,33 +2032,46 @@ pub fn decide_with(
             } else {
                 hold.session_win
             };
-            return Decision {
+            let mut after = hold;
+            after.armed = true;
+            after.armed_mode = if hold.armed { hold.armed_mode } else { mode };
+            after.armed_combo = if hold.armed { hold.armed_combo } else { combo };
+            // 纯修饰键组合（Ctrl+Win / Win+Alt）下，两个修饰键都会发长按自动重复：
+            // 记住**最先**吞掉的那个键就行。以前每次重复都把这里改写成当前键，
+            // 另一个键的 keyup 就不再被吞（会漏给外壳）；录音中的重复事件
+            // 必须保持原记录不动。
+            after.held_vk = if hold.armed && hold.held_vk != 0 {
+                hold.held_vk
+            } else {
+                vk
+            };
+            after.pending_win = 0;
+            after.session_win = session_win;
+            // 按住说话接管本次会话：清掉持久手势中间状态（持久录音中按 Hold 组合，
+            // 松开时会发 Stop 结束当前录音，行为与托盘停止一致）
+            after.persistent_active = false;
+            after.persistent_started_at = 0;
+            after.tap_key = 0;
+            after.tap_clean = false;
+            after.tap_swallow_vk = 0;
+            after.tap_candidate_at = 0;
+            after.tap_candidate_kind = 0;
+            after.toggle_triggered = false;
+            return after_keyup(
+                after,
+                true,
                 // 长按时系统会重复发 keydown，不能重复触发；模式在创建会话时确定，整场不变
-                trigger: if hold.armed {
+                if hold.armed {
                     None
                 } else {
                     Some(Trigger::Start)
                 },
-                start_mode: if hold.armed { hold.armed_mode } else { mode },
-                swallow: true,
-                armed: true,
-                armed_mode: if hold.armed { hold.armed_mode } else { mode },
-                armed_combo: if hold.armed { hold.armed_combo } else { combo },
-                // 纯修饰键组合（Ctrl+Win / Win+Alt）下，两个修饰键都会发长按自动重复：
-                // 记住**最先**吞掉的那个键就行。以前每次重复都把这里改写成当前键，
-                // 另一个键的 keyup 就不再被吞（会漏给外壳）；录音中的重复事件
-                // 必须保持原记录不动。
-                held_vk: if hold.armed && hold.held_vk != 0 {
-                    hold.held_vk
-                } else {
-                    vk
-                },
-                pending_win: 0,
-                session_win,
-                replayed_win: hold.replayed_win,
-                replayed_vk: hold.replayed_vk,
-                replay: Replay::None,
-            };
+                Replay::None,
+            );
+        }
+        // 双击第二下被吞掉后按住不放的自动重复：继续吞掉
+        if vk != 0 && hold.tap_swallow_vk == vk {
+            return keep(hold, true, Replay::None);
         }
         // 之前已经吞过这个键的 keydown（它是本次按住的一部分）：系统之后发来的
         // 长按自动重复必须继续吞。此时可能已经有修饰键先松开了（`mods_ok` 变成
@@ -1467,6 +2080,130 @@ pub fn decide_with(
         // `1111` 这类多余字符。录音可能已由先松开的修饰键结束，记账一个都不改。
         if vk != 0 && hold.held_vk == vk {
             return keep(hold, true, Replay::None);
+        }
+        // —— 持久输入：组合键型（按一下开始、再按一下停止）——
+        if persistent.is_some() && !hold.armed {
+            if let Some(combo) = start_combo.filter(|c| combo_hits(*c, mods, vk)) {
+                if hold.toggle_triggered {
+                    return keep(hold, true, Replay::None);
+                }
+                return persistent_combo_decision(hold, combo, vk, recording_now, now_ms);
+            }
+            if let Some(combo) = stop_combo.filter(|c| combo_hits(*c, mods, vk)) {
+                if recording_now {
+                    if hold.toggle_triggered {
+                        return keep(hold, true, Replay::None);
+                    }
+                    return persistent_combo_decision(hold, combo, vk, true, now_ms);
+                }
+                // 非录音时暂停组合不拦截：继续走原有逻辑（放行 / Win 接管补发）
+            }
+        }
+        // —— 持久输入：双击型（双击修饰键开始 / 录音中单击开始键停止 / 双击暂停键停止）——
+        if persistent.is_some() && !hold.armed {
+            if let Some(kind) = mod_kind.filter(|k| *k != ModKind::Win) {
+                let code = modkind_code(kind);
+                let only_this_mod = mods == mods_with_only(kind);
+                // 当前状态下这个键是否参与手势：非录音只有开始键；
+                // 录音中开始键（单击停）、暂停双击键（双击停）、暂停单击键（单击停）
+                let active_target = if recording_now {
+                    start_dt == Some(kind) || stop_dt == Some(kind) || stop_single == Some(kind)
+                } else {
+                    start_dt == Some(kind)
+                };
+                if !only_this_mod
+                    || hold.pending_win != 0
+                    || hold.session_win != 0
+                    || !active_target
+                {
+                    // 同时按着别的修饰键/别的键/有被接管的 Win，或这个键在当前状态下不参与手势：
+                    // 不记录 tap，清掉候选，放行
+                    hold.tap_key = 0;
+                    hold.tap_down_at = 0;
+                    hold.tap_clean = false;
+                    hold.tap_candidate_at = 0;
+                    hold.tap_candidate_kind = 0;
+                    return keep(hold, false, Replay::None);
+                }
+                if hold.tap_key == code {
+                    // 按住不放的自动重复：不重置按下时刻，放行
+                    return keep(hold, false, Replay::None);
+                }
+                // 是否构成双击（上一次干净单击在窗口内）
+                let double_hit = hold.tap_candidate_at != 0
+                    && hold.tap_candidate_kind == code
+                    && now_ms.saturating_sub(hold.tap_candidate_at) <= window_ms;
+                if double_hit {
+                    let action = if start_dt == Some(kind) {
+                        Some(if recording_now {
+                            Trigger::Stop
+                        } else {
+                            Trigger::StartPersistent
+                        })
+                    } else if stop_dt == Some(kind) && recording_now {
+                        Some(Trigger::Stop)
+                    } else {
+                        None
+                    };
+                    if let Some(trig) = action {
+                        let mut after = hold;
+                        after.tap_candidate_at = 0;
+                        after.tap_candidate_kind = 0;
+                        after.tap_key = 0;
+                        after.tap_down_at = 0;
+                        after.tap_clean = false;
+                        after.tap_swallow_vk = vk;
+                        if trig == Trigger::StartPersistent {
+                            after.persistent_active = true;
+                            after.persistent_started_at = now_ms;
+                        } else {
+                            after.persistent_active = false;
+                            after.persistent_started_at = 0;
+                        }
+                        return after_keyup(after, true, Some(trig), Replay::None);
+                    }
+                    // 非录音时按暂停双击键：不触发，也不记录候选
+                    hold.tap_candidate_at = 0;
+                    hold.tap_candidate_kind = 0;
+                    return keep(hold, false, Replay::None);
+                }
+                // 记录本次按下（双击的第一下）
+                hold.tap_key = code;
+                hold.tap_down_at = now_ms;
+                hold.tap_clean = true;
+                hold.tap_candidate_at = 0;
+                hold.tap_candidate_kind = 0;
+                return keep(hold, false, Replay::None);
+            }
+        }
+        // 非目标键（或持久关闭/按住中）：按了别的键就作废双击候选，并把按着的目标键标脏。
+        // 例外：暂停手势是「单击 Win」时，Win 自己（包括按住不放的自动重复）不算别的键。
+        let win_single_holding = stop_single == Some(ModKind::Win)
+            && is_win
+            && hold.persistent_active
+            && hold.tap_key == 4;
+        if persistent.is_some() && !win_single_holding {
+            hold.tap_candidate_at = 0;
+            hold.tap_candidate_kind = 0;
+            if hold.tap_key != 0 {
+                hold.tap_clean = false;
+            }
+        }
+        // 持久输入：暂停手势是「单击 Win」——持久录音中记录 Win 首次按下的干净状态；
+        // 之后仍走现有 Win 接管逻辑（Win 按下被吞、不弹开始菜单）。
+        if stop_single == Some(ModKind::Win)
+            && is_win
+            && hold.persistent_active
+            && mods == mods_with_only(ModKind::Win)
+            && hold.pending_win == 0
+            && hold.session_win == 0
+            && hold.tap_key != 4
+        {
+            hold.tap_key = 4;
+            hold.tap_down_at = now_ms;
+            hold.tap_clean = true;
+            hold.tap_candidate_at = 0;
+            hold.tap_candidate_kind = 0;
         }
         // Win 的按下、且组合里要用 Win：一律接管（原因见上面的长注释）。
         // 已经开始录音之后过来的 Win 事件只可能是长按的自动重复 —— 那时它早就被
@@ -1512,6 +2249,70 @@ pub fn decide_with(
     }
 
     // —— keyup ——
+    // 持久输入：暂停手势是「单击 Win」时，录音中干净短按松开 = 停止，吞掉且不补发
+    // （不弹开始菜单）；长按/不干净则清掉 tap 记录，继续走现有 Win 补发逻辑。
+    if is_win && hold.tap_key == 4 {
+        let clean = hold.tap_clean
+            && hold.tap_down_at != 0
+            && now_ms.saturating_sub(hold.tap_down_at) <= TAP_MAX_MS;
+        if clean && hold.persistent_active && stop_single == Some(ModKind::Win) {
+            let mut after = hold;
+            after.tap_key = 0;
+            after.tap_down_at = 0;
+            after.tap_clean = false;
+            after.pending_win = 0;
+            after.persistent_active = false;
+            after.persistent_started_at = 0;
+            return after_keyup(after, true, Some(Trigger::Stop), Replay::None);
+        }
+        hold.tap_key = 0;
+        hold.tap_down_at = 0;
+        hold.tap_clean = false;
+    }
+    // 双击的第二下被吞掉的键：松开也吞，并清掉记账
+    if vk != 0 && hold.tap_swallow_vk == vk {
+        let mut after = hold;
+        after.tap_swallow_vk = 0;
+        after.tap_key = 0;
+        after.tap_down_at = 0;
+        after.tap_clean = false;
+        return after_keyup(after, true, None, Replay::None);
+    }
+    // 持久输入：目标修饰键松开（干净短按 → 录音中单击开始键停止 / 记录双击候选）
+    if persistent.is_some() && !hold.armed {
+        if let Some(kind) = mod_kind.filter(|k| *k != ModKind::Win) {
+            let code = modkind_code(kind);
+            if hold.tap_key == code {
+                let clean = hold.tap_clean
+                    && hold.tap_down_at != 0
+                    && now_ms.saturating_sub(hold.tap_down_at) <= TAP_MAX_MS;
+                let mut after = hold;
+                after.tap_key = 0;
+                after.tap_down_at = 0;
+                after.tap_clean = false;
+                if clean {
+                    if recording_now && (start_dt == Some(kind) || stop_single == Some(kind)) {
+                        // 录音中单击开始键 / 单击暂停键 = 停止持久录音（不记录双击候选）
+                        after.persistent_active = false;
+                        after.persistent_started_at = 0;
+                        after.tap_candidate_at = 0;
+                        after.tap_candidate_kind = 0;
+                        return after_keyup(after, false, Some(Trigger::Stop), Replay::None);
+                    }
+                    let candidate = if recording_now {
+                        stop_dt == Some(kind)
+                    } else {
+                        start_dt == Some(kind)
+                    };
+                    if candidate {
+                        after.tap_candidate_at = now_ms;
+                        after.tap_candidate_kind = code;
+                    }
+                }
+                return after_keyup(after, false, None, Replay::None);
+            }
+        }
+    }
     // 只吞自己吞过 keydown 的那几个键：触发键、以及被收编进本次按住的 Win
     // （`vk != 0` 是给注入事件留的保险：KEYEVENTF_UNICODE 的 vkCode 就是 0，
     // 别把"没有键"当成"就是这个键"）
@@ -1529,6 +2330,14 @@ pub fn decide_with(
     }
     if vk != 0 && hold.replayed_vk == vk {
         after.replayed_vk = 0;
+    }
+    // 持久组合键：所有相关键都松开后，下一次按下才能再次触发 Toggle
+    if after.toggle_triggered
+        && mods == Mods::default()
+        && after.held_vk == 0
+        && after.session_win == 0
+    {
+        after.toggle_triggered = false;
     }
 
     // 单独一次 Win 的按下被我们接管了，现在主人松开了它 —— 他就是想打开开始菜单
@@ -1611,6 +2420,15 @@ mod tests {
             replayed_vk: AtomicU32::new(0x45),
             armed_mode: AtomicU32::new(MODE_NORMAL),
             armed_combo: AtomicU32::new(0),
+            tap_key: AtomicU32::new(0),
+            tap_down_at: AtomicU64::new(0),
+            tap_clean: AtomicBool::new(false),
+            tap_swallow_vk: AtomicU32::new(0),
+            tap_candidate_at: AtomicU64::new(0),
+            tap_candidate_kind: AtomicU32::new(0),
+            persistent_active: AtomicBool::new(false),
+            persistent_started_at: AtomicU64::new(0),
+            toggle_triggered: AtomicBool::new(false),
         };
 
         reset_hold(&ctx);
@@ -1648,6 +2466,15 @@ mod tests {
             replayed_vk: AtomicU32::new(0),
             armed_mode: AtomicU32::new(MODE_NORMAL),
             armed_combo: AtomicU32::new(0),
+            tap_key: AtomicU32::new(0),
+            tap_down_at: AtomicU64::new(0),
+            tap_clean: AtomicBool::new(false),
+            tap_swallow_vk: AtomicU32::new(0),
+            tap_candidate_at: AtomicU64::new(0),
+            tap_candidate_kind: AtomicU32::new(0),
+            persistent_active: AtomicBool::new(false),
+            persistent_started_at: AtomicU64::new(0),
+            toggle_triggered: AtomicBool::new(false),
         };
 
         reset_hold(&ctx);
@@ -1916,6 +2743,15 @@ mod tests {
             session_win: d.session_win,
             replayed_win: d.replayed_win,
             replayed_vk: d.replayed_vk,
+            tap_key: d.tap_key,
+            tap_down_at: d.tap_down_at,
+            tap_clean: d.tap_clean,
+            tap_swallow_vk: d.tap_swallow_vk,
+            tap_candidate_at: d.tap_candidate_at,
+            tap_candidate_kind: d.tap_candidate_kind,
+            persistent_active: d.persistent_active,
+            persistent_started_at: d.persistent_started_at,
+            toggle_triggered: d.toggle_triggered,
         }
     }
 
@@ -2778,5 +3614,699 @@ mod tests {
         assert!(plugin_current().is_none());
         // 恢复现场（避免影响并行/后续测试）
         set_plugin_current(before);
+    }
+
+    // —— 持久输入（Toggle）手势：双击修饰键 / 组合键切换 ——
+
+    fn persistent_double_ctrl() -> PersistentRuntime {
+        PersistentRuntime {
+            start: Gesture::DoubleTap(ModKind::Ctrl),
+            stop: None,
+            window_ms: 450,
+        }
+    }
+
+    /// 双击 Ctrl：第一下放行并记候选，窗口内第二下被吞并触发持久输入开始；
+    /// 第二下的松开也吞掉，前台只看到一次孤立 Ctrl 单击。
+    #[test]
+    fn double_tap_ctrl_starts_persistent_input() {
+        let hk = parse("ctrl+win").unwrap();
+        let p = persistent_double_ctrl();
+        let ctrl = Mods { ctrl: true, ..NONE };
+        // 第一下 Ctrl 按下/松开（干净短按）
+        let d1 = decide_with_persistent(hk, None, Some(p), ctrl, 0xA2, true, idle(), 1000, false);
+        assert_eq!(d1.trigger, None);
+        assert!(!d1.swallow, "第一下 Ctrl 必须放行（不能影响 Ctrl+C 等）");
+        assert_eq!(d1.tap_key, 1);
+        let d2 =
+            decide_with_persistent(hk, None, Some(p), NONE, 0xA2, false, next(d1), 1050, false);
+        assert_eq!(d2.trigger, None);
+        assert!(!d2.swallow);
+        assert_eq!(d2.tap_candidate_kind, 1);
+        assert_eq!(d2.tap_candidate_at, 1050);
+        // 窗口内第二下 Ctrl 按下（250ms 后）
+        let d3 = decide_with_persistent(hk, None, Some(p), ctrl, 0xA2, true, next(d2), 1300, false);
+        assert_eq!(d3.trigger, Some(Trigger::StartPersistent));
+        assert!(d3.swallow, "第二下必须吞掉，避免前台收到双击 Ctrl");
+        assert!(d3.persistent_active);
+        assert_eq!(d3.tap_swallow_vk, 0xA2);
+        // 第二下的松开也吞掉
+        let d4 =
+            decide_with_persistent(hk, None, Some(p), NONE, 0xA2, false, next(d3), 1340, false);
+        assert_eq!(d4.trigger, None);
+        assert!(d4.swallow);
+        assert_eq!(d4.tap_swallow_vk, 0);
+        assert!(d4.persistent_active, "异步启动宽限期内要保持持久录音标记");
+    }
+
+    /// 超过双击窗口不算双击（重新作为第一下）；左右 Ctrl 都认。
+    #[test]
+    fn double_tap_window_and_left_right_ctrl() {
+        let hk = parse("ctrl+win").unwrap();
+        let p = persistent_double_ctrl();
+        let ctrl = Mods { ctrl: true, ..NONE };
+        // 第一次用左 Ctrl（0xA2）
+        let d1 = decide_with_persistent(hk, None, Some(p), ctrl, 0xA2, true, idle(), 1000, false);
+        let d2 =
+            decide_with_persistent(hk, None, Some(p), NONE, 0xA2, false, next(d1), 1050, false);
+        // 第二下用右 Ctrl（0xA3），间隔 500ms > 450ms：不算双击
+        let d3 = decide_with_persistent(hk, None, Some(p), ctrl, 0xA3, true, next(d2), 1550, false);
+        assert_eq!(d3.trigger, None, "超过双击窗口不能触发");
+        assert!(!d3.swallow);
+        let d4 =
+            decide_with_persistent(hk, None, Some(p), NONE, 0xA3, false, next(d3), 1580, false);
+        // 第三下左 Ctrl 在 1580 的窗口内（间隔 20ms）→ 与右 Ctrl 单击构成双击（左右都认）
+        let d5 = decide_with_persistent(hk, None, Some(p), ctrl, 0xA2, true, next(d4), 1600, false);
+        assert_eq!(
+            d5.trigger,
+            Some(Trigger::StartPersistent),
+            "左右 Ctrl 都认（右 Ctrl 单击 + 左 Ctrl 单击也算双击）"
+        );
+    }
+
+    /// 长按 Ctrl 不算「一下」；Ctrl+C 也不会误触发双击或把持久录音停掉。
+    #[test]
+    fn long_press_and_ctrl_c_never_trigger_persistent_gestures() {
+        let hk = parse("ctrl+win").unwrap();
+        let p = persistent_double_ctrl();
+        let ctrl = Mods { ctrl: true, ..NONE };
+        // 长按 500ms 再松开：不算单击
+        let d1 = decide_with_persistent(hk, None, Some(p), ctrl, 0xA2, true, idle(), 1000, false);
+        let d2 =
+            decide_with_persistent(hk, None, Some(p), NONE, 0xA2, false, next(d1), 1500, false);
+        assert_eq!(d2.tap_candidate_kind, 0, "长按不算单击");
+        // Ctrl+C：按住 Ctrl 期间按了 C → 不干净，不记录候选
+        let c1 = decide_with_persistent(hk, None, Some(p), ctrl, 0xA2, true, next(d2), 2000, false);
+        let c2 = decide_with_persistent(hk, None, Some(p), ctrl, 0x43, true, next(c1), 2030, false);
+        assert_eq!(c2.trigger, None);
+        let c3 =
+            decide_with_persistent(hk, None, Some(p), ctrl, 0x43, false, next(c2), 2060, false);
+        let c4 =
+            decide_with_persistent(hk, None, Some(p), NONE, 0xA2, false, next(c3), 2080, false);
+        assert_eq!(c4.tap_candidate_kind, 0, "Ctrl+C 的 Ctrl 不能成为双击候选");
+        // 持久录音中按 Ctrl+C：不能停止
+        let mut h = idle();
+        h.persistent_active = true;
+        h.persistent_started_at = 1000;
+        let s1 = decide_with_persistent(hk, None, Some(p), ctrl, 0xA2, true, h, 5000, true);
+        let s2 = decide_with_persistent(hk, None, Some(p), ctrl, 0x43, true, next(s1), 5030, true);
+        let s3 = decide_with_persistent(hk, None, Some(p), ctrl, 0x43, false, next(s2), 5060, true);
+        let s4 = decide_with_persistent(hk, None, Some(p), NONE, 0xA2, false, next(s3), 5080, true);
+        assert_eq!(s4.trigger, None, "Ctrl+C 不能把持久录音停掉");
+        assert!(s4.persistent_active);
+    }
+
+    /// 持久录音中单击开始键（Ctrl）停止；长按不算单击、不停止。
+    #[test]
+    fn single_tap_start_key_stops_persistent_recording() {
+        let hk = parse("ctrl+win").unwrap();
+        let p = persistent_double_ctrl();
+        let ctrl = Mods { ctrl: true, ..NONE };
+        let mut h = idle();
+        h.persistent_active = true;
+        h.persistent_started_at = 1000;
+        // 长按 500ms：不算单击，不停止
+        let d1 = decide_with_persistent(hk, None, Some(p), ctrl, 0xA2, true, h, 5000, true);
+        let d2 = decide_with_persistent(hk, None, Some(p), NONE, 0xA2, false, next(d1), 5500, true);
+        assert_eq!(d2.trigger, None, "长按 Ctrl 不能停止");
+        assert!(d2.persistent_active);
+        // 干净短按：按下与松开都放行（前台收到完整单击），松开时停止
+        let d3 = decide_with_persistent(hk, None, Some(p), ctrl, 0xA2, true, next(d2), 6000, true);
+        assert!(!d3.swallow);
+        let d4 = decide_with_persistent(hk, None, Some(p), NONE, 0xA2, false, next(d3), 6080, true);
+        assert_eq!(d4.trigger, Some(Trigger::Stop));
+        assert!(!d4.swallow);
+        assert!(!d4.persistent_active);
+    }
+
+    /// 自定义暂停键（双击 Alt）：只在持久录音中生效；非录音时放行不拦截。
+    #[test]
+    fn custom_double_tap_stop_gesture() {
+        let hk = parse("ctrl+win").unwrap();
+        let p = PersistentRuntime {
+            start: Gesture::DoubleTap(ModKind::Ctrl),
+            stop: Some(Gesture::DoubleTap(ModKind::Alt)),
+            window_ms: 450,
+        };
+        let alt = Mods { alt: true, ..NONE };
+        // 非录音时双击 Alt：不触发、不记录候选
+        let n1 = decide_with_persistent(hk, None, Some(p), alt, 0xA4, true, idle(), 1000, false);
+        assert_eq!(n1.trigger, None);
+        assert!(!n1.swallow);
+        assert_eq!(n1.tap_key, 0, "非录音时暂停键不参与双击");
+        let n2 =
+            decide_with_persistent(hk, None, Some(p), NONE, 0xA4, false, next(n1), 1040, false);
+        assert_eq!(n2.trigger, None);
+        // 录音中双击 Alt → Stop
+        let mut h = idle();
+        h.persistent_active = true;
+        h.persistent_started_at = 1000;
+        let a1 = decide_with_persistent(hk, None, Some(p), alt, 0xA4, true, h, 5000, true);
+        let a2 = decide_with_persistent(hk, None, Some(p), NONE, 0xA4, false, next(a1), 5050, true);
+        assert_eq!(a2.tap_candidate_kind, 2);
+        let a3 = decide_with_persistent(hk, None, Some(p), alt, 0xA4, true, next(a2), 5200, true);
+        assert_eq!(a3.trigger, Some(Trigger::Stop));
+        assert!(a3.swallow, "双击暂停键的第二下要吞掉");
+        assert!(!a3.persistent_active);
+    }
+
+    /// 组合键型开始（Win+Alt）：按一下开始、松开不停、再按一下停止；
+    /// Win 被收编、松开不补发（不弹开始菜单）；单独按 Win 仍正常补发。
+    #[test]
+    fn combo_toggle_with_win_alt() {
+        let hk = parse("ctrl+win").unwrap();
+        let p = PersistentRuntime {
+            start: Gesture::Combo(parse("win+alt").unwrap()),
+            stop: None,
+            window_ms: 450,
+        };
+        let win_only = WIN_ONLY;
+        let win_alt = WIN_ALT;
+        // 按 Win（接管，暂不补发）
+        let d1 =
+            decide_with_persistent(hk, None, Some(p), win_only, 0x5B, true, idle(), 1000, false);
+        assert_eq!(d1.trigger, None);
+        assert!(d1.swallow);
+        assert_eq!(d1.pending_win, 0x5B);
+        // 按 Alt：凑齐 Win+Alt → 开始持久输入，收编 Win
+        let d2 = decide_with_persistent(
+            hk,
+            None,
+            Some(p),
+            win_alt,
+            0xA4,
+            true,
+            next(d1),
+            1050,
+            false,
+        );
+        assert_eq!(d2.trigger, Some(Trigger::StartPersistent));
+        assert!(d2.swallow);
+        assert_eq!(d2.pending_win, 0);
+        assert_eq!(d2.session_win, 0x5B);
+        assert!(d2.persistent_active);
+        assert_eq!(d2.replay, Replay::None);
+        // 松开 Alt：吞掉，不停止
+        let d3 = decide_with_persistent(
+            hk,
+            None,
+            Some(p),
+            win_only,
+            0xA4,
+            false,
+            next(d2),
+            1100,
+            false,
+        );
+        assert_eq!(d3.trigger, None);
+        assert!(d3.swallow);
+        // 松开 Win：吞掉、不补发（不能弹开始菜单）
+        let d4 =
+            decide_with_persistent(hk, None, Some(p), NONE, 0x5B, false, next(d3), 1150, false);
+        assert_eq!(d4.trigger, None);
+        assert!(d4.swallow);
+        assert_eq!(d4.replay, Replay::None);
+        assert!(
+            !d4.toggle_triggered,
+            "所有键松开后复位，下一次按下可再次触发"
+        );
+        assert!(d4.persistent_active);
+        // 再按一次 Win+Alt：停止
+        let d5 = decide_with_persistent(
+            hk,
+            None,
+            Some(p),
+            win_only,
+            0x5B,
+            true,
+            next(d4),
+            3000,
+            true,
+        );
+        let d6 =
+            decide_with_persistent(hk, None, Some(p), win_alt, 0xA4, true, next(d5), 3050, true);
+        assert_eq!(d6.trigger, Some(Trigger::Stop));
+        assert!(d6.swallow);
+        assert!(!d6.persistent_active);
+        let d7 = decide_with_persistent(
+            hk,
+            None,
+            Some(p),
+            win_only,
+            0xA4,
+            false,
+            next(d6),
+            3100,
+            true,
+        );
+        let d8 = decide_with_persistent(hk, None, Some(p), NONE, 0x5B, false, next(d7), 3150, true);
+        assert_eq!(
+            d8.replay,
+            Replay::None,
+            "停止时也不能补发 Win（不弹开始菜单）"
+        );
+        // 单独按 Win：仍补发 WinPress（弹开始菜单）
+        let w1 =
+            decide_with_persistent(hk, None, Some(p), win_only, 0x5B, true, idle(), 5000, false);
+        assert_eq!(w1.pending_win, 0x5B);
+        let w2 =
+            decide_with_persistent(hk, None, Some(p), NONE, 0x5B, false, next(w1), 5050, false);
+        assert_eq!(w2.replay, Replay::WinPress(0x5B));
+    }
+
+    /// 组合键型开始（Ctrl+Shift+Space 带主键）：按一下开始、松开不停止、再按一下停止；
+    /// 先按的修饰键放行，凑齐的主键被吞。
+    #[test]
+    fn combo_toggle_with_main_key() {
+        let hk = parse("ctrl+win").unwrap();
+        let p = PersistentRuntime {
+            start: Gesture::Combo(parse("ctrl+shift+space").unwrap()),
+            stop: None,
+            window_ms: 450,
+        };
+        let ctrl = CTRL;
+        let ctrl_shift = Mods {
+            ctrl: true,
+            shift: true,
+            ..NONE
+        };
+        let d1 = decide_with_persistent(hk, None, Some(p), ctrl, 0xA2, true, idle(), 1000, false);
+        assert_eq!(d1.trigger, None);
+        assert!(!d1.swallow);
+        let d2 = decide_with_persistent(
+            hk,
+            None,
+            Some(p),
+            ctrl_shift,
+            0xA0,
+            true,
+            next(d1),
+            1050,
+            false,
+        );
+        assert_eq!(d2.trigger, None);
+        let d3 = decide_with_persistent(
+            hk,
+            None,
+            Some(p),
+            ctrl_shift,
+            0x20,
+            true,
+            next(d2),
+            1100,
+            false,
+        );
+        assert_eq!(d3.trigger, Some(Trigger::StartPersistent));
+        assert!(d3.swallow);
+        assert_eq!(d3.held_vk, 0x20);
+        // 松开 Space：吞掉，不停止
+        let d4 = decide_with_persistent(
+            hk,
+            None,
+            Some(p),
+            ctrl_shift,
+            0x20,
+            false,
+            next(d3),
+            1150,
+            false,
+        );
+        assert_eq!(d4.trigger, None);
+        assert!(d4.swallow);
+        // 松开修饰键：放行（按下放行过）
+        let d5 = decide_with_persistent(
+            hk,
+            None,
+            Some(p),
+            Mods {
+                shift: true,
+                ..NONE
+            },
+            0xA2,
+            false,
+            next(d4),
+            1200,
+            false,
+        );
+        assert_eq!(d5.trigger, None);
+        assert!(!d5.swallow);
+        let d6 =
+            decide_with_persistent(hk, None, Some(p), NONE, 0xA0, false, next(d5), 1250, false);
+        assert_eq!(d6.trigger, None);
+        assert!(!d6.swallow);
+        assert!(!d6.toggle_triggered);
+        // 再按一次：停止
+        let e1 = decide_with_persistent(hk, None, Some(p), ctrl, 0xA2, true, next(d6), 3000, true);
+        let e2 = decide_with_persistent(
+            hk,
+            None,
+            Some(p),
+            ctrl_shift,
+            0xA0,
+            true,
+            next(e1),
+            3050,
+            true,
+        );
+        let e3 = decide_with_persistent(
+            hk,
+            None,
+            Some(p),
+            ctrl_shift,
+            0x20,
+            true,
+            next(e2),
+            3100,
+            true,
+        );
+        assert_eq!(e3.trigger, Some(Trigger::Stop));
+        assert!(!e3.persistent_active);
+    }
+
+    /// 持久录音中按 Ctrl+Win（按住说话组合）：松开时结束当前持久录音；
+    /// 按住说话本身的行为不变。
+    #[test]
+    fn hold_combo_still_works_and_stops_persistent_on_release() {
+        let hk = parse("ctrl+win").unwrap();
+        let p = persistent_double_ctrl();
+        let ctrl = CTRL;
+        let ctrl_win = CTRL_WIN;
+        let mut h = idle();
+        h.persistent_active = true;
+        h.persistent_started_at = 1000;
+        let d1 = decide_with_persistent(hk, None, Some(p), ctrl, 0xA2, true, h, 5000, true);
+        assert_eq!(d1.trigger, None);
+        let d2 = decide_with_persistent(
+            hk,
+            None,
+            Some(p),
+            ctrl_win,
+            0x5B,
+            true,
+            next(d1),
+            5050,
+            true,
+        );
+        assert_eq!(d2.trigger, Some(Trigger::Start), "按住说话照常工作");
+        assert!(d2.armed);
+        assert!(!d2.persistent_active, "按住说话接管本次会话");
+        let d3 = decide_with_persistent(
+            hk,
+            None,
+            Some(p),
+            Mods { win: true, ..NONE },
+            0xA2,
+            false,
+            next(d2),
+            5100,
+            true,
+        );
+        assert_eq!(d3.trigger, Some(Trigger::Stop));
+        assert!(!d3.armed);
+    }
+
+    /// 会话已结束（recording=false）时，过启动宽限期后下一次按键自动校正持久录音标记；
+    /// 宽限期内不会误清（启动指令是异步发给会话线程的）。
+    #[test]
+    fn persistent_state_is_reconciled_after_session_ends() {
+        let hk = parse("ctrl+win").unwrap();
+        let p = persistent_double_ctrl();
+        let mut h = idle();
+        h.persistent_active = true;
+        h.persistent_started_at = 1000;
+        // 宽限期内（启动后 500ms）recording=false：保持
+        let d1 = decide_with_persistent(hk, None, Some(p), NONE, 0x43, false, h, 1500, false);
+        assert!(d1.persistent_active);
+        // 超过宽限期（启动后 3 秒）且 recording=false：校正清零
+        let d2 =
+            decide_with_persistent(hk, None, Some(p), NONE, 0x43, false, next(d1), 4000, false);
+        assert!(!d2.persistent_active);
+    }
+
+    /// 手势字符串解析/显示/写回往返；拒绝单独双击 Win 与非法值。
+    #[test]
+    fn gesture_parsing_round_trips_and_rejects_bad_values() {
+        for (text, display) in [
+            ("double:ctrl", "双击 Ctrl"),
+            ("double:alt", "双击 Alt"),
+            ("double:shift", "双击 Shift"),
+            ("tap:ctrl", "单击 Ctrl"),
+            ("tap:alt", "单击 Alt"),
+            ("tap:shift", "单击 Shift"),
+            ("tap:win", "单击 Win"),
+            ("combo:win+alt", "Win + Alt"),
+            ("combo:ctrl+shift+space", "Ctrl + Shift + Space"),
+            ("ctrl+win", "Ctrl + Win"),
+        ] {
+            let g = Gesture::parse(text).unwrap();
+            assert_eq!(g.display(), display);
+            let back = Gesture::parse(&g.to_config()).unwrap();
+            assert_eq!(back, g, "{text} 往返不一致");
+        }
+        assert!(Gesture::parse("double:win").is_err(), "不支持单独双击 Win");
+        assert!(Gesture::parse("double:a").is_err());
+        assert!(Gesture::parse("tap:a").is_err(), "单击只支持修饰键");
+        assert!(
+            Gesture::parse("combo:ctrl").is_err(),
+            "单个修饰键不能当组合键"
+        );
+        assert!(Gesture::parse("").is_err());
+    }
+
+    /// 持久输入校验：冲突（普通/插件语音）、暂停手势重复、系统保留组合都要拒绝；
+    /// 插件语音未启用时 Win+Alt 可用。
+    #[test]
+    fn persistent_validation_rejects_conflicts_and_reserved_combos() {
+        let err = validate_persistent("combo:ctrl+win", None, "ctrl+win", None).unwrap_err();
+        assert!(err.contains("普通语音"), "{err}");
+        let err =
+            validate_persistent("combo:win+alt", None, "ctrl+win", Some("win+alt")).unwrap_err();
+        assert!(err.contains("插件语音"), "{err}");
+        assert!(
+            validate_persistent("combo:win+alt", None, "ctrl+win", None).is_ok(),
+            "插件语音关闭时 Win+Alt 可用"
+        );
+        let err =
+            validate_persistent("double:ctrl", Some("double:ctrl"), "ctrl+win", None).unwrap_err();
+        assert!(err.contains("暂停手势"), "{err}");
+        let err = validate_persistent("double:ctrl", Some("combo:ctrl+win"), "ctrl+win", None)
+            .unwrap_err();
+        assert!(err.contains("暂停手势"), "{err}");
+        let err = validate_persistent("combo:win+l", None, "ctrl+win", None).unwrap_err();
+        assert!(err.contains("Win + L") || err.contains("锁定"), "{err}");
+        let (start, stop) =
+            validate_persistent("combo:win+alt", Some("double:alt"), "ctrl+win", None).unwrap();
+        assert_eq!(start, Gesture::Combo(parse("win+alt").unwrap()));
+        assert_eq!(stop, Some(Gesture::DoubleTap(ModKind::Alt)));
+        // 开始手势不允许单击型（会抢占日常按键）；暂停手势允许（四个修饰键都行）
+        let err = validate_persistent("tap:ctrl", None, "ctrl+win", None).unwrap_err();
+        assert!(err.contains("开始手势不能是单击"), "{err}");
+        let (start, stop) =
+            validate_persistent("double:ctrl", Some("tap:win"), "ctrl+win", None).unwrap();
+        assert_eq!(start, Gesture::DoubleTap(ModKind::Ctrl));
+        assert_eq!(stop, Some(Gesture::SingleTap(ModKind::Win)));
+        assert!(
+            validate_persistent("double:ctrl", Some("tap:ctrl"), "ctrl+win", None).is_ok(),
+            "双击 Ctrl 开始 + 单击 Ctrl 停止等价于跟随开始键，应允许"
+        );
+    }
+
+    #[test]
+    fn persistent_gesture_encoding_round_trips() {
+        for g in [
+            Gesture::DoubleTap(ModKind::Ctrl),
+            Gesture::DoubleTap(ModKind::Alt),
+            Gesture::DoubleTap(ModKind::Shift),
+            Gesture::SingleTap(ModKind::Ctrl),
+            Gesture::SingleTap(ModKind::Alt),
+            Gesture::SingleTap(ModKind::Shift),
+            Gesture::SingleTap(ModKind::Win),
+            Gesture::Combo(parse("win+alt").unwrap()),
+            Gesture::Combo(parse("ctrl+shift+f9").unwrap()),
+        ] {
+            assert_eq!(decode_gesture(encode_gesture(g)), Some(g));
+        }
+        assert_eq!(decode_gesture(0), None);
+    }
+
+    /// 普通语音与插件语音都不含 Win 时，持久组合键里的 Win 仍要被接管：
+    /// 按下 Win 不弹开始菜单、凑齐 Win+Alt 正常触发，单独按 Win 仍补发开始菜单。
+    #[test]
+    fn persistent_win_combo_takes_over_win_even_without_win_in_hold_combos() {
+        let hk = parse("ctrl+`").unwrap();
+        let p = PersistentRuntime {
+            start: Gesture::Combo(parse("win+alt").unwrap()),
+            stop: None,
+            window_ms: 450,
+        };
+        let win_only = WIN_ONLY;
+        let win_alt = WIN_ALT;
+        let d1 =
+            decide_with_persistent(hk, None, Some(p), win_only, 0x5B, true, idle(), 1000, false);
+        assert_eq!(d1.trigger, None);
+        assert!(d1.swallow, "Win 按下必须被接管，不能弹开始菜单");
+        assert_eq!(d1.pending_win, 0x5B);
+        let d2 = decide_with_persistent(
+            hk,
+            None,
+            Some(p),
+            win_alt,
+            0xA4,
+            true,
+            next(d1),
+            1050,
+            false,
+        );
+        assert_eq!(d2.trigger, Some(Trigger::StartPersistent));
+        assert_eq!(d2.session_win, 0x5B);
+        let d3 = decide_with_persistent(
+            hk,
+            None,
+            Some(p),
+            win_only,
+            0xA4,
+            false,
+            next(d2),
+            1100,
+            false,
+        );
+        assert!(d3.swallow);
+        let d4 =
+            decide_with_persistent(hk, None, Some(p), NONE, 0x5B, false, next(d3), 1150, false);
+        assert!(d4.swallow);
+        assert_eq!(d4.replay, Replay::None, "不能补发 Win 弹开始菜单");
+        // 单独按 Win：仍补发 WinPress
+        let w1 =
+            decide_with_persistent(hk, None, Some(p), win_only, 0x5B, true, idle(), 3000, false);
+        assert_eq!(w1.pending_win, 0x5B);
+        let w2 =
+            decide_with_persistent(hk, None, Some(p), NONE, 0x5B, false, next(w1), 3050, false);
+        assert_eq!(w2.replay, Replay::WinPress(0x5B));
+    }
+
+    /// 暂停手势是单击 Ctrl/Alt/Shift：录音中干净短按停止；Ctrl+C 不停；长按不停；非录音不拦截。
+    #[test]
+    fn single_tap_stop_gesture_stops_persistent_recording() {
+        let hk = parse("ctrl+win").unwrap();
+        for (kind, mods, vk) in [
+            (ModKind::Ctrl, CTRL, 0xA2u32),
+            (ModKind::Alt, Mods { alt: true, ..NONE }, 0xA4),
+            (
+                ModKind::Shift,
+                Mods {
+                    shift: true,
+                    ..NONE
+                },
+                0xA0,
+            ),
+        ] {
+            let p = PersistentRuntime {
+                start: Gesture::DoubleTap(ModKind::Ctrl),
+                stop: Some(Gesture::SingleTap(kind)),
+                window_ms: 450,
+            };
+            let mut h = idle();
+            h.persistent_active = true;
+            h.persistent_started_at = 1000;
+            // 非录音：按一下不触发（放行）
+            let n1 = decide_with_persistent(hk, None, Some(p), mods, vk, true, idle(), 2000, false);
+            assert_eq!(n1.trigger, None);
+            assert!(!n1.swallow);
+            let n2 =
+                decide_with_persistent(hk, None, Some(p), NONE, vk, false, next(n1), 2050, false);
+            assert_eq!(n2.trigger, None);
+            // 录音中：干净短按 → 停止（按下/松开都放行，前台收到完整单击）
+            let d1 = decide_with_persistent(hk, None, Some(p), mods, vk, true, h, 5000, true);
+            assert_eq!(d1.trigger, None);
+            assert!(!d1.swallow);
+            let d2 =
+                decide_with_persistent(hk, None, Some(p), NONE, vk, false, next(d1), 5060, true);
+            assert_eq!(
+                d2.trigger,
+                Some(Trigger::Stop),
+                "{kind:?} 单击应停止持久录音"
+            );
+            assert!(!d2.swallow);
+            assert!(!d2.persistent_active);
+            // 录音中长按（>300ms）不停止
+            let l1 = decide_with_persistent(hk, None, Some(p), mods, vk, true, h, 5000, true);
+            let l2 =
+                decide_with_persistent(hk, None, Some(p), NONE, vk, false, next(l1), 5400, true);
+            assert_eq!(l2.trigger, None, "{kind:?} 长按不能停止");
+            assert!(l2.persistent_active);
+        }
+        // Ctrl+C 不会误停（暂停手势是单击 Ctrl）
+        let p = PersistentRuntime {
+            start: Gesture::DoubleTap(ModKind::Ctrl),
+            stop: Some(Gesture::SingleTap(ModKind::Ctrl)),
+            window_ms: 450,
+        };
+        let ctrl = CTRL;
+        let mut h = idle();
+        h.persistent_active = true;
+        h.persistent_started_at = 1000;
+        let c1 = decide_with_persistent(hk, None, Some(p), ctrl, 0xA2, true, h, 5000, true);
+        let c2 = decide_with_persistent(hk, None, Some(p), ctrl, 0x43, true, next(c1), 5030, true);
+        let c3 = decide_with_persistent(hk, None, Some(p), ctrl, 0x43, false, next(c2), 5060, true);
+        let c4 = decide_with_persistent(hk, None, Some(p), NONE, 0xA2, false, next(c3), 5080, true);
+        assert_eq!(c4.trigger, None, "Ctrl+C 不能把持久录音停掉");
+        assert!(c4.persistent_active);
+    }
+
+    /// 暂停手势是「单击 Win」：录音中按 Win 停止且吞掉（不弹开始菜单）；
+    /// 非录音按 Win 仍正常补发；录音中 Win+E 不停止且照常补发系统组合键；长按 Win 不停止。
+    #[test]
+    fn single_tap_win_stops_without_start_menu() {
+        let hk = parse("ctrl+win").unwrap();
+        let p = PersistentRuntime {
+            start: Gesture::DoubleTap(ModKind::Ctrl),
+            stop: Some(Gesture::SingleTap(ModKind::Win)),
+            window_ms: 450,
+        };
+        let win_only = WIN_ONLY;
+        let mut h = idle();
+        h.persistent_active = true;
+        h.persistent_started_at = 1000;
+        // 录音中干净单击 Win：按下被接管（吞），松开停止且不补发
+        let d1 = decide_with_persistent(hk, None, Some(p), win_only, 0x5B, true, h, 5000, true);
+        assert_eq!(d1.trigger, None);
+        assert!(d1.swallow);
+        assert_eq!(d1.pending_win, 0x5B);
+        assert_eq!(d1.tap_key, 4);
+        let d2 = decide_with_persistent(hk, None, Some(p), NONE, 0x5B, false, next(d1), 5060, true);
+        assert_eq!(d2.trigger, Some(Trigger::Stop));
+        assert!(d2.swallow, "Win 的松开也要吞掉");
+        assert_eq!(d2.replay, Replay::None, "录音中单击 Win 停止不能弹开始菜单");
+        assert_eq!(d2.pending_win, 0);
+        assert!(!d2.persistent_active);
+        // 非录音单击 Win：仍补发 WinPress（弹开始菜单）
+        let n1 =
+            decide_with_persistent(hk, None, Some(p), win_only, 0x5B, true, idle(), 7000, false);
+        assert_eq!(n1.pending_win, 0x5B);
+        assert_eq!(n1.tap_key, 0, "非录音不记录单击 Win");
+        let n2 =
+            decide_with_persistent(hk, None, Some(p), NONE, 0x5B, false, next(n1), 7050, false);
+        assert_eq!(n2.replay, Replay::WinPress(0x5B));
+        // 录音中 Win+E：不停止，照常补发 Win+E
+        let e1 = decide_with_persistent(hk, None, Some(p), win_only, 0x5B, true, h, 8000, true);
+        let e2 = decide_with_persistent(
+            hk,
+            None,
+            Some(p),
+            win_only,
+            0x45,
+            true,
+            next(e1),
+            8050,
+            true,
+        );
+        assert_eq!(e2.trigger, None);
+        assert_eq!(e2.replay, Replay::WinThenCurrentKey(0x5B));
+        assert!(e2.persistent_active, "Win+E 不能把持久录音停掉");
+        // 录音中长按 Win（>300ms）：不停止，松开补发 WinPress（同现有行为）
+        let l1 = decide_with_persistent(hk, None, Some(p), win_only, 0x5B, true, h, 9000, true);
+        let l2 = decide_with_persistent(hk, None, Some(p), NONE, 0x5B, false, next(l1), 9400, true);
+        assert_eq!(l2.trigger, None, "长按 Win 不能停止");
+        assert_eq!(l2.replay, Replay::WinPress(0x5B));
     }
 }

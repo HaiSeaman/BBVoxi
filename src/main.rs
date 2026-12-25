@@ -605,6 +605,9 @@ impl App {
         // 未启用时传 None（完全不参与匹配）。配置非法时回退默认，不改普通快捷键。
         let plugin_hotkey = plugin_voice_hotkey_from_config(&mut cfg);
         hotkey::set_plugin_current(plugin_hotkey);
+        // 持久输入（双击修饰键 / 组合键切换）：配置非法或与普通/插件语音冲突时
+        // 回退默认「双击 Ctrl」并记日志，不带着坏配置启动。
+        apply_persistent_from_config(&mut cfg, hotkey, plugin_hotkey);
 
         // 默认关闭；配置里已打开时由后台协调线程异步启动（不阻塞 UI）
         let clipboard_sync = clipboard_sync::ClipboardSync::new(cfg.clipboard_sync.enabled);
@@ -898,6 +901,49 @@ fn plugin_voice_hotkey_from_config(cfg: &mut Config) -> Option<hotkey::Hotkey> {
             Some(fallback)
         }
     }
+}
+
+/// 解析并应用持久输入配置（启动时调用）：
+/// - 手势非法、或组合键型与普通/已启用的插件语音快捷键冲突 → 回退默认「双击 Ctrl」并记日志；
+/// - 暂停手势非法/与开始手势相同 → 清成「跟随开始键」；
+/// - 开关关闭时仍把解析后的值写进钩子（`set_persistent` 会按开关禁用），之后打开即可用。
+fn apply_persistent_from_config(
+    cfg: &mut Config,
+    normal: hotkey::Hotkey,
+    plugin: Option<hotkey::Hotkey>,
+) {
+    let normal_text = normal.to_config();
+    let plugin_text = plugin.map(|p| p.to_config());
+    let (start, stop) = match hotkey::validate_persistent(
+        &cfg.persistent.start,
+        cfg.persistent.stop.as_deref(),
+        &normal_text,
+        plugin_text.as_deref(),
+    ) {
+        Ok((s, st)) => {
+            // 手写配置（没写 combo: 前缀等）在内存里规范成标准写法，界面显示一致
+            cfg.persistent.start = s.to_config();
+            cfg.persistent.stop = st.map(|g| g.to_config());
+            (Some(s), st)
+        }
+        Err(e) => {
+            log::log(format!(
+                "持久输入手势配置无法使用（{e}），已回退默认「双击 Ctrl」"
+            ));
+            cfg.persistent.start = crate::config::DEFAULT_PERSISTENT_START.into();
+            cfg.persistent.stop = None;
+            (
+                Some(hotkey::Gesture::DoubleTap(hotkey::ModKind::Ctrl)),
+                None,
+            )
+        }
+    };
+    hotkey::set_persistent(
+        cfg.persistent.enabled,
+        start,
+        stop,
+        cfg.persistent.double_tap_speed.window_ms(),
+    );
 }
 
 impl App {

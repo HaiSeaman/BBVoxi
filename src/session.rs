@@ -16,6 +16,8 @@ use crate::{audio, clipboard, log, typer};
 /// 腾讯 Hy-ASR 官方单次实时识别上限 5 分钟（16k 单声道 PCM）。
 /// 客户端提前 10 秒收尾并正常取回已识别文本，留出松手发包和服务端定稿的余量。
 const TENCENT_MAX_RECORD_SECS: u64 = 290;
+/// 持久输入（Toggle）单次最长录音时长：10 分钟自动结束并提示，防止忘停。
+const PERSISTENT_MAX_RECORD_SECS: u64 = 600;
 
 /// 本次语音会话的输入模式（会话创建时由按下的快捷键确定，整场不变）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -31,6 +33,8 @@ pub enum InputMode {
 pub enum Cmd {
     /// 按住说话开始（带上会话创建时确定的输入模式）
     Start(InputMode),
+    /// 持久输入（Toggle）开始：普通语音，会话线程按最长时长自动结束
+    StartPersistent,
     /// 松开结束
     Stop,
     /// 设置页的连通性测试
@@ -378,6 +382,17 @@ async fn worker(
                     )
                     .await
                 }
+                Cmd::StartPersistent => {
+                    log::log("开始录音（收到持久输入启动指令）");
+                    run_session(
+                        &cfg,
+                        &shared,
+                        plugins.as_ref(),
+                        &mut rx,
+                        SessionKind::Persistent,
+                    )
+                    .await
+                }
                 Cmd::Test => {
                     log::log("测试识别（设置窗）");
                     run_session(&cfg, &shared, plugins.as_ref(), &mut rx, SessionKind::Test).await
@@ -405,12 +420,18 @@ async fn worker(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionKind {
     Voice(InputMode),
+    /// 持久输入（Toggle）：普通语音；到最长时长自动收尾，防忘停
+    Persistent,
     Test,
 }
 
 impl SessionKind {
     fn is_test(self) -> bool {
         matches!(self, SessionKind::Test)
+    }
+
+    fn is_persistent(self) -> bool {
+        matches!(self, SessionKind::Persistent)
     }
 }
 
@@ -422,9 +443,10 @@ async fn run_session(
     kind: SessionKind,
 ) {
     let test = kind.is_test();
+    let persistent = kind.is_persistent();
     let mode = match kind {
         SessionKind::Voice(m) => m,
-        SessionKind::Test => InputMode::Normal,
+        SessionKind::Persistent | SessionKind::Test => InputMode::Normal,
     };
     // 锁中毒（上一次拿锁的线程 panic 了）不能让会话静默失败：把里面的配置
     // 取回来继续用，并记一条日志，好让主人知道出了点异常。
@@ -582,6 +604,9 @@ async fn run_session(
     let current_mode = mode;
     let _ = current_mode;
     let test_limit = test.then(|| tokio::time::Instant::now() + Duration::from_secs(5));
+    // 持久输入没有按住键兜底：最长 10 分钟自动结束并提示，防止忘停一直录音计费。
+    let persistent_limit = persistent
+        .then(|| tokio::time::Instant::now() + Duration::from_secs(PERSISTENT_MAX_RECORD_SECS));
     let tencent_limit = (cfg.provider == crate::config::Provider::Tencent)
         .then(|| tokio::time::Instant::now() + Duration::from_secs(TENCENT_MAX_RECORD_SECS));
 
@@ -624,7 +649,7 @@ async fn run_session(
                     break;
                 }
                 // 已经在录音，重复的启动指令忽略（模式在创建会话时已确定，不切换）
-                Some(Cmd::Start(_)) | Some(Cmd::Test) => {}
+                Some(Cmd::Start(_)) | Some(Cmd::StartPersistent) | Some(Cmd::Test) => {}
                 // 启动阶段的子系统失败随时可能到（正常是刚开机那会儿）：
                 // 这里只提示、不打断正在进行的这次录音
                 Some(Cmd::StartupFailure(msg)) => shared.report(msg),
@@ -690,15 +715,22 @@ async fn run_session(
             },
             // 正常录音不设时限（None 时这个分支永不就绪）
             _ = async {
-                match (test_limit, tencent_limit) {
-                    (Some(a), Some(b)) => tokio::time::sleep_until(a.min(b)).await,
-                    (Some(t), None) | (None, Some(t)) => tokio::time::sleep_until(t).await,
-                    (None, None) => std::future::pending::<()>().await,
+                let deadline = [test_limit, persistent_limit, tencent_limit]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                match deadline {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending::<()>().await,
                 }
             } => {
                 if tencent_limit.is_some_and(|limit| tokio::time::Instant::now() >= limit) {
                     log::log("腾讯 Hy-ASR 单次最长 5 分钟：已到安全时限，自动结束录音并取回结果");
                     shared.notice("腾讯实时识别单次最长 5 分钟，已自动结束本次录音");
+                } else if persistent_limit.is_some_and(|limit| tokio::time::Instant::now() >= limit)
+                {
+                    log::log("持久输入已达 10 分钟上限：自动结束录音并取回结果");
+                    shared.notice("持久输入最长 10 分钟，已自动结束本次录音");
                 }
                 break;
             }
@@ -746,7 +778,7 @@ async fn run_session(
                     cancelled = true;
                     break;
                 }
-                Some(Cmd::Start(_)) | Some(Cmd::Stop) => {
+                Some(Cmd::Start(_)) | Some(Cmd::StartPersistent) | Some(Cmd::Stop) => {
                     log::log("收尾期间的按键已忽略（此时麦克风已释放，录不到内容）");
                 }
                 Some(Cmd::Test) => shared.notice("上一次识别还没结束，请稍后再点「测试识别」"),
@@ -857,7 +889,7 @@ async fn run_session(
                             cancelled = true;
                             break;
                         }
-                        Some(Cmd::Start(_)) | Some(Cmd::Stop) => {
+                        Some(Cmd::Start(_)) | Some(Cmd::StartPersistent) | Some(Cmd::Stop) => {
                             log::log("收尾期间的按键已忽略（此时麦克风已释放，录不到内容）");
                         }
                         Some(Cmd::Test) => shared.notice("上一次识别还没结束，请稍后再点「测试识别」"),
@@ -935,7 +967,7 @@ async fn run_session(
             // 等本次会话结束后启动一个录到 0 音频的"幽灵会话"，报一句
             // "没有识别到内容"，并且会把刚显示出来的这一句结果从界面上顶掉。
             cmd = rx.recv() => match cmd {
-                Some(Cmd::Start(_)) | Some(Cmd::Stop) => {
+                Some(Cmd::Start(_)) | Some(Cmd::StartPersistent) | Some(Cmd::Stop) => {
                     log::log("收尾期间的按键已忽略（此时麦克风已释放，录不到内容）");
                 }
                 Some(Cmd::Cancel) => {
@@ -1208,7 +1240,7 @@ async fn run_session(
 fn discard_tail_commands(rx: &mut UnboundedReceiver<Cmd>, shared: &Shared) {
     while let Ok(cmd) = rx.try_recv() {
         match cmd {
-            Cmd::Start(_) | Cmd::Stop | Cmd::Cancel => {
+            Cmd::Start(_) | Cmd::StartPersistent | Cmd::Stop | Cmd::Cancel => {
                 log::log("收尾期间的按键已忽略（此时麦克风已释放，录不到内容）");
             }
             Cmd::Test => shared.notice("上一次识别还没结束，请稍后再点「测试识别」"),
@@ -1227,7 +1259,7 @@ fn drain_pending_commands(rx: &mut UnboundedReceiver<Cmd>, shared: &Shared) -> b
                 log::log("取消本次录音（收尾阶段按了 Esc：音频与结果作废）");
                 cancelled = true;
             }
-            Cmd::Start(_) | Cmd::Stop => {
+            Cmd::Start(_) | Cmd::StartPersistent | Cmd::Stop => {
                 log::log("收尾期间的按键已忽略（此时麦克风已释放，录不到内容）");
             }
             Cmd::Test => shared.notice("上一次识别还没结束，请稍后再点「测试识别」"),
@@ -1676,7 +1708,7 @@ async fn run_plugin_text_with_cancel(
                     shared.mark_cancelled();
                     return PluginTextResult::Cancelled;
                 }
-                Some(Cmd::Start(_)) | Some(Cmd::Stop) => {
+                Some(Cmd::Start(_)) | Some(Cmd::StartPersistent) | Some(Cmd::Stop) => {
                     log::log("插件文本处理期间的按键已忽略（本次识别仍在收尾）");
                 }
                 Some(Cmd::Test) => shared.notice("上一次识别还没结束，请稍后再点「测试识别」"),

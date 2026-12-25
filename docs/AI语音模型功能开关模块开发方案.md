@@ -3,7 +3,7 @@
 > 目标：把三家语音识别服务**官方真实支持**的可调功能，做成软件里看得见、拨得动、拨了真生效的开关；
 > 同时把现在那些「拨了也不接线」的假开关修掉。
 >
-> 核对时间：2026-12-15；最新增补：2026-12-25（v1.10.0 修订见 §二十八；v1.10.0 见 §二十七；v1.9.2 见 §二十六；v1.9.1 见 §二十五；v1.9.0 见 §二十四；v1.8.2 见 §二十三；v1.8.1 见 §二十二；v1.8.0 见 §二十一）。官方文档随时会变，所有结论都标了来源链接（见文末）。
+> 核对时间：2026-12-15；最新增补：2026-12-25（v1.10.1 见 §二十九；v1.10.0 修订见 §二十八；v1.10.0 见 §二十七；v1.9.2 见 §二十六；v1.9.1 见 §二十五；v1.9.0 见 §二十四；v1.8.2 见 §二十三；v1.8.1 见 §二十二；v1.8.0 见 §二十一）。官方文档随时会变，所有结论都标了来源链接（见文末）。
 >
 > **状态：已实施，随 v1.5.0（2026-12-15）发布。** 实施结果与偏差记录见 §5.4 与 §7 的说明；
 > 实际测试为 258 条通过 / 0 失败 / 8 条标 `ignore` 的手动用例。
@@ -1284,5 +1284,18 @@ HMAC-SHA1 签名；而 **腾讯云 TokenHub 大模型服务平台**的语音识�
 - **提交说明与发布同步**：`docs/版本历史.md` 规范改为提交说明第一行只写版本号（如 `1.10.0`）、详细改动放正文（普通提交也写当前目标版本号）；Tag 示例改为不带 v、Release 标题只显示 `BBVoxi <版本号>`；`main` 最新提交、Tag `1.10.0` 与 GitHub Release `1.10.0` 对齐，Release 附件为重新打包的 `BBVoxi-1.10.0.exe` 与 `bbvoxi-ai-translator-1.0.1.zip`。
 - **验证（v1.10.0 最终）**：主程序 `cargo test --locked` **661 passed / 0 failed / 14 ignored**；插件 1.0.1 单元 **53** + 模拟 API **23** + 协议端到端 **9** = **85 passed**（1 个性能探针 ignored）；主程序与插件 clippy 零警告、fmt 通过；最终产物 `dist\BBVoxi-1.10.0.exe` **11,537,920 字节**，SHA-256 `EB3B19920128979B86A91FD0658D45E12250D8B68AC69770D3EF0C321B63CE98`；插件 `plugin.exe` 1,861,632 字节、`settings.exe` 7,848,448 字节。
 - **未实测项**：未连接真实局域网 `192.168.1.8:17864` AI 服务或真实第三方翻译 API 做联网实测；强制关闭思考是否真正生效取决于服务端/模型（测试连接黄字提醒辅助判断）；未做真机 GUI 点击验收。
+
+---
+
+## 二十九、v1.10.1 补充：持久输入（Toggle）模式与单击暂停手势（2026-12-25，当前实现）
+
+> 本节是 v1.10.1 的现行状态说明。**语音识别三家（千问 / 豆包 / 混元 (腾讯云)）协议、模型、参数、开关字段与请求构造没有任何变化**，`src/asr/` 本版零改动，§十九～§二十八中的 ASR 实现与开关映射仍为当前版本；主程序配置版本仍为 3，`perf.json` 仍为 4；直接依赖仍 23 个无增删。持久输入只走普通语音（只识别、输出原文，不调用插件），与 AI 语音模型开关/插件语音互不影响。完整记录见 [RELEASE_v1.10.1.md](./RELEASE_v1.10.1.md)、[版本简介](./v1.10.1-版本简介.md)、[持久输入与单击暂停实现报告](./持久输入与单击暂停实现报告-v1.10.1.md) 与 [版本历史](./版本历史.md)。
+
+- **配置与手势（`src/config.rs`、`src/hotkey.rs`）**：`Config.persistent: PersistentInputConfig { enabled(默认 true), start(默认 "double:ctrl"), stop(默认 None=跟随开始键), double_tap_speed(默认 normal) }`（`#[serde(default)]` 兼容老配置，配置版本仍 3）；`DoubleTapSpeed::{Fast 0.3s, Normal 0.45s, Slow 0.6s}`；`Gesture::{DoubleTap(ModKind), SingleTap(ModKind), Combo(Hotkey)}`，配置字符串 `double:ctrl|alt|shift`、`tap:ctrl|alt|shift|win`、`combo:<组合键>`；`validate_persistent` 拒绝开始手势为单击、组合键与普通/已启用插件语音快捷键重号、系统保留/常见系统组合、暂停与开始相同；`PersistentInputConfig::normalize` 对坏开始/开始单击回退默认、坏暂停/与开始相同清成跟随；`encode_gesture`/`decode_gesture`（1/2/3 双击 Ctrl/Alt/Shift、4/5/6/7 单击 Ctrl/Alt/Shift/Win、高 16 位组合键）。
+- **运行时（`decide_with_persistent`）**：双击修饰键开始（第一下放行记候选、窗口内第二下吞掉并 `Trigger::StartPersistent`；左右都认；长按/夹杂其他键作废）；持久录音中单击开始键停止；单击暂停键 Ctrl/Alt/Shift 干净短按停止（按下/松开放行；Ctrl+C/长按不误停）；**单击 Win 只在持久录音中拦截**——按下接管、干净短按松开停止并吞掉、不补发不弹开始菜单，平时按 Win 仍补发开始菜单，录音中 `Win+E` 不误停并照常补发，长按 Win 不停止；组合键 Toggle 按一下开始、松开不停、再按一下停止（含 Win 时收编 `session_win` 不补发，`toggle_triggered` 防长按重复）；`owns_win` 纳入持久组合与单击 Win；会话结束（取消/托盘停止/超时/失败）后超过 2 秒启动宽限期且 `recording=false` 时下一次按键自动校正；改键/捕捉/改设置 `reset_hold` 清状态并补发 `Stop`；Esc 取消清本地状态。
+- **会话与界面（`src/session.rs`、`src/ui.rs`、`src/main.rs`）**：`Cmd::StartPersistent`、`SessionKind::Persistent`、`PERSISTENT_MAX_RECORD_SECS=600`（10 分钟自动结束并提示「持久输入最长 10 分钟，已自动结束本次录音」，腾讯 290 秒安全线照旧）；钩子 `paused=true` 且处于持久手势录制时把原始按键事件（含被吞 Win、毫秒时间戳）经无锁通道发给界面；`GestureCaptureState`/`gesture_capture_event` 识别双击/单击/组合键（暂停录制 `allow_single_tap=true` 时单击 Ctrl/Alt/Shift/Win 松开立刻产出 `SingleTap`，长按提示；开始录制不允许单击，单 Win/普通键有提示；组合键含 Win/带主键/F 键照常）；系统设置→快捷键与设备新增「持久输入」区（总开关、开始/暂停手势并排两列 + 重新录制/恢复跟随、双击速度三档分段选择、录制提示与候选确认、错误提示）；录制确认/开关/速度/恢复跟随/普通与插件快捷键变更/插件开关/导入/保存后都调用 `apply_persistent_to_hook()`；`save()` 校验并规范化、失败拦截；`main.rs` 新增 `apply_persistent_from_config` 启动解析校验、非法/冲突回退默认「双击 Ctrl」；通用页高度预算 1200→1450。
+- **审查修复**：`owns_win` 未包含「暂停手势=单击 Win」导致普通/插件都不含 Win 时 Win 不被接管；单击 Win 改用钩子本地 `persistent_active` 判定避免识别中误吞 Win；开始单击型在校验/规范化/启动三处统一拒绝；`Gesture::parse` 大小写不敏感；旧双击型暂停配置兼容。
+- **验证（v1.10.1）**：`cargo fmt`、`cargo clippy --all-targets --locked -- -D warnings` 零警告；`cargo test --locked` **684 passed / 0 failed / 14 ignored**（v1.10.0 为 661/14，新增 23 项）；`cargo build --release --locked` 成功（本机 Rust 1.100.1）；产物 `dist\BBVoxi-1.10.1.exe`，**11,596,288 字节**，SHA-256 `61FB4A9D4F646A389B8BAD15814AA8688777B8279E142833413C72D11071DA34`；`main`、Tag `1.10.1` 与 GitHub Release `1.10.1` 同步对齐。
+- **未实测项**：未做真人真机按键验收（双击/单击手感、三档双击速度体感、JetBrains 双击 Ctrl 冲突、单击 Alt 菜单栏、Shift 连按 5 次粘滞键、单击 Win 开始菜单行为）；14 条 ignored 手动用例未运行。
 
 ---

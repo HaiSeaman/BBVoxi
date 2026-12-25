@@ -21,7 +21,9 @@ name = "bbvoxi"
 # 1.10.0：通用插件系统正式版（独立子进程 NDJSON/Job Object/权限/空闲退出/插件管理页）+
 # 第一个正式业务插件 AI 翻译（bbvoxi-ai-translator 1.0.0）+ 普通/插件语音输入隔离 +
 # 通用插件语音快捷键（默认 Win+Alt，插件管理→详情页可改/恢复默认/选择单个文本处理插件）。
-version = "1.10.0"
+# 1.10.1：持久输入（Toggle）模式：双击修饰键或组合键开始、单击开始键或暂停手势停止；
+# 暂停手势支持单击 Ctrl/Alt/Shift/Win；双击速度三档；最长 10 分钟自动结束。
+version = "1.10.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "BBVoxi - Windows 语音输入法：按住快捷键说话，松开即自动输入；支持 XIME 设备互联、局域网 P2P 与 WebDAV 云端剪贴板同步（文字/图片）"

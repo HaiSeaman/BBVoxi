@@ -4,9 +4,9 @@
 
 BBVoxi 是一个 Windows 桌面语音输入工具：**按住快捷键说话，松开后识别结果自动输入到当前光标处**，像正常打字一样，不需要额外窗口。
 
-> **当前版本**：v1.10.0（2026-12-25）　|　**运行平台**：Windows 10 1809+ / Windows 11（x86_64）　|　**许可**：GPL-3.0-or-later（内置计时字体为 SIL OFL 1.1）
+> **当前版本**：v1.10.1（2026-12-25）　|　**运行平台**：Windows 10 1809+ / Windows 11（x86_64）　|　**许可**：GPL-3.0-or-later（内置计时字体为 SIL OFL 1.1）
 >
-> **v1.10.0 更新**：**普通语音输入与插件语音输入彻底分离**（普通 `Ctrl + Win` 永远只输出识别原文、不再被任何翻译插件拦截；修复此前启用 AI 翻译插件后普通输入随机输出中文原文/英文译文的问题）+ **通用插件语音快捷键**（默认 `Win + Alt`，在「插件管理 → 已安装插件 → 详情 → 插件语音输入」里可启用/修改/恢复默认/选择单个文本处理插件，不绑定翻译插件 ID）+ **通用插件系统正式版**（独立子进程 NDJSON + Job Object + 权限授权 + 按需启动/空闲退出 + 插件管理页）+ **第一个正式业务插件 AI 翻译 `bbvoxi-ai-translator` 1.0.1**（OpenAI Chat Completions 兼容接口、12 种语言/3 种模式/5 种风格/术语表、DPAPI 密钥保护、失败/超时/取消一律保留原文；**默认开启「强制关闭 AI 思考」**按服务商发送关闭参数并支持 400/422 自动降级与成功风格缓存，**支持 `http://192.168.1.8:17864/v1` 这类局域网 API 地址**）+ **插件管理页两卡排版精修**（按钮等宽分组两行、元信息两列键值对齐、权限中文小标签、提示条与统计摘要对齐）。详见 [版本简介](./docs/v1.10.0-版本简介.md)｜[发布说明](./docs/RELEASE_v1.10.0.md)。
+> **v1.10.1 更新**：**新增「持久输入（Toggle）」模式**——在原有 `Ctrl + Win` 按住说话之外，支持**双击修饰键**（默认双击 `Ctrl`，左右都认）或**组合键**（可含 Win，如 `Win + Alt`、`Ctrl + Shift + Space`、`F9`）开始持久录音，再按一下（或**单击自定义暂停键**）停止；**开始 / 暂停手势都可像快捷键一样重新录制**（暂停手势支持**单击 Ctrl / Alt / Shift / Win**，松开立刻识别；也可双击修饰键或组合键，可恢复跟随开始键）；**双击判定速度三档**（快 0.3 秒 / 标准 0.45 秒 / 慢 0.6 秒）；**持久录音最长 10 分钟自动结束并提示**；持久输入只走普通语音（只输出识别原文、不调用插件），总开关默认开启可在「系统设置 → 快捷键与设备 → 持久输入」关闭；单击 `Win` 只在持久录音中拦截并停止（不弹开始菜单），平时按 Win 照常弹开始菜单。详见 [版本简介](./docs/v1.10.1-版本简介.md)｜[发布说明](./docs/RELEASE_v1.10.1.md)｜[实现报告](./docs/持久输入与单击暂停实现报告-v1.10.1.md)。
 
 ---
 
@@ -14,6 +14,7 @@ BBVoxi 是一个 Windows 桌面语音输入工具：**按住快捷键说话，�
 
 ### 语音输入
 - **按住说话**：默认快捷键 `Ctrl + Win`（可在「系统设置」页重新录制），按住录音，松开即识别并输入；千问/豆包不限单次录音时长，混元 (腾讯云) Hy-ASR 单次最多 5 分钟（程序在 290 秒自动安全收尾）。**普通语音输入永远只输出识别原文，不会调用任何业务插件**（v1.10.0 起彻底隔离，不受插件启用状态、翻译设置或上一次输入模式影响）。
+- **持久输入（Toggle，v1.10.1 新增）**：在「系统设置 → 快捷键与设备 → 持久输入」开启（默认开启，可关闭）。默认**快速连按两下 `Ctrl`**（0.45 秒内、每下短按，左右 Ctrl 都认）开始持久录音，再**单独短按一下 `Ctrl`** 停止并正常输出；也可把开始手势录成**组合键**（如 `Win + Alt`，按一下开始、松开不停、再按一下停止）或双击 `Alt` / `Shift`；暂停手势可单独录成**单击 `Ctrl` / `Alt` / `Shift` / `Win`**、双击修饰键或组合键（如 `Win + Shift`、`F9`），默认跟随开始键。双击判定速度三档（快 0.3 / 标准 0.45 / 慢 0.6 秒）；每下按住不超过 0.3 秒，期间按了别的键（如 `Ctrl+C`）作废。持久输入只走普通语音、只输出原文、不调用插件；持久录音中干净短按暂停键才停止（`Ctrl+C`、`Win+E`、长按都不会误停）；**单击 `Win` 只在持久录音中拦截并停止（不弹开始菜单）**，平时按 `Win` 仍正常弹开始菜单。持久录音最长 **10 分钟自动结束并提示**（腾讯 Hy-ASR 290 秒安全线照旧）；按 `Esc` 仍是取消并丢弃结果；按 `Ctrl + Win` 松开也会结束当前持久录音。
 - **插件语音输入（v1.10.0 新增）**：通用插件语音快捷键默认 `Win + Alt`，在「插件管理 → 已安装插件 → 详情 → 插件语音输入」开启/修改/恢复默认，并选择当前使用的**单个**文本处理插件（只列出声明文本处理能力、已启用并已授权的插件，不绑定具体插件 ID、不自动串联多个插件）。按下插件快捷键 → 语音识别 → 交给选定插件处理 → 成功输出处理结果；失败/超时/非法返回按协议回退原文；按 `Esc` 取消不输出任何文字。处理期间状态胶囊/托盘/悬浮条显示通用「插件处理中」（不写死「翻译中」），插件语音输入的悬浮条波形轻微偏向蓝紫以与普通输入区分。没有可用插件或所选插件被禁用/卸载/失去授权时会明确提示重新选择，**不会悄悄退回普通语音输入**。
 - **边说话边打字**：千问、豆包、混元 (腾讯云) Hy-ASR 都支持实时返回中间结果；识别内容被修正时自动回退并重打，不用等整句说完。
 - **不丢字兜底**：识别结果默认在剪贴板保留一份（可在「识别选项」关闭），目标程序不接受自动输入或注入失败时，直接把剪贴板里的完整结果 `Ctrl + V` 粘到目标窗口即可（不再自动模拟粘贴）。
@@ -38,7 +39,7 @@ BBVoxi 是一个 Windows 桌面语音输入工具：**按住快捷键说话，�
 - 各服务商不支持的共用开关会在「识别选项」页上半部分置灰并说明原因；混元 Hy-ASR 的专属区只有一句说明文字。
 
 ### 识别选项
-- 「识别选项」页拆成三张独立卡片：**通用识别**（三家共用的实时输入、结果保留到剪贴板、自动标点、口语顺滑、热词增强）、**当前服务商专属设置**（标题随服务商变为「千问专属设置 / 豆包专属设置 / 混元专属设置」——豆包有延迟档位、数字转书面格式、停顿断句、输出繁体、首字加速、敏感词；千问有停顿断句、拾音模式、保留方言说法、敏感词、上下文提示词；混元 Hy-ASR 由模型自动处理、没有专属可调项）、**配置备份**。「系统设置」页同样拆成三张卡片：**录音悬浮条**（显示开关、大小、固定位置、恢复默认位置）、**快捷键与设备**（快捷键、麦克风、提示音与音量）、**启动与外观**（开机自启、界面主题）。
+- 「识别选项」页拆成三张独立卡片：**通用识别**（三家共用的实时输入、结果保留到剪贴板、自动标点、口语顺滑、热词增强）、**当前服务商专属设置**（标题随服务商变为「千问专属设置 / 豆包专属设置 / 混元专属设置」——豆包有延迟档位、数字转书面格式、停顿断句、输出繁体、首字加速、敏感词；千问有停顿断句、拾音模式、保留方言说法、敏感词、上下文提示词；混元 Hy-ASR 由模型自动处理、没有专属可调项）、**配置备份**。「系统设置」页同样拆成三张卡片：**录音悬浮条**（显示开关、大小、固定位置、恢复默认位置）、**快捷键与设备**（快捷键、持久输入开关与开始/暂停手势、双击速度三档、麦克风、提示音与音量）、**启动与外观**（开机自启、界面主题）。
 - **个人词典与敏感词**使用标签输入框：英文逗号 `,`、中文逗号 `，` 或回车分隔；标签可点 `×` 删除；输入框为空时退格删除最后一个标签；粘贴整段词表会自动拆分；兼容中文输入法组字。
 - **配置备份**：「识别选项」页可导出 / 导入配置；导出文件为 exe 同目录 `bbvoxi-backup.json`（仅配置，包含明文 API Key，请勿外传）；导入前会显示摘要并备份当前配置到 `%APPDATA%\BBVoxi\config.before-import.json`。整机数据（配置 + 历史 + 性能统计）的云端备份/恢复见下方「WebDAV 云端剪贴板同步」卡片的「立即备份 / 恢复备份」（v1.9.2 新增）。
 
@@ -107,13 +108,13 @@ BBVoxi 是一个 Windows 桌面语音输入工具：**按住快捷键说话，�
 - 设置窗底部「检查更新」：查询 GitHub 最新发布 → 确认 → 下载 → 校验 SHA-256 → 备份旧版本 → 替换自身 → 重启。
 - 优先使用系统代理，失败可手动下载；下载/安装/重启期间不允许托盘退出，避免程序文件停在半成品状态。
 - 更新前旧版本备份采用临时文件完整写入后改名；新版本正常启动后自动清理备份。
-- 手动发布：改 `Cargo.toml` 版本号（同时更新 `Cargo.lock`）→ `cargo test --locked` / `cargo clippy --all-targets --locked -- -D warnings` → `cargo build --release --locked` → 将 `target\release\bbvoxi.exe` 复制为 `dist\BBVoxi-<版本>.exe` → 推送版本 Tag `1.10.0`（不带 v）触发工作流自动构建并创建 / 更新 GitHub Release。
+- 手动发布：改 `Cargo.toml` 版本号（同时更新 `Cargo.lock`）→ `cargo test --locked` / `cargo clippy --all-targets --locked -- -D warnings` → `cargo build --release --locked` → 将 `target\release\bbvoxi.exe` 复制为 `dist\BBVoxi-<版本>.exe` → 推送版本 Tag `1.10.1`（不带 v）触发工作流自动构建并创建 / 更新 GitHub Release。
 
 ---
 
 ## 快速开始
 
-1. 从 GitHub Releases 下载 `BBVoxi-1.10.0.exe`，放到可写目录（不要放在只读的 `Program Files` 下，否则更新/配置备份可能失败）后双击运行；托盘出现图标，首次运行会弹出设置窗。
+1. 从 GitHub Releases 下载 `BBVoxi-1.10.1.exe`，放到可写目录（不要放在只读的 `Program Files` 下，否则更新/配置备份可能失败）后双击运行；托盘出现图标，首次运行会弹出设置窗。
 2. 打开「语音服务」页，选择服务商并填写凭据：千问/豆包填对应 API Key；混元 (腾讯云) 实时接口填 AppID、SecretID、SecretKey（旧 TokenHub API Key 不能用于实时接口）。豆包可在「识别选项」页的「延迟档位」选择 low / medium / high（默认 high）。
 3. 点「测试识别（5 秒）」并说话，确认结果只显示在设置窗底部状态行（不会向外打字）。
 4. 在「识别选项 / 系统设置」按习惯调整开关、快捷键、麦克风、提示音、主题和悬浮条显示（悬浮条设置在「系统设置」页「录音悬浮条」卡片），点右下角「保存」。
@@ -131,7 +132,7 @@ BBVoxi 将数据保存在当前用户的 `%APPDATA%\BBVoxi\` 目录，配置备�
 
 | 文件 | 位置 | 说明 |
 |---|---|---|
-| 配置 | `%APPDATA%\BBVoxi\config.json` | 服务商、API Key、快捷键、选项、悬浮条与提示音、设备互联/WebDAV 设置等；配置版本 3（WebDAV 密码仅存 DPAPI 密文 `password_enc`） |
+| 配置 | `%APPDATA%\BBVoxi\config.json` | 服务商、API Key、快捷键、持久输入手势与速度、选项、悬浮条与提示音、设备互联/WebDAV 设置等；配置版本 3（WebDAV 密码仅存 DPAPI 密文 `password_enc`） |
 | 识别历史 | `%APPDATA%\BBVoxi\history.json` | 最多 500 条，最新在前 |
 | 性能统计 | `%APPDATA%\BBVoxi\perf.json` | v1.9.0 新增（v1.9.1 起结构版本 4）：各服务商+模型的音频时长、自填单价、累计识别条数/字数（`messages`/`chars`）、识别成功率与响应累计、最近 31 天的 10 分钟时间分桶、最近一次失败（脱敏）；不存音频/正文/密钥 |
 | 日志 | `%APPDATA%\BBVoxi\logs\bbvoxi.log` | 滚动日志，排障时查看 |
@@ -141,6 +142,7 @@ BBVoxi 将数据保存在当前用户的 `%APPDATA%\BBVoxi\` 目录，配置备�
 | 设备互联身份 | `%APPDATA%\BBVoxi\p2p\identity.bin` | 本机长期设备身份（64 字节私钥材料，仅由官方库读写，不写入设置 / 备份 / 日志） |
 | 已配对设备表 | `%APPDATA%\BBVoxi\p2p\peers.json` | 已配对设备的公钥、did、名称与最近连接信息；文件损坏时拒绝覆盖 |
 | 配置中的插件语音字段 | `%APPDATA%\BBVoxi\config.json` 的 `plugin_voice` | v1.10.0 新增：`enabled`（默认 true）与 `hotkey`（默认 `win+alt`）；老配置缺少该字段自动用默认值，不清空任何原有设置 |
+| 配置中的持久输入字段 | `%APPDATA%\BBVoxi\config.json` 的 `persistent` | v1.10.1 新增：`enabled`（默认 true）、`start`（默认 `double:ctrl`）、`stop`（默认 `null` = 跟随开始键；可填 `double:alt` / `tap:ctrl` / `tap:win` / `combo:win+shift` 等）、`double_tap_speed`（`fast` / `normal` 默认 / `slow`）；老配置缺少该字段自动用默认值，不清空任何原有设置 |
 | 插件程序目录 | `<BBVoxi.exe 所在目录>\plugins\<插件ID>\` | v1.10.0 新增：每个本地插件一个子目录（`plugin.json` + 入口 exe + 说明）；不默认安装任何插件；AI 翻译插件的可分发文件在工作区 `dist\plugins\bbvoxi-ai-translator\` |
 | 插件用户配置 | `%APPDATA%\BBVoxi\plugins\<插件ID>\`（及 `state.json`） | 插件自身配置与启用/授权/选定的活动文本处理插件（`active_text_plugin`）；与程序目录分离，更新不覆盖、卸载默认保留；不进入主配置备份与云端完整备份 |
 
@@ -161,6 +163,7 @@ BBVoxi 将数据保存在当前用户的 `%APPDATA%\BBVoxi\` 目录，配置备�
 | 项目 | 默认值 | 说明 |
 |---|---|---|
 | 普通语音快捷键 | `Ctrl + Win` | 可在「系统设置」页点「重新录制」修改；只做语音识别、永远输出原文、不调用任何业务插件（v1.10.0 起与插件输入彻底隔离） |
+| 持久输入（v1.10.1 新增） | 开关默认开启；开始手势默认 `双击 Ctrl`；暂停手势默认跟随开始键（单击 `Ctrl` 停止） | 在「系统设置 → 快捷键与设备 → 持久输入」重新录制：开始支持双击 `Ctrl`/`Alt`/`Shift`（左右都认）或组合键（可含 Win，如 `Win + Alt`）；暂停支持单击 `Ctrl`/`Alt`/`Shift`/`Win`、双击修饰键或组合键；双击速度三档（快 0.3 / 标准 0.45 / 慢 0.6 秒）；持久录音最长 10 分钟自动结束；只走普通语音、不调用插件；开始手势不允许录成单击，Win 不支持单独双击；与普通/插件语音快捷键冲突或系统保留组合会拒绝保存 |
 | 插件语音快捷键 | `Win + Alt`（默认启用） | 在「插件管理 → 已安装插件 → 详情 → 插件语音输入」开启/修改/恢复默认；只调用当前选定的单个文本处理插件；与普通语音快捷键及系统保留组合冲突时拒绝保存并保留原设置；无法可靠检测全部系统级冲突（界面如实说明） |
 | 取消录音 | `Esc` | 在录音中或等待最终结果阶段拦截并取消；平时 Esc 正常传给前台程序 |
 | 悬浮条 | 显示，中号，未锁定 | 可调小 / 中 / 大，可拖动，可锁定为点击穿透 |
@@ -187,6 +190,11 @@ BBVoxi 将数据保存在当前用户的 `%APPDATA%\BBVoxi\` 目录，配置备�
 | 识别结果没输入到窗口 | 有些程序不接受逐字模拟输入；识别结果默认已留在剪贴板，按 `Ctrl+V` 粘贴；也可在历史记录里手动复制 |
 | 普通语音输入突然变成译文 | v1.10.0 已修复：普通 `Ctrl + Win` 不再调用任何插件，永远输出原文；只有插件语音快捷键（默认 `Win + Alt`）才会把文本交给在「插件管理 → 详情页」选定的文本处理插件。若仍见译文，请确认按的是插件语音快捷键、且插件管理详情页里已选定该插件 |
 | 按插件语音快捷键没反应/提示没有插件 | 在「插件管理 → 已安装插件」启用插件并授权（需声明 `text_transform` 能力并授予 `read_input_text` + `return_text`），再到该插件「详情 → 插件语音输入」确认已启用快捷键、并选中「当前使用的文本处理插件」。没有可用插件时程序会提示「请先在插件管理中选择并启用一个文本处理插件。」，不会悄悄退回普通语音输入 |
+| 双击 Ctrl 没开始持久输入 / 与 IDE 冲突 | 确认「系统设置 → 快捷键与设备 → 持久输入」总开关已开启；双击需在 0.45 秒（标准档）内、每下短按不超过 0.3 秒，左右 Ctrl 都认；若与 JetBrains 等「双击 Ctrl」软件或输入法冲突，可关闭总开关或把开始手势改录成组合键（如 `Win + Shift`） |
+| 暂停手势录不了单键 | v1.10.1 已支持：点暂停手势「重新录制」→ **单击一下 `Ctrl` / `Alt` / `Shift` / `Win` 松开**即识别为「单击 XX」→ 点「确认」；也支持双击修饰键或组合键（如 `Win + Shift`、`F9`）；长按超过 0.3 秒不算单击，需短按 |
+| 持久录音中按 Ctrl+C / Win+E 会不会停 | 不会：只有干净短按暂停键（≤0.3 秒、期间没按别的键）松开才停止；长按 Ctrl / Win 也不算。单击 `Win` 只在持久录音中拦截并停止（不弹开始菜单），平时按 `Win` 照常弹开始菜单 |
+| 持久输入用 Win + Alt 提示冲突 | `Win + Alt` 默认是插件语音快捷键；先到「插件管理 → 已安装插件 → 详情 → 插件语音输入」关闭或修改插件语音快捷键，再录制持久输入组合键 |
+| 持久录音忘停 | 最长 10 分钟自动结束并提示「持久输入最长 10 分钟，已自动结束本次录音」；腾讯 Hy-ASR 仍按 290 秒安全线收尾；也可按 `Esc` 取消并丢弃本次结果，或从托盘停止 |
 | 插件语音快捷键冲突/想换组合 | 在「插件管理 → 详情 → 插件语音输入」点「修改快捷键」→ 按下新组合 → 显示识别结果与校验 → 点「确认保存」立即生效；点「恢复默认」回到 `Win + Alt`。与普通快捷键重号、无效组合、Win+L / Ctrl+Alt+Delete 等系统保留组合会拒绝保存；Win+E、Win+Alt+R 等常见系统组合给出明确提示 |
 | 插件处理显示什么 | 插件语音输入识别完成后、选定插件返回前，状态胶囊/托盘/悬浮条显示通用「插件处理中」（不写「翻译中」）；期间可按 `Esc` 取消，取消后不输出任何文字；插件失败/超时按协议回退原文 |
 | 录音时看不到悬浮条 | 检查「系统设置」页「录音悬浮条」卡片里的「显示悬浮条」开关；设置页的「测试识别」不会显示悬浮条 |
@@ -221,7 +229,7 @@ BBVoxi 将数据保存在当前用户的 `%APPDATA%\BBVoxi\` 目录，配置备�
 
 ```powershell
 cargo build --release --locked   # 产物：target\release\bbvoxi.exe
-cargo test --locked              # 单元测试：661 通过 / 14 条需真机、真实剪贴板或真实麦克风的手动用例默认忽略
+cargo test --locked              # 单元测试：684 通过 / 14 条需真机、真实剪贴板或真实麦克风的手动用例默认忽略
 cargo clippy --all-targets --locked -- -D warnings
 ```
 
@@ -246,10 +254,10 @@ cargo test --bin bbvoxi glass_backdrop_attaches_in_hidden_window -- --ignored --
 
 ```powershell
 cargo build --release --locked
-Copy-Item target\release\bbvoxi.exe dist\BBVoxi-1.10.0.exe -Force
+Copy-Item target\release\bbvoxi.exe dist\BBVoxi-1.10.1.exe -Force
 ```
 
-同时在 GitHub 同步 Release：标题 `BBVoxi 1.10.0`，上传 `dist\BBVoxi-1.10.0.exe`（自动更新会精确匹配 `BBVoxi-<版本>.exe`）与插件分发压缩包 `dist\bbvoxi-ai-translator-1.0.1.zip`。Tag 使用 `1.10.0`（不带 v：推送后会触发 `.github/workflows/release-windows.yml` 在 Windows runner 上自动构建并创建 / 更新 Release；用 `v1.10.0` 不会触发该工作流，需手动建 Release，两种 Tag 自动更新都认）。发布说明与版本简介可直接使用 `docs/RELEASE_v1.10.0.md`、`docs/v1.10.0-版本简介.md`，GitHub 发布正文可用 `docs/GITHUB发布文案-v1.10.0.md` / `docs/GITHUB_RELEASE_v1.10.0_EN.md`。AI 翻译插件产物另放 `dist\plugins\bbvoxi-ai-translator\`，主程序自动更新只匹配主 exe。提交说明规范：第一行只写版本号（如 `1.10.0`），详细说明放正文，详见 `docs/版本历史.md` §4。
+同时在 GitHub 同步 Release：标题 `BBVoxi 1.10.1`，上传 `dist\BBVoxi-1.10.1.exe`（自动更新会精确匹配 `BBVoxi-<版本>.exe`）与插件分发压缩包 `dist\bbvoxi-ai-translator-1.0.1.zip`。Tag 使用 `1.10.1`（不带 v：推送后会触发 `.github/workflows/release-windows.yml` 在 Windows runner 上自动构建并创建 / 更新 Release；用 `v1.10.1` 不会触发该工作流，需手动建 Release，两种 Tag 自动更新都认）。发布说明与版本简介可直接使用 `docs/RELEASE_v1.10.1.md`、`docs/v1.10.1-版本简介.md`，GitHub 发布正文可用 `docs/GITHUB发布文案-v1.10.1.md` / `docs/GITHUB_RELEASE_v1.10.1_EN.md`。AI 翻译插件产物另放 `dist\plugins\bbvoxi-ai-translator\`，主程序自动更新只匹配主 exe。提交说明规范：第一行只写版本号（如 `1.10.1`），详细说明放正文，详见 `docs/版本历史.md` §4。
 
 ---
 
@@ -257,13 +265,13 @@ Copy-Item target\release\bbvoxi.exe dist\BBVoxi-1.10.0.exe -Force
 
 ```
 src/            程序源码（含 v1.8.1 新增 webdav/ 子模块、v1.8.2 新增 clipboard_watcher.rs、v1.9.0 新增 perf.rs）
-  main.rs       入口、托盘、窗口生命周期、悬浮条视口调度；v1.9.2 新增系统字体只读文件映射（map_font_file/load_font_data）、托盘/唤醒事件驱动重绘与按需调度（TRAY_MENU_EVENTS/TRAY_OPEN_REQUESTED/wake_pending/schedule_repaint）
+  main.rs       入口、托盘、窗口生命周期、悬浮条视口调度；v1.9.2 新增系统字体只读文件映射（map_font_file/load_font_data）、托盘/唤醒事件驱动重绘与按需调度（TRAY_MENU_EVENTS/TRAY_OPEN_REQUESTED/wake_pending/schedule_repaint）；v1.10.1 新增 apply_persistent_from_config（启动解析校验持久输入配置、非法/冲突回退默认「双击 Ctrl」）
   overlay.rs    悬浮录音条与音符竖条绘制、毛玻璃/透明/拖动/位置；v1.9.2 收尾帧与拖动结束用 request_repaint_of(ROOT) 唤醒主窗口注销视口/落盘位置
-  session.rs    会话编排、推流、收尾交付、历史/性能统计记账
+  session.rs    会话编排、推流、收尾交付、历史/性能统计记账；v1.10.1 新增 Cmd::StartPersistent / SessionKind::Persistent 与持久模式最长 10 分钟自动结束提示
   audio.rs      麦克风采集与 16kHz 重采样、实时音量、空闲探测与麦克风状态诊断
   perf.rs       v1.9.0 新增 / v1.9.1 扩展：性能统计（服务商+模型时长/单价/费用估算、累计识别条数/字数 messages+chars、10 分钟时间分桶与日周月全部窗口、识别成功率/响应时间、最近失败脱敏与中文翻译、两张卡片独立清除、独立 perf.json 原子读写，结构版本 4）
   asr/          千问 / 豆包 / 混元 (腾讯云) 识别客户端
-  hotkey.rs     全局快捷键钩子、Win 键补发队列
+  hotkey.rs     全局快捷键钩子、Win 键补发队列；v1.10.0 新增普通/插件双组合与通用插件语音快捷键；v1.10.1 新增持久输入手势（Gesture：DoubleTap/SingleTap/Combo、validate_persistent、set_persistent、decide_with_persistent：双击开始、单击暂停含 Win、组合键 Toggle、Win 接管/不弹开始菜单、状态校正）与手势录制捕获通道
   typer.rs      实时输入差分、纠错回退、注入失败记录
   injector.rs   模拟键盘输入（Unicode 逐字注入与 Win 键补发）
   clipboard.rs  Win32 剪贴板读写
@@ -271,13 +279,13 @@ src/            程序源码（含 v1.8.1 新增 webdav/ 子模块、v1.8.2 新�
   clipboard_sync/ 设备互联：官方 libximep2p 封装、剪贴板监听包装、配对与后台服务；shared_echo.rs 为 P2P/WebDAV 共享回声表
   webdav/       v1.8.1 新增：XIME 官方插件兼容的 WebDAV 云端剪贴板同步（协议/客户端/引擎/图片剪贴板/DPAPI 密码/监听包装/状态/模拟服务器与测试）；v1.9.2 扩展云端完整备份/恢复（协议 bbvoxi/backup.json、客户端 upload_backup/download_backup、服务 backup_to_cloud/download_cloud_backup 与 pending_restore、快照 CloudOp/WebdavCloudResult）
   tag_input.rs  标签输入组件（个人词典 / 敏感词）
-  config.rs     配置模型、迁移、读写（含 WebdavConfig 与 DPAPI 密文、服务商展示名「混元 (腾讯云) / 混元 Hunyuan」）
+  config.rs     配置模型、迁移、读写（含 WebdavConfig 与 DPAPI 密文、服务商展示名「混元 (腾讯云) / 混元 Hunyuan」；v1.10.0 新增 plugin_voice；v1.10.1 新增 PersistentInputConfig 与 DoubleTapSpeed 三档双击速度）
   history.rs    识别历史（v1.9.2 新增 replace_all 整份恢复并写盘失败回滚）
   backup.rs     配置导入导出；v1.9.2 新增云端完整备份格式 bbvoxi-full-backup（build_full_backup/parse_full_backup/FullBackupPreview：配置+历史+性能统计，不含 WebDAV 密码与 P2P 配对）
   update.rs     自动更新
   autostart.rs  开机自启
   sound.rs      提示音合成与播放
-  ui.rs         设置界面（清爽紫调 / 真粗体 / 卡片分组标题 / 可见滚动条 / WebDAV 两行等宽按钮（测试连接·立即同步；立即备份·恢复备份·保存配置）与图片上限·拉取间隔同行对称 / v1.9.2 云端立即备份·恢复备份确认弹窗与 apply_cloud_restore、事件驱动调度辅助（update_polling_needed/status_remaining/needs_live_refresh/needs_immediate_logic_tick）、历史列表虚拟滚动（HISTORY_ROW_H=42/ROW_GAP=5）/ 性能统计页四张卡片、日周月全部时间范围与两张卡片各自「全部清除」 / 系统设置页签 / 设备互联两列对齐与配对·已配对设备紧凑排版 / v1.10.0 插件管理页「详情」与通用「插件语音输入」卡片：启用开关、当前快捷键键帽与默认徽章、修改快捷键录制→确认→保存、恢复默认、文本处理插件下拉框、冲突校验与写盘失败回滚、录制时钩子暂停、状态胶囊「插件处理中」；v1.10.0 修订插件管理页两卡排版精修：按钮等宽分组两行、统计摘要右对齐、浅紫提示条、元信息两列键值网格、中文能力/事件/权限与绿灰权限小标签）
+  ui.rs         设置界面（清爽紫调 / 真粗体 / 卡片分组标题 / 可见滚动条 / WebDAV 两行等宽按钮（测试连接·立即同步；立即备份·恢复备份·保存配置）与图片上限·拉取间隔同行对称 / v1.9.2 云端立即备份·恢复备份确认弹窗与 apply_cloud_restore、事件驱动调度辅助（update_polling_needed/status_remaining/needs_live_refresh/needs_immediate_logic_tick）、历史列表虚拟滚动（HISTORY_ROW_H=42/ROW_GAP=5）/ 性能统计页四张卡片、日周月全部时间范围与两张卡片各自「全部清除」 / 系统设置页签 / 设备互联两列对齐与配对·已配对设备紧凑排版 / v1.10.0 插件管理页「详情」与通用「插件语音输入」卡片：启用开关、当前快捷键键帽与默认徽章、修改快捷键录制→确认→保存、恢复默认、文本处理插件下拉框、冲突校验与写盘失败回滚、录制时钩子暂停、状态胶囊「插件处理中」；v1.10.0 修订插件管理页两卡排版精修：按钮等宽分组两行、统计摘要右对齐、浅紫提示条、元信息两列键值网格、中文能力/事件/权限与绿灰权限小标签 / v1.10.1 系统设置→快捷键与设备新增「持久输入」设置区：总开关、开始/暂停手势并排两列（当前手势 + 重新录制 + 恢复跟随）、双击速度三档分段选择、录制提示与候选确认、错误提示；手势录制状态机 gesture_capture_event 支持开始双击/组合键与暂停单击修饰键含 Win）
   storage.rs    数据目录、原子写盘与坏文件 .bad 备份
   log.rs        滚动日志
   plugins/      v1.10.0 新增：通用插件系统（protocol 协议/清单 manifest/有界帧 transport/进程与 Job Object process/配置隔离 config/运行时 runtime/管理器 manager；perf_probe 与 test_support 仅测试；ai_translator_e2e 为宿主+真实插件端到端手动测试）
@@ -295,7 +303,9 @@ THIRD_PARTY_LICENSES/   内嵌第三方字体的许可证原文
 
 ## 文档索引
 
-- [v1.10.0 发布说明](./docs/RELEASE_v1.10.0.md)｜[v1.10.0 版本简介](./docs/v1.10.0-版本简介.md)｜[插件语音输入与自定义快捷键实现报告](./docs/插件语音输入与自定义快捷键实现报告.md)
+- [v1.10.1 发布说明](./docs/RELEASE_v1.10.1.md)｜[v1.10.1 版本简介](./docs/v1.10.1-版本简介.md)｜[持久输入与单击暂停实现报告](./docs/持久输入与单击暂停实现报告-v1.10.1.md)
+- [GitHub 发布文案 v1.10.1](./docs/GITHUB发布文案-v1.10.1.md)｜[English release copy](./docs/GITHUB_RELEASE_v1.10.1_EN.md)
+- [上一版 v1.10.0 发布说明](./docs/RELEASE_v1.10.0.md)｜[v1.10.0 版本简介](./docs/v1.10.0-版本简介.md)｜[插件语音输入与自定义快捷键实现报告](./docs/插件语音输入与自定义快捷键实现报告.md)
 - [GitHub 发布文案 v1.10.0](./docs/GITHUB发布文案-v1.10.0.md)｜[English release copy](./docs/GITHUB_RELEASE_v1.10.0_EN.md)
 - [插件系统开发文档](./docs/插件系统开发文档.md)｜[插件系统性能测试报告](./docs/插件系统性能测试报告.md)｜[插件系统开发测试报告](./docs/插件系统开发测试报告.md)（v1.10.0 通用插件系统）
 - [AI 翻译插件使用说明](./plugins/bbvoxi-ai-translator/README.md)｜[开发文档](./plugins/bbvoxi-ai-translator/docs/开发文档.md)｜[测试报告](./plugins/bbvoxi-ai-translator/docs/测试报告.md)｜[性能报告](./plugins/bbvoxi-ai-translator/docs/性能报告.md)
