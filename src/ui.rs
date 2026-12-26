@@ -2342,31 +2342,46 @@ impl SettingsApp {
         }
     }
 
+    /// 磁盘里已保存单价的输入框文字（没有或未设置 = 空串）。
+    fn saved_price_text(&self, provider: Provider, model: &str) -> String {
+        self.shared
+            .perf()
+            .snapshot()
+            .models
+            .iter()
+            .find(|m| m.provider == provider && m.model == model)
+            .and_then(|m| m.price_per_hour)
+            .map(perf::format_price_value)
+            .unwrap_or_default()
+    }
+
     /// 保存某一行单价输入框的文字到性能统计文件，并同步界面状态。
     fn commit_perf_price(&mut self, provider: Provider, model: &str, text: &str) {
         match perf::parse_price(text) {
             PriceInput::Unset => match self.shared.perf().set_price(provider, model, None) {
                 Ok(()) => self.set_status(true, "已清除该模型单价（按未设置处理）"),
-                Err(e) => self.set_status(false, format!("保存单价失败：{e}")),
+                Err(e) => {
+                    // 写盘失败已回滚内存：输入框也要退回磁盘里的旧值，不能显示一个没保存的数
+                    let saved = self.saved_price_text(provider, model);
+                    self.perf_price_inputs
+                        .insert((provider, model.to_string()), saved);
+                    self.set_status(false, format!("保存单价失败：{e}"));
+                }
             },
             PriceInput::Valid(price) => {
                 match self.shared.perf().set_price(provider, model, Some(price)) {
                     Ok(()) => self.set_status(true, "单价已保存，预估费用已重新计算"),
-                    Err(e) => self.set_status(false, format!("保存单价失败：{e}")),
+                    Err(e) => {
+                        let saved = self.saved_price_text(provider, model);
+                        self.perf_price_inputs
+                            .insert((provider, model.to_string()), saved);
+                        self.set_status(false, format!("保存单价失败：{e}"));
+                    }
                 }
             }
             PriceInput::Invalid => {
                 // 非法输入不落盘：写回磁盘里的旧值，并提示原因
-                let saved = self
-                    .shared
-                    .perf()
-                    .snapshot()
-                    .models
-                    .iter()
-                    .find(|m| m.provider == provider && m.model == model)
-                    .and_then(|m| m.price_per_hour)
-                    .map(perf::format_price_value)
-                    .unwrap_or_default();
+                let saved = self.saved_price_text(provider, model);
                 self.perf_price_inputs
                     .insert((provider, model.to_string()), saved);
                 self.set_status(false, "单价必须是不小于 0 的数字（例如 2.5），已恢复原值");
@@ -2581,18 +2596,18 @@ impl SettingsApp {
                 state_color,
             );
             let cy = row_rect.center().y;
-            painter.galley(
+            selectable_galley(
+                ui,
                 egui::pos2(row_rect.left(), cy - label_g.size().y / 2.0),
                 label_g,
-                p.muted,
             );
-            painter.galley(
+            selectable_galley(
+                ui,
                 egui::pos2(
                     row_rect.left() + PERF_KV_LABEL_W + PERF_KV_GAP,
                     cy - value_g.size().y / 2.0,
                 ),
                 value_g,
-                state_color,
             );
             // 刷新按钮贴右边缘，与状态行垂直居中
             let btn_w = 68.0;
@@ -2627,10 +2642,10 @@ impl SettingsApp {
             let painter = ui.painter().clone();
             let label_g = painter.layout_no_wrap("输入音量".to_owned(), font.clone(), p.muted);
             let cy = row_rect.center().y;
-            painter.galley(
+            selectable_galley(
+                ui,
                 egui::pos2(row_rect.left(), cy - label_g.size().y / 2.0),
                 label_g,
-                p.muted,
             );
             let bar_x = row_rect.left() + PERF_KV_LABEL_W + PERF_KV_GAP;
             let bar_w = 160.0;
@@ -2656,10 +2671,10 @@ impl SettingsApp {
                 egui::StrokeKind::Inside,
             );
             let phrase_g = painter.layout_no_wrap(phrase.to_owned(), font.clone(), phrase_color);
-            painter.galley(
+            selectable_galley(
+                ui,
                 egui::pos2(bar_x + bar_w + 10.0, cy - phrase_g.size().y / 2.0),
                 phrase_g,
-                phrase_color,
             );
         });
 
@@ -3655,15 +3670,17 @@ impl SettingsApp {
                                         p.text,
                                         (left_w - 56.0).max(40.0),
                                     );
-                                    painter.galley(
+                                    let name_w = g_name.size().x;
+                                    let name_elided = g_name.elided;
+                                    selectable_galley(
+                                        ui,
                                         egui::pos2(name_x, cy - g_name.size().y / 2.0),
-                                        g_name.clone(),
-                                        p.text,
+                                        g_name,
                                     );
-                                    if g_name.elided {
+                                    if name_elided {
                                         let r = egui::Rect::from_min_size(
                                             egui::pos2(name_x, row_rect.top()),
-                                            egui::vec2(g_name.size().x.max(20.0), row_h),
+                                            egui::vec2(name_w.max(20.0), row_h),
                                         );
                                         ui.interact(
                                             r,
@@ -3672,7 +3689,7 @@ impl SettingsApp {
                                         )
                                         .on_hover_text(&peer.name);
                                     }
-                                    let state_x = name_x + g_name.size().x + 8.0;
+                                    let state_x = name_x + name_w + 8.0;
                                     let g_state = perf_elide(
                                         &painter,
                                         state_text,
@@ -3680,15 +3697,17 @@ impl SettingsApp {
                                         state_color,
                                         (row_rect.left() + 13.0 + left_w - state_x).max(20.0),
                                     );
-                                    painter.galley(
+                                    let state_w = g_state.size().x;
+                                    let state_elided = g_state.elided;
+                                    selectable_galley(
+                                        ui,
                                         egui::pos2(state_x, cy - g_state.size().y / 2.0),
-                                        g_state.clone(),
-                                        state_color,
+                                        g_state,
                                     );
-                                    if g_state.elided {
+                                    if state_elided {
                                         let r = egui::Rect::from_min_size(
                                             egui::pos2(state_x, row_rect.top()),
-                                            egui::vec2(g_state.size().x.max(16.0), row_h),
+                                            egui::vec2(state_w.max(16.0), row_h),
                                         );
                                         ui.interact(
                                             r,
@@ -3750,16 +3769,17 @@ impl SettingsApp {
                                         p.muted,
                                         total,
                                     );
+                                    let detail_elided = g_detail.elided;
                                     let (drect, _) = ui.allocate_exact_size(
                                         egui::vec2(total, g_detail.size().y),
                                         egui::Sense::hover(),
                                     );
-                                    painter.galley(
+                                    selectable_galley(
+                                        ui,
                                         egui::pos2(drect.left(), drect.top()),
-                                        g_detail.clone(),
-                                        p.muted,
+                                        g_detail,
                                     );
-                                    if g_detail.elided {
+                                    if detail_elided {
                                         ui.interact(
                                             drect,
                                             ui.id().with("peer_detail"),
@@ -4268,12 +4288,17 @@ impl SettingsApp {
                             egui::vec2(SOUND_VALUE_W, FORM_CTRL_H),
                             egui::Sense::hover(),
                         );
-                        ui.painter().text(
-                            egui::pos2(rect.right(), rect.center().y),
-                            egui::Align2::RIGHT_CENTER,
-                            format!("{volume}%"),
-                            egui::TextStyle::Button.resolve(ui.style()),
-                            p.text,
+                        let font = egui::TextStyle::Button.resolve(ui.style());
+                        let g = ui
+                            .painter()
+                            .layout_no_wrap(format!("{volume}%"), font, p.text);
+                        selectable_galley(
+                            ui,
+                            egui::pos2(
+                                rect.right() - g.size().x,
+                                rect.center().y - g.size().y / 2.0,
+                            ),
+                            g,
                         );
                     });
                 });
@@ -6718,7 +6743,7 @@ fn status_pill_width(ui: &egui::Ui, text: &str) -> f32 {
 fn status_pill(ui: &mut egui::Ui, p: &Palette, color: Color32, text: &str) -> egui::Response {
     let painter = ui.painter().clone();
     let w = status_pill_width(ui, text);
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, PILL_H), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, PILL_H), egui::Sense::hover());
     painter.rect_filled(
         rect,
         CornerRadius::same(PILL_RADIUS),
@@ -6741,8 +6766,14 @@ fn status_pill(ui: &mut egui::Ui, p: &Palette, color: Color32, text: &str) -> eg
         rect.left() + STATUS_PAD_X + STATUS_DOT_D + STATUS_DOT_GAP,
         cy - g.size().y / 2.0,
     );
-    painter.galley(pos, g, color);
-    resp
+    selectable_galley(ui, pos, g);
+    // 文字改成可选中后，给整块胶囊补一个「只感应悬停」的响应，
+    // 调用方挂的悬停说明在胶囊任意位置都能出现，也不挡文字拖选。
+    ui.interact(
+        rect,
+        ui.id().with(("status_pill", text)),
+        egui::Sense::hover(),
+    )
 }
 
 /// 快捷键显示的键帽组：把 `Ctrl + Win` 拆成一颗颗小键帽，看起来像真的键盘按键。
@@ -6753,6 +6784,7 @@ fn hotkey_caps(ui: &mut egui::Ui, p: &Palette, display: &str) -> egui::Response 
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(KEYCAPS_W, 30.0), egui::Sense::hover());
     let painter = ui.painter().clone();
     let font = egui::FontId::monospace(12.5);
+    let dark = ui.visuals().dark_mode;
     let measure = |s: &str| {
         painter
             .layout_no_wrap(s.to_owned(), font.clone(), p.text)
@@ -6763,7 +6795,7 @@ fn hotkey_caps(ui: &mut egui::Ui, p: &Palette, display: &str) -> egui::Response 
     let y0 = rect.center().y - cap_h / 2.0;
     let paint_cap = |cap: egui::Rect| {
         // 键帽底部压 1px 影子，有一点键帽厚度感
-        let shadow = Color32::from_black_alpha(if ui.visuals().dark_mode { 80 } else { 26 });
+        let shadow = Color32::from_black_alpha(if dark { 80 } else { 26 });
         painter.rect_filled(
             cap.translate(egui::vec2(0.0, 1.0)),
             CornerRadius::same(6),
@@ -6788,25 +6820,15 @@ fn hotkey_caps(ui: &mut egui::Ui, p: &Palette, display: &str) -> egui::Response 
         for (i, tok) in tokens.iter().enumerate() {
             if i > 0 {
                 let center = egui::pos2(x + gap + plus_w / 2.0, rect.center().y);
-                painter.text(
-                    center,
-                    egui::Align2::CENTER_CENTER,
-                    "+",
-                    font.clone(),
-                    p.muted,
-                );
+                let g = painter.layout_no_wrap("+".to_owned(), font.clone(), p.muted);
+                selectable_galley(ui, center - g.size() / 2.0, g);
                 x += gap * 2.0 + plus_w;
             }
             let w = cap_w(tok);
             let cap = egui::Rect::from_min_size(egui::pos2(x, y0), egui::vec2(w, cap_h));
             paint_cap(cap);
-            painter.text(
-                cap.center(),
-                egui::Align2::CENTER_CENTER,
-                *tok,
-                font.clone(),
-                p.text,
-            );
+            let g = painter.layout_no_wrap((*tok).to_owned(), font.clone(), p.text);
+            selectable_galley(ui, cap.center() - g.size() / 2.0, g);
             x += w;
         }
     } else {
@@ -6820,15 +6842,20 @@ fn hotkey_caps(ui: &mut egui::Ui, p: &Palette, display: &str) -> egui::Response 
         if shown.chars().count() < display.chars().count() && !shown.is_empty() {
             shown.push('…');
         }
-        painter.text(
-            egui::pos2(cap.left() + 8.0, cap.center().y),
-            egui::Align2::LEFT_CENTER,
-            &shown,
-            font,
-            p.text,
+        let g = painter.layout_no_wrap(shown, font, p.text);
+        selectable_galley(
+            ui,
+            egui::pos2(cap.left() + 8.0, cap.center().y - g.size().y / 2.0),
+            g,
         );
     }
-    resp.on_hover_text(display)
+    // 与状态胶囊同理：给整块键帽区补一个只感应悬停的响应，悬停提示不挡文字拖选
+    let _ = resp;
+    ui.interact(
+        rect,
+        ui.id().with(("hotkey_caps", display)),
+        egui::Sense::hover(),
+    )
 }
 
 // —— 插件管理页排版辅助（v1.10.1）：让按键与文字对齐、分组清晰 ——
@@ -6976,8 +7003,7 @@ fn plugin_permission_chip(
         .layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER)
         .size()
         .x;
-    let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(text_w + 14.0, 20.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(text_w + 14.0, 20.0), egui::Sense::hover());
     let (fill, border, color) = if granted {
         (
             blend_over(p.card, p.ok, 0.10),
@@ -6987,22 +7013,20 @@ fn plugin_permission_chip(
     } else {
         (p.card, p.border, p.muted)
     };
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(6), fill);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(6),
-        Stroke::new(1.0, border),
-        egui::StrokeKind::Inside,
-    );
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        text,
-        font,
-        color,
-    );
-    resp.on_hover_text(hover);
+    {
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(6), fill);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let g = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+    selectable_galley(ui, rect.center() - g.size() / 2.0, g);
+    ui.interact(rect, ui.next_auto_id(), egui::Sense::hover())
+        .on_hover_text(hover);
 }
 
 /// 权限一行：`权限：` + 中文权限小标签（自动换行）+ 授予情况汇总。
@@ -8094,6 +8118,25 @@ fn perf_elide(
     painter.layout_job(job)
 }
 
+/// 在固定位置放一段「可选中、可复制」的文字：字体/颜色/截断都沿用调用方排好的 galley，
+/// 位置与大小与原来的 `painter.galley` 完全一致。
+///
+/// 为什么不用 `painter.galley` 直接画：那样只是把字画到画布上，鼠标拖不动、按 Ctrl+C
+/// 也复制不了。改用 egui 自带的 `Label`（允许选中）后，才能拖选、双击选词、Ctrl+C 复制。
+fn selectable_galley(
+    ui: &mut egui::Ui,
+    pos: egui::Pos2,
+    galley: std::sync::Arc<egui::Galley>,
+) -> egui::Response {
+    let rect = egui::Rect::from_min_size(pos, galley.size());
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.add(egui::Label::new(galley).show_tooltip_when_elided(false))
+}
+
 /// 性能统计卡片专用标题：左侧标题 + 描述（自动换行），右上角放「全部清除」按钮，
 /// 按钮正好位于下方时间范围控件「全部」的上方。返回是否点了「全部清除」。
 fn perf_card_header_action(
@@ -8122,14 +8165,9 @@ fn perf_card_header_action(
     let desc_h = desc_g.as_ref().map(|g| g.size().y + 2.0).unwrap_or(0.0);
     let head_h = (title_h + desc_h).max(btn_h);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(total, head_h), egui::Sense::hover());
-    let painter = ui.painter().clone();
-    painter.galley(egui::pos2(rect.left(), rect.top()), title_g, p.text);
+    selectable_galley(ui, egui::pos2(rect.left(), rect.top()), title_g);
     if let Some(g) = desc_g {
-        painter.galley(
-            egui::pos2(rect.left(), rect.top() + title_h + 2.0),
-            g,
-            p.muted,
-        );
+        selectable_galley(ui, egui::pos2(rect.left(), rect.top() + title_h + 2.0), g);
     }
     let btn_rect = egui::Rect::from_min_size(
         egui::pos2(rect.right() - btn_w, rect.top() + (head_h - btn_h) / 2.0),
@@ -8201,26 +8239,24 @@ fn perf_info_grid(
                 item.value_color,
                 inner,
             );
-            let mut elided = false;
-            painter.galley(
+            let mut elided = g_title.elided || g_value.elided;
+            selectable_galley(
+                ui,
                 egui::pos2(rect.left() + 10.0, rect.top() + 8.0),
-                g_title.clone(),
-                p.muted,
+                g_title,
             );
-            elided |= g_title.elided;
-            painter.galley(
+            selectable_galley(
+                ui,
                 egui::pos2(rect.left() + 10.0, rect.top() + 25.0),
-                g_value.clone(),
-                item.value_color,
+                g_value,
             );
-            elided |= g_value.elided;
             if show_hint {
                 let g_hint = perf_elide(&painter, item.hint, hint_font.clone(), p.muted, inner);
                 elided |= g_hint.elided;
-                painter.galley(
+                selectable_galley(
+                    ui,
                     egui::pos2(rect.left() + 10.0, rect.top() + 47.0),
                     g_hint,
-                    p.muted,
                 );
             }
             if elided {
@@ -8330,14 +8366,20 @@ fn perf_model_table(
             (x_cost, PERF_COL_COST_W, "预估费用"),
         ] {
             let g = perf_elide(&painter, text, small_font.clone(), p.muted, w);
-            painter.galley(egui::pos2(left + x, cy - g.size().y / 2.0), g, p.muted);
+            selectable_galley(ui, egui::pos2(left + x, cy - g.size().y / 2.0), g);
         }
     }
     sep_tight(ui, p);
 
     for (row_idx, m) in models.iter().enumerate() {
         let key = (m.provider, m.model.clone());
-        let input_text = price_inputs.entry(key.clone()).or_default();
+        // 首次渲染（例如刚点进本页的那一帧，本帧开头的同步还没跑到）就按已保存单价回填，
+        // 不能先塞一个空串占位——占位后 sync 不会再覆盖，输入框会一直显示「未设置」。
+        let input_text = price_inputs.entry(key.clone()).or_insert_with(|| {
+            m.price_per_hour
+                .map(perf::format_price_value)
+                .unwrap_or_default()
+        });
         let row_h = 34.0;
         let (row_rect, _) = ui.allocate_exact_size(egui::vec2(total, row_h), egui::Sense::hover());
         let left = row_rect.left();
@@ -8352,12 +8394,13 @@ fn perf_model_table(
             p.muted,
             PERF_COL_PROVIDER_W,
         );
-        painter.galley(
+        let provider_elided = g_provider.elided;
+        selectable_galley(
+            ui,
             egui::pos2(left + x_provider, cy - g_provider.size().y / 2.0),
-            g_provider.clone(),
-            p.muted,
+            g_provider,
         );
-        if g_provider.elided {
+        if provider_elided {
             let r = egui::Rect::from_min_size(
                 egui::pos2(left + x_provider, row_rect.top()),
                 egui::vec2(PERF_COL_PROVIDER_W, row_h),
@@ -8372,12 +8415,13 @@ fn perf_model_table(
 
         // 列 2：模型 ID（粗体，过长截断并悬停看全）
         let g_model = perf_elide(&painter, &m.model, bold_small_font.clone(), p.text, model_w);
-        painter.galley(
+        let model_elided = g_model.elided;
+        selectable_galley(
+            ui,
             egui::pos2(left + x_model, cy - g_model.size().y / 2.0),
-            g_model.clone(),
-            p.text,
+            g_model,
         );
-        if g_model.elided {
+        if model_elided {
             let r = egui::Rect::from_min_size(
                 egui::pos2(left + x_model, row_rect.top()),
                 egui::vec2(model_w, row_h),
@@ -8399,10 +8443,10 @@ fn perf_model_table(
             p.text,
             PERF_COL_DURATION_W,
         );
-        painter.galley(
+        selectable_galley(
+            ui,
             egui::pos2(left + x_duration, cy - g_dur.size().y / 2.0),
             g_dur,
-            p.text,
         );
         let dur_rect = egui::Rect::from_min_size(
             egui::pos2(left + x_duration, row_rect.top()),
@@ -8472,10 +8516,10 @@ fn perf_model_table(
             cost_color,
             PERF_COL_COST_W,
         );
-        painter.galley(
+        selectable_galley(
+            ui,
             egui::pos2(left + x_cost, cy - g_cost.size().y / 2.0),
             g_cost,
-            cost_color,
         );
         sep_tight(ui, p);
     }
@@ -8519,18 +8563,14 @@ fn perf_scope_row(
     let cy = row_rect.center().y;
     let gap = 8.0_f32;
 
-    // 标签固定坐标手绘，与下拉栏垂直中线对齐
+    // 标签固定坐标排版，与下拉栏垂直中线对齐
     let label_g = ui.painter().layout_no_wrap(
         "服务商".to_owned(),
         egui::FontId::proportional(13.0),
         p.muted,
     );
     let label_w = label_g.size().x;
-    ui.painter().galley(
-        egui::pos2(left, cy - label_g.size().y / 2.0),
-        label_g,
-        p.muted,
-    );
+    selectable_galley(ui, egui::pos2(left, cy - label_g.size().y / 2.0), label_g);
 
     // 右侧四段各至少留够两字（「全部」）的宽度：窗口窄时先压缩服务商下拉，
     // 保证四段不会被挤出卡片、右边缘始终贴齐卡片内容区右边。
@@ -8611,21 +8651,18 @@ fn kv_pair_row(
     for (idx, (label, value, color, tip)) in [left, right].into_iter().enumerate() {
         let col_x = row_rect.left() + idx as f32 * (col_w + KV_PAIR_GAP);
         let label_g = painter.layout_no_wrap(label.to_owned(), label_font.clone(), p.muted);
-        painter.galley(
-            egui::pos2(col_x, cy - label_g.size().y / 2.0),
-            label_g,
-            p.muted,
-        );
+        selectable_galley(ui, egui::pos2(col_x, cy - label_g.size().y / 2.0), label_g);
         let shown = if value.is_empty() { "—" } else { value };
         let val_color = if value.is_empty() { p.muted } else { color };
         let val_max = (col_w - KV_PAIR_LABEL_W - 4.0).max(20.0);
         let g_val = perf_elide(&painter, shown, value_font.clone(), val_color, val_max);
-        painter.galley(
+        let val_elided = g_val.elided;
+        selectable_galley(
+            ui,
             egui::pos2(col_x + KV_PAIR_LABEL_W + 4.0, cy - g_val.size().y / 2.0),
-            g_val.clone(),
-            val_color,
+            g_val,
         );
-        if g_val.elided || (!tip.is_empty() && tip != shown) {
+        if val_elided || (!tip.is_empty() && tip != shown) {
             let full = if tip.is_empty() { shown } else { tip };
             let r = egui::Rect::from_min_size(
                 egui::pos2(col_x, row_rect.top()),
@@ -8653,20 +8690,13 @@ fn per_kv_row(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str) {
     let value_g = ui.painter().layout(value.to_owned(), font, p.text, value_w);
     let h = label_g.size().y.max(value_g.size().y);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(total, h), egui::Sense::hover());
-    let painter = ui.painter().clone();
-    painter.galley(
-        egui::pos2(rect.left(), rect.top() + (h - label_g.size().y) / 2.0),
-        label_g.clone(),
-        p.muted,
+    let label_pos = egui::pos2(rect.left(), rect.top() + (h - label_g.size().y) / 2.0);
+    let value_pos = egui::pos2(
+        rect.left() + PERF_KV_LABEL_W + PERF_KV_GAP,
+        rect.top() + (h - value_g.size().y) / 2.0,
     );
-    painter.galley(
-        egui::pos2(
-            rect.left() + PERF_KV_LABEL_W + PERF_KV_GAP,
-            rect.top() + (h - value_g.size().y) / 2.0,
-        ),
-        value_g,
-        p.text,
-    );
+    selectable_galley(ui, label_pos, label_g);
+    selectable_galley(ui, value_pos, value_g);
 }
 
 /// 缩进到「值」那一列的换行说明文字（与 kv 行的值左边缘对齐）
@@ -8678,8 +8708,7 @@ fn perf_note(ui: &mut egui::Ui, p: &Palette, text: &str) {
     let g = ui.painter().layout(text.to_owned(), font, p.muted, max_w);
     let h = g.size().y;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(total, h), egui::Sense::hover());
-    ui.painter()
-        .galley(egui::pos2(rect.left() + x_off, rect.top()), g, p.muted);
+    selectable_galley(ui, egui::pos2(rect.left() + x_off, rect.top()), g);
 }
 
 /// 服务商下拉栏：点开列出三家，选中哪家就显示哪家的模型与 API Key 填写内容。
@@ -15334,5 +15363,537 @@ mod layout {
             None,
             450,
         );
+    }
+
+    /// 模拟「按住鼠标从左拖到右选中，再按 Ctrl+C」，返回被复制的文字（没复制到返回 None）。
+    fn drag_select_copy_text(
+        app: &mut SettingsApp,
+        ctx: &egui::Context,
+        tab: Tab,
+        target: &str,
+        t0: f64,
+    ) -> Option<String> {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 1400.0));
+        let frame =
+            |app: &mut SettingsApp, events: Vec<egui::Event>, time: f64| -> egui::FullOutput {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.ui(ui),
+                )
+            };
+        app.tab = tab;
+        let out0 = frame(app, vec![], t0);
+        let mut found: Option<Rect> = None;
+        fn walk(shape: &egui::Shape, target: &str, out: &mut Option<Rect>) {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, target, out)),
+                egui::Shape::Text(t) if t.galley.text() == target && out.is_none() => {
+                    *out = Some(Rect::from_min_size(t.pos, t.galley.size()));
+                }
+                _ => {}
+            }
+        }
+        for cs in &out0.shapes {
+            walk(&cs.shape, target, &mut found);
+        }
+        let r = found.unwrap_or_else(|| panic!("{tab:?} 页没找到文字「{target}」"));
+        let start = Pos2::new(r.left() + 1.0, r.center().y);
+        let end = Pos2::new(r.right() - 1.0, r.center().y);
+        let _ = frame(app, vec![egui::Event::PointerMoved(start)], t0 + 0.1);
+        let _ = frame(
+            app,
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+            t0 + 0.2,
+        );
+        let _ = frame(app, vec![egui::Event::PointerMoved(end)], t0 + 0.3);
+        let _ = frame(app, vec![egui::Event::PointerMoved(end)], t0 + 0.4);
+        let mut copied: Option<String> = None;
+        let mut collect = |out: &egui::FullOutput| {
+            for c in &out.platform_output.commands {
+                if let egui::OutputCommand::CopyText(s) = c {
+                    if !s.is_empty() {
+                        copied = Some(s.clone());
+                    }
+                }
+            }
+        };
+        let out = frame(
+            app,
+            vec![egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            t0 + 0.5,
+        );
+        collect(&out);
+        for dt in [0.6, 0.7] {
+            let out = frame(app, vec![egui::Event::Copy], t0 + dt);
+            collect(&out);
+        }
+        copied
+    }
+
+    /// 性能统计页 / 设备互联页 / 系统设置页的关键文字都要能拖选 + Ctrl+C 复制。
+    /// （以前这些位置是把字直接画到画布上的，鼠标拖不动、Ctrl+C 也复制不了。）
+    #[test]
+    fn perf_p2p_and_general_text_can_be_drag_selected_and_copied() {
+        require_cjk_font();
+        let ctx = egui::Context::default();
+        crate::setup_cjk_font(&ctx);
+        setup_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        let cfg = Config::default();
+        let shared_cfg = Arc::new(Mutex::new(cfg.clone()));
+        let shared = Arc::new(Shared::new(ctx.clone()));
+        shared.perf().record_session(
+            Provider::Doubao,
+            "seed-asr-realtime-2.0",
+            3_600_000,
+            perf::Outcome::Success,
+            None,
+            None,
+        );
+        shared
+            .perf()
+            .set_price(Provider::Doubao, "seed-asr-realtime-2.0", Some(1.0))
+            .unwrap();
+        shared.history().record(
+            "2026-12-26 12:00:00".into(),
+            std::time::Duration::from_millis(1200),
+            "历史记录测试正文".into(),
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = SettingsApp::new(
+            cfg,
+            shared_cfg,
+            shared,
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            ClipboardSync::for_tests(),
+            WebdavService::for_tests(),
+            crate::plugins::PluginManager::for_tests(),
+        );
+        let cases = [
+            (Tab::Service, "历史记录测试正文"),
+            (Tab::Perf, "服务商使用时长与费用估算"),
+            (Tab::Perf, "总累计语音时长"),
+            (Tab::Perf, "1 小时 0 分"),
+            (Tab::Perf, "豆包 Doubao"),
+            (Tab::Perf, "seed-asr-realtime-2.0"),
+            (Tab::Perf, "当前状态"),
+            (Tab::P2P, "设备名称："),
+            (Tab::General, "100%"),
+            (Tab::General, "Ctrl"),
+        ];
+        for (i, (tab, target)) in cases.into_iter().enumerate() {
+            let t0 = i as f64 * 10.0;
+            let copied = drag_select_copy_text(&mut app, &ctx, tab, target, t0)
+                .unwrap_or_else(|| panic!("{tab:?} 页的「{target}」拖选后没有复制到文字"));
+            let got = copied.trim();
+            assert!(
+                !got.is_empty() && (target.contains(got) || got.contains(target)),
+                "{tab:?} 页「{target}」复制的文字不对：{copied:?}"
+            );
+        }
+    }
+
+    /// 插件管理页：权限小标签、状态胶囊、键帽这类之前手绘的文字也要能拖选复制。
+    #[test]
+    fn plugin_page_texts_can_be_drag_selected_and_copied() {
+        use crate::plugins::test_support::{install_example_plugin, test_plugin_dir};
+        require_cjk_font();
+        let root = test_plugin_dir("ui-selectable-plugin");
+        let _ = std::fs::remove_dir_all(&root);
+        let program = root.join("program");
+        let data = root.join("data");
+        std::fs::create_dir_all(&program).unwrap();
+        let _dir = install_example_plugin(&program, "demo-plugin");
+        let mgr = crate::plugins::PluginManager::new(program, Some(data));
+        let ctx = egui::Context::default();
+        crate::setup_cjk_font(&ctx);
+        setup_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        let cfg = Config::default();
+        let shared_cfg = Arc::new(Mutex::new(cfg.clone()));
+        let shared = Arc::new(Shared::new(ctx.clone()));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = SettingsApp::new(
+            cfg,
+            shared_cfg,
+            shared,
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            ClipboardSync::for_tests(),
+            WebdavService::for_tests(),
+            mgr.clone(),
+        );
+        let cases = ["读取输入文本", "返回处理文本", "最小测试插件"];
+        for (i, target) in cases.into_iter().enumerate() {
+            let t0 = i as f64 * 10.0;
+            let copied = drag_select_copy_text(&mut app, &ctx, Tab::Plugins, target, t0)
+                .unwrap_or_else(|| panic!("插件页的「{target}」拖选后没有复制到文字"));
+            let got = copied.trim();
+            assert!(
+                !got.is_empty() && (target.contains(got) || got.contains(target)),
+                "插件页「{target}」复制的文字不对：{copied:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 回归：重启后点进「性能统计」页，已保存的每小时单价必须显示在输入框里。
+    /// 以前刚点进本页的那一帧还没同步，输入框先塞了空串占位，后面同步不再覆盖，
+    /// 结果输入框一直显示「未设置」，费用却按已保存单价算得好好的。
+    #[test]
+    fn saved_price_shows_in_input_after_restart_and_entering_perf_tab() {
+        require_cjk_font();
+        let dir = std::env::temp_dir().join(format!("bbvoxi-perf-price-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("perf.json");
+        let cfg = Config::default();
+        let ctx = egui::Context::default();
+        crate::setup_cjk_font(&ctx);
+        setup_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        {
+            let perf = crate::perf::Perf::load_from(path.clone());
+            perf.record_session(
+                Provider::Doubao,
+                "seed-asr-realtime-2.0",
+                3_600_000,
+                perf::Outcome::Success,
+                None,
+                None,
+            );
+            perf.set_price(Provider::Doubao, "seed-asr-realtime-2.0", Some(2.5))
+                .unwrap();
+        }
+        // 模拟重启：从磁盘重新加载统计文件
+        let reloaded = crate::perf::Perf::load_from(path.clone());
+        assert_eq!(
+            reloaded.snapshot().models[0].price_per_hour,
+            Some(2.5),
+            "重载后单价应保留"
+        );
+        let shared_cfg = Arc::new(Mutex::new(cfg.clone()));
+        let shared = Arc::new(Shared::with_storage(
+            ctx.clone(),
+            crate::history::History::memory(),
+            reloaded,
+        ));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = SettingsApp::new(
+            cfg,
+            shared_cfg,
+            shared,
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            ClipboardSync::for_tests(),
+            WebdavService::for_tests(),
+            crate::plugins::PluginManager::for_tests(),
+        );
+        assert_eq!(app.tab, Tab::Service, "启动默认停在语音服务页");
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 1600.0));
+        let frame =
+            |app: &mut SettingsApp, events: Vec<egui::Event>, time: f64| -> egui::FullOutput {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.ui(ui),
+                )
+            };
+        // 先正常画一帧语音服务页，找到顶部「性能统计」页签的位置
+        let out0 = frame(&mut app, vec![], 0.0);
+        let mut tab_pos: Option<Pos2> = None;
+        fn walk(shape: &egui::Shape, out: &mut Option<Pos2>) {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::Shape::Text(t) if t.galley.text() == "性能统计" && out.is_none() => {
+                    *out = Some(t.pos + t.galley.size() / 2.0);
+                }
+                _ => {}
+            }
+        }
+        for cs in &out0.shapes {
+            walk(&cs.shape, &mut tab_pos);
+        }
+        let pos = tab_pos.expect("应画出「性能统计」页签");
+        let _ = frame(&mut app, vec![egui::Event::PointerMoved(pos)], 0.1);
+        let _ = frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+            0.2,
+        );
+        let _ = frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            0.3,
+        );
+        assert_eq!(app.tab, Tab::Perf, "点击后应切到性能统计页");
+        // 再跑几帧（模拟事件驱动重绘），输入框必须一直显示已保存的单价
+        let _ = frame(&mut app, vec![], 0.4);
+        let shown = frame(&mut app, vec![], 0.5);
+        let mut texts = Vec::new();
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                _ => {}
+            }
+        }
+        for cs in &shown.shapes {
+            collect(&cs.shape, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|t| t == "2.5"),
+            "重启后进入性能统计页，输入框应显示已保存单价 2.5，实际文字：{texts:?}"
+        );
+        assert_eq!(
+            app.perf_price_inputs
+                .get(&(Provider::Doubao, "seed-asr-realtime-2.0".to_string()))
+                .map(String::as_str),
+            Some("2.5"),
+            "输入框草稿应回填为已保存单价"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 端到端回归：在「每小时价格」输入框里填 0.7 并点别处保存 → 写进 perf.json；
+    /// 模拟关闭软件重开（从同一个文件重新加载）后，输入框仍显示 0.7、费用按 0.7 算。
+    #[test]
+    fn price_entered_in_input_persists_and_shows_after_restart() {
+        require_cjk_font();
+        let dir =
+            std::env::temp_dir().join(format!("bbvoxi-perf-price-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("perf.json");
+        let cfg = Config::default();
+        let ctx = egui::Context::default();
+        crate::setup_cjk_font(&ctx);
+        setup_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        // 第一次运行：已有使用记录（未设单价），进性能统计页填 0.7
+        {
+            let perf = crate::perf::Perf::load_from(path.clone());
+            perf.record_session(
+                Provider::Qwen,
+                "model-a",
+                3_600_000,
+                perf::Outcome::Success,
+                None,
+                None,
+            );
+            let shared_cfg = Arc::new(Mutex::new(cfg.clone()));
+            let shared = Arc::new(Shared::with_storage(
+                ctx.clone(),
+                crate::history::History::memory(),
+                perf,
+            ));
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut app = SettingsApp::new(
+                cfg.clone(),
+                shared_cfg,
+                shared,
+                tx,
+                Arc::new(AtomicBool::new(false)),
+                ClipboardSync::for_tests(),
+                WebdavService::for_tests(),
+                crate::plugins::PluginManager::for_tests(),
+            );
+            app.tab = Tab::Perf;
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 1600.0));
+            let frame =
+                |app: &mut SettingsApp, events: Vec<egui::Event>, time: f64| -> egui::FullOutput {
+                    ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            time: Some(time),
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| app.ui(ui),
+                    )
+                };
+            let out0 = frame(&mut app, vec![], 0.0);
+            let mut model_rect: Option<Rect> = None;
+            fn find(shape: &egui::Shape, out: &mut Option<Rect>) {
+                match shape {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| find(s, out)),
+                    egui::Shape::Text(t) if t.galley.text() == "model-a" && out.is_none() => {
+                        *out = Some(Rect::from_min_size(t.pos, t.galley.size()));
+                    }
+                    _ => {}
+                }
+            }
+            for cs in &out0.shapes {
+                find(&cs.shape, &mut model_rect);
+            }
+            let model_rect = model_rect.expect("表格里应画出 model-a");
+            // 与 perf_model_table 同一套列宽：窗口 640 − 面板 16×2 − 卡片 18×2 = 572
+            let table_w = 640.0 - 16.0 * 2.0 - 18.0 * 2.0;
+            let model_w = (table_w
+                - (PERF_COL_PROVIDER_W
+                    + PERF_COL_DURATION_W
+                    + PERF_COL_PRICE_W
+                    + PERF_COL_COST_W
+                    + PERF_COL_GAP * 4.0))
+                .max(48.0);
+            // model-a 文字左边缘即模型列左边缘（第 1 列宽 96 + 列距 6 之后）
+            let x_price =
+                model_rect.left() + model_w + PERF_COL_GAP + PERF_COL_DURATION_W + PERF_COL_GAP;
+            let field_w = PERF_COL_PRICE_W - 4.0;
+            let input_center = Pos2::new(x_price + field_w / 2.0, model_rect.center().y);
+            // 点进输入框
+            let _ = frame(&mut app, vec![egui::Event::PointerMoved(input_center)], 0.1);
+            let _ = frame(
+                &mut app,
+                vec![
+                    egui::Event::PointerButton {
+                        pos: input_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                    egui::Event::PointerButton {
+                        pos: input_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ],
+                0.2,
+            );
+            // 输入 0.7
+            let out_typed = frame(&mut app, vec![egui::Event::Text("0.7".into())], 0.3);
+            // 找到右下角「保存」按钮并点击（主人填完价格习惯点「保存」）
+            let mut save_pos: Option<Pos2> = None;
+            fn find_save(shape: &egui::Shape, out: &mut Option<Pos2>) {
+                match shape {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| find_save(s, out)),
+                    egui::Shape::Text(t) if t.galley.text() == "保存" && out.is_none() => {
+                        *out = Some(t.pos + t.galley.size() / 2.0);
+                    }
+                    _ => {}
+                }
+            }
+            for cs in &out_typed.shapes {
+                find_save(&cs.shape, &mut save_pos);
+            }
+            let save_pos = save_pos.expect("底部操作栏应有「保存」按钮");
+            let _ = frame(&mut app, vec![egui::Event::PointerMoved(save_pos)], 0.4);
+            let _ = frame(
+                &mut app,
+                vec![egui::Event::PointerButton {
+                    pos: save_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                }],
+                0.5,
+            );
+            let _ = frame(
+                &mut app,
+                vec![egui::Event::PointerButton {
+                    pos: save_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                }],
+                0.6,
+            );
+            let _ = frame(&mut app, vec![], 0.7);
+            let saved = app
+                .shared
+                .perf()
+                .snapshot()
+                .models
+                .iter()
+                .find(|m| m.model == "model-a")
+                .and_then(|m| m.price_per_hour);
+            assert_eq!(saved, Some(0.7), "输入 0.7 后点「保存」应保存单价");
+        }
+        // 第二次运行：模拟关闭软件重开，从磁盘重新加载
+        let reloaded = crate::perf::Perf::load_from(path.clone());
+        assert_eq!(
+            reloaded.snapshot().models[0].price_per_hour,
+            Some(0.7),
+            "重开后单价应还在"
+        );
+        let shared_cfg = Arc::new(Mutex::new(cfg.clone()));
+        let shared = Arc::new(Shared::with_storage(
+            ctx.clone(),
+            crate::history::History::memory(),
+            reloaded,
+        ));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = SettingsApp::new(
+            cfg,
+            shared_cfg,
+            shared,
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            ClipboardSync::for_tests(),
+            WebdavService::for_tests(),
+            crate::plugins::PluginManager::for_tests(),
+        );
+        app.tab = Tab::Perf;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 1600.0));
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                // 同一个 egui 上下文时间必须递增（第一次运行最后一帧是 0.6）
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ui| app.ui(ui),
+        );
+        let mut texts = Vec::new();
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                _ => {}
+            }
+        }
+        for cs in &output.shapes {
+            collect(&cs.shape, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|t| t == "0.7"),
+            "重开后输入框应显示已保存的 0.7，实际：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "¥0.700"),
+            "重开后费用应按 0.7 重新计算（¥0.700）"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
