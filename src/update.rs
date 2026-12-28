@@ -1,7 +1,7 @@
 //! 自动更新：查 GitHub 最新发布 → 下载 exe → 核对指纹 → 替换自身 → 重启。
 //!
 //! 为什么是这套做法（而不是安装包 / 更新框架）：
-//! 主人发布的就是**单个 exe**（GitHub releases 里就一个 `BBVoxi-x.y.z.exe`），
+//! 主人发布的就是**单个 exe**（自 v1.10.3 起 GitHub Releases 固定命名为 `BBVoxi.exe`，旧版为 `BBVoxi-x.y.z.exe`），
 //! 所以不需要打包格式；而 Windows 不允许覆盖**正在运行**的 exe，于是
 //! 「下载成一个临时文件 → 核对指纹 → 旧文件让位、新文件就位 → 重启」是最省事
 //! 也最可靠的一条路（让位那一步交给成熟的 `self-replace` 做）。
@@ -65,7 +65,7 @@ pub struct Release {
     pub version: String,
     /// 发布说明（GitHub release 正文，原样带出来给主人看）
     pub notes: String,
-    /// 资产文件名，如 `BBVoxi-1.5.0.exe`
+    /// 资产文件名，如 `BBVoxi.exe`（或旧版的 `BBVoxi-1.5.0.exe`）
     pub asset_name: String,
     /// 下载地址（GitHub 接口给的直链，跟着它走就行）
     pub download_url: String,
@@ -182,9 +182,10 @@ pub fn parse_release(json: &str) -> Result<Release> {
     let version = tag.strip_prefix('v').unwrap_or(&tag).to_string();
     let notes = v["body"].as_str().unwrap_or("").to_string();
 
-    // 挑资产：优先精确匹配本版本约定的 BBVoxi-<version>.exe。
+    // 挑资产：优先匹配自 v1.10.3 起固定的发布名 `BBVoxi.exe`，其次兼容旧命名 `BBVoxi-<version>.exe`，
+    // 再退到「整个发布只有一个 exe」的兜底（老版本客户端升级本版时也正是靠这条兜底命中 BBVoxi.exe）。
     // 不能只取第一个 .exe —— Release 里若同时有旧版 exe / 安装器，会更新成错误程序，
-    // 而且它的 digest 与它自己匹配，指纹校验也拦不住。多个 exe 都不对应本版本时如实报错。
+    // 而且它的 digest 与它自己匹配，指纹校验也拦不住。多个 exe 都不匹配上述名字时如实报错。
     let assets = v["assets"].as_array().cloned().unwrap_or_default();
     let exes: Vec<&serde_json::Value> = assets
         .iter()
@@ -194,6 +195,7 @@ pub fn parse_release(json: &str) -> Result<Release> {
                 .is_some_and(|n| n.to_ascii_lowercase().ends_with(".exe"))
         })
         .collect();
+    let fixed_name = "BBVoxi.exe";
     let expected_name = format!("BBVoxi-{version}.exe");
     let exe = exes
         .iter()
@@ -201,7 +203,14 @@ pub fn parse_release(json: &str) -> Result<Release> {
         .find(|a| {
             a["name"]
                 .as_str()
-                .is_some_and(|n| n.eq_ignore_ascii_case(&expected_name))
+                .is_some_and(|n| n.eq_ignore_ascii_case(fixed_name))
+        })
+        .or_else(|| {
+            exes.iter().copied().find(|a| {
+                a["name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&expected_name))
+            })
         })
         .or_else(|| (exes.len() == 1).then(|| exes[0]))
         .with_context(|| {
@@ -209,7 +218,7 @@ pub fn parse_release(json: &str) -> Result<Release> {
                 "这个版本里没有 .exe 资产（可能只传了源码包），请去发布页手动下载".to_string()
             } else {
                 format!(
-                    "这个版本里没有找到与版本号对应的 {expected_name}（有多个 exe 资产），请去发布页手动下载"
+                    "这个版本里没有找到 {fixed_name} 或 {expected_name}（有多个 exe 资产），请去发布页手动下载"
                 )
             }
         })?;
@@ -821,6 +830,38 @@ mod tests {
             err.contains("BBVoxi-1.7.0.exe"),
             "要告诉主人缺的是哪个文件名：{err}"
         );
+    }
+
+    /// 自 v1.10.3 起发布资产固定叫 `BBVoxi.exe`（不带版本号后缀）：
+    /// ①只有 `BBVoxi.exe` 一个 exe 时必须能选中（老版本客户端也靠「只有一个 exe」兜底选中它）；
+    /// ②同时存在别的 exe（安装器/测试包）时也必须精确选中 `BBVoxi.exe`；
+    /// ③旧命名 `BBVoxi-<版本>.exe` 继续兼容；两种标准名同时存在时优先新的固定名 `BBVoxi.exe`。
+    #[test]
+    fn release_accepts_fixed_bbvoxi_name_and_keeps_legacy_compatibility() {
+        let only_fixed = r#"{"tag_name":"1.10.3","body":"","assets":[
+            {"name":"BBVoxi.exe","browser_download_url":"https://x/fixed.exe","digest":"sha256:abcd"}]}"#;
+        let r = parse_release(only_fixed).expect("只有一个 BBVoxi.exe 必须能解析");
+        assert_eq!(r.asset_name, "BBVoxi.exe");
+        assert_eq!(r.download_url, "https://x/fixed.exe");
+
+        let with_extra = r#"{"tag_name":"1.10.3","body":"","assets":[
+            {"name":"installer.exe","browser_download_url":"https://x/installer.exe"},
+            {"name":"BBVoxi.exe","browser_download_url":"https://x/fixed.exe"}]}"#;
+        let r2 = parse_release(with_extra).expect("多个 exe 中有 BBVoxi.exe 必须精确选中它");
+        assert_eq!(r2.asset_name, "BBVoxi.exe");
+
+        let legacy_with_extra = r#"{"tag_name":"1.10.2","body":"","assets":[
+            {"name":"installer.exe","browser_download_url":"https://x/installer.exe"},
+            {"name":"BBVoxi-1.10.2.exe","browser_download_url":"https://x/legacy.exe"}]}"#;
+        let r3 = parse_release(legacy_with_extra).expect("旧命名在多个 exe 中仍按版本号精确匹配");
+        assert_eq!(r3.asset_name, "BBVoxi-1.10.2.exe");
+
+        let both = r#"{"tag_name":"1.10.4","body":"","assets":[
+            {"name":"BBVoxi-1.10.4.exe","browser_download_url":"https://x/versioned.exe"},
+            {"name":"bbvoxi.exe","browser_download_url":"https://x/fixed-lower.exe"}]}"#;
+        let r4 = parse_release(both).expect("固定名大小写不敏感");
+        assert_eq!(r4.asset_name, "bbvoxi.exe");
+        assert_eq!(r4.download_url, "https://x/fixed-lower.exe");
     }
 
     /// 发布里没有 exe（只传了源码包）→ 必须明确报错，

@@ -1,12 +1,13 @@
 # BBVoxi · Windows 语音输入法
 
-<img src="assets/630de1de9163ced762bb80fa3a94f6cc.png" width="512" height="799" alt="BBVoxi 设置界面">
+<img src="assets/b240ae9f9b7883a274045b044a7c8db0.png" width="642" height="932" alt="b240ae9f9b7883a274045b044a7c8db0.png">
+
 
 BBVoxi 是一个 Windows 桌面语音输入工具：**按住快捷键说话，松开后识别结果自动输入到当前光标处**，像正常打字一样，不需要额外窗口。
 
-> **当前版本**：v1.10.2（2026-12-26）　|　**运行平台**：Windows 10 1809+ / Windows 11（x86_64）　|　**许可**：GPL-3.0-or-later（内置计时字体为 SIL OFL 1.1）
+> **当前版本**：v1.10.3（2026-12-28）　|　**运行平台**：Windows 10 1809+ / Windows 11（x86_64）　|　**许可**：GPL-3.0-or-later（内置计时字体为 SIL OFL 1.1）
 >
-> **v1.10.2 更新**：**修复「性能统计 → 服务商使用时长与费用估算」每小时价格输入框已保存却显示「未设置」**（首次渲染即按已保存单价回填，重开软件/切换页签/切换时间范围都继续显示；写盘失败或非法输入时输入框退回磁盘旧值并提示）+ **界面展示文字全部可拖选复制**（性能统计页四张卡片、设备互联设备与同步信息、已配对设备行、插件权限小标签、状态胶囊、快捷键键帽、提示音音量百分比等原手绘文字改为可选中文本，支持拖选、双击选词、`Ctrl+C` 复制，悬停提示照常；按钮/页签/开关等控件文字仍属控件）+ **新增 4 项回归测试**（重启后点进性能统计页回填单价、输入 0.7 点「保存」落盘后重开仍显示、历史/性能统计/设备互联/系统设置文字拖选复制、插件页权限标签与插件名拖选复制）。详见 [版本简介](./docs/v1.10.2-版本简介.md)｜[发布说明](./docs/RELEASE_v1.10.2.md)｜[修复报告](./docs/性能统计单价显示与界面文字可选中修复报告-v1.10.2.md)。
+> **v1.10.3 更新**：**新增浅蓝、米白、浅绿三款柔和护眼浅色主题**（界面主题扩为跟随系统 / 浅紫 / 浅蓝 / 米白 / 浅绿 / 深色六种，在「系统设置 → 启动与外观 → 界面主题」用 2×3 色板按钮点选，文字/胶囊 WCAG 对比度 ≥4.5:1，点一下立即生效并只保存主题）+ **第一批界面排版与字号精修**（右缘精确对齐、真实 12px 卡片净距、五档整数正文字号、统一卡片头与弹窗 32px 按钮行、禁用主按钮改清晰灰底深字、标签框与权限标签去虚高，纯皮肤不动功能）+ **修复 5 处问题**（配置单字段损坏不再丢整份设置或误清本机 WebDAV 密码、放弃修改同步恢复持久输入钩子、插件快捷键改键与开启总开关补查持久手势冲突、测试唤醒事件与正式软件隔离）+ **打包与 GitHub 正式 Release 的 exe 统一命名 `BBVoxi.exe`**（不带版本号后缀，界面右下角显示 `v1.10.3`，自动更新优先匹配 `BBVoxi.exe` 并兼容旧命名与单 exe 兜底）。详见 [版本简介](./docs/v1.10.3-版本简介.md)｜[发布说明](./docs/RELEASE_v1.10.3.md)｜[实现报告](./docs/护眼主题与排版皮肤及稳定性优化实现报告-v1.10.3.md)。
 
 ---
 
@@ -76,12 +77,13 @@ BBVoxi 是一个 Windows 桌面语音输入工具：**按住快捷键说话，�
 - **记账口径**：音频按实际提交给服务商的 16kHz 单声道样本数 ÷ 16 计（不含连接与等待时间）；测试识别计入；按 Esc 取消计入已提交时长与费用但不算成功/失败；空结果算识别失败；提交音频前失败（凭据/麦克风/连接，0 毫秒）不增加使用时长、但失败条数仍计入「累计识别条数」。
 
 ### 界面
-- 六个顶部横向页签（v1.10.0 顺序）：**语音服务 / 识别选项 / 设备互联 / 性能统计 / 插件管理 / 系统设置**；每页按功能拆成带标题的独立卡片（3 / 3 / 2 / 4 / 2 / 3 张），卡片标题为 15px 真粗体 + 一行灰色短说明，卡片之间留 12px 呼吸空间。原「悬浮条」页已并入「系统设置」页的「录音悬浮条」卡片；「插件管理」页（在性能统计与系统设置之间，系统设置仍固定最右）提供列表、启用授权、详情（通用插件语音输入设置）、安装/卸载等。
-- **清爽紫调**：全界面统一为一个主紫（浅色 `#5B21B6` / 深色 `#7A50EE`）+ 中性灰 + 状态色；品牌名、卡片标题、行标题、选中页签、主按钮、状态胶囊全部使用真粗体（Segoe UI Bold + 微软雅黑粗体，缺字体自动回退）；v1.9.1 已删除顶部栏统计胶囊（原「时长 ｜ 条数 ｜ 识别」），右上角只保留状态胶囊。
+- 六个顶部横向页签（v1.10.0 顺序）：**语音服务 / 识别选项 / 设备互联 / 性能统计 / 插件管理 / 系统设置**；每页按功能拆成带标题的独立卡片（3 / 3 / 2 / 4 / 2 / 3 张），v1.10.3 起所有卡片头统一走同一组件（15px 真粗体标题 + 12px 短说明，历史记录不再多单独小标题/徽章），卡片之间真实净间距统一 **12px**。原「悬浮条」页已并入「系统设置」页的「录音悬浮条」卡片；「插件管理」页（在性能统计与系统设置之间，系统设置仍固定最右）提供列表、启用授权、详情（通用插件语音输入设置）、安装/卸载等。
+- **默认清爽紫调与多主题色板**：默认经典浅紫主色 `#5B21B6`（深紫 `#7A50EE`）+ 中性灰 + 状态色保持不变；品牌名（20px）、卡片标题（15px）、行标题、选中页签、主按钮、状态胶囊使用真粗体（Segoe UI Bold + 微软雅黑粗体，缺字体自动回退）；v1.9.1 已删除顶部栏统计胶囊（原「时长 ｜ 条数 ｜ 识别」），右上角只保留状态胶囊。
+- **五档整数正文字号与第一批对齐（v1.10.3）**：品牌 20 / 弹窗标题 19 / 卡片标题 15 / 正文·按钮·输入 13 / 辅助说明 12（配对码 26 特殊保留，淘汰 11.5/12.5）；表单标签列统一 76px、控件列按真实标签宽铺满对齐，卡片按钮组与底部「保存」右缘精确贴齐内容区右沿，分隔线上下净距 8px（紧凑 4px），三选一（小中大、双击速度）每段等宽 104px 完整显示原文；全部 10 处弹窗底部按钮统一高 32px 右对齐；禁用主按钮为不透明灰底深字（不被半透明淡化）；热词标签框（标签 12px）与插件权限小标签修正虚高；「取最近 N 条」改全宽数字框；插件安装弹窗在清单无效时禁用「安装」。
 - 说明文字精简为一句短话，完整解释在鼠标悬停提示里；主内容区显示 6px 细圆角淡紫滚动条（平时淡显、悬停加深）。
-- 默认窗口宽度 **640**（最小 520，可自由拉伸）；深色主题下 Windows 原生标题栏同步变深（Win10 20H1+ / Win11）。
+- 默认窗口宽度 **640**（最小 520，可自由拉伸）；深色主题下 Windows 原生标题栏同步变深（Win10 20H1+ / Win11）；所有浅色主题标题栏保持白色。
 - WebDAV 卡片里「图片上限」与「拉取间隔」为**同一行等宽对称控件**：左侧下拉框、右侧全宽数字输入框（同底色/描边/高度，左对齐，点击输入或左右拖动微调），两段说明合并为一行紧凑提示；操作按钮分两行**等宽铺满内容框**（左右贴齐内容区边线，v1.9.2 起）：第一行「测试连接 / 立即同步」，第二行「立即备份 / 恢复备份 / 保存配置」，并显示云端备份范围/敏感提示与最近一次备份/读取结果。
-- 支持**跟随系统 / 浅色 / 深色**三种主题，切换立即生效并保存。
+- 支持**跟随系统 / 浅紫（原浅色，配置值仍为 `light`）/ 浅蓝（雾蓝护眼 `#E0ECF6`/`#2F6B99`）/ 米白（燕麦暖纸 `#ECE5D7`/`#7D5430`）/ 浅绿（豆沙薄雾 `#E0EEE5`/`#2C7652`）/ 深色**六种主题（配置值 `light_blue` / `beige` / `light_green`），在「系统设置 → 启动与外观 → 界面主题」以 2×3 色板按钮选择（带主题色点预览，点一下立即生效并只保存主题）；三款新浅色文字/胶囊/按钮 WCAG 对比度 ≥4.5:1、卡片阴影随正文色不带紫影。**降级提醒**：若退回 1.10.2 或更早版本，请先把新主题切回「浅紫」或「深色」（旧版不认识新主题枚举值会走旧配置抢救）。
 - 顶部右侧只保留状态胶囊（就绪 / 未保存 / 录音中 / 识别中 / 插件处理中 / 出错了等）；插件语音输入识别完成后等待选定插件处理时显示通用「插件处理中」（不写死「翻译中」）；改动未保存时变黄色「未保存」，关闭窗口或托盘退出前会提醒。原「时长 / 条数 / 识别」统计胶囊已于 v1.9.1 删除，累计数据并入「性能统计」页。
 - 左键单击托盘图标直接打开设置窗，右键弹托盘菜单（打开设置 / 开始或停止录音 / 锁定或解锁悬浮条 / 退出）。
 - **界面展示文字可选中复制（v1.10.2 起）**：性能统计页四张卡片（标题与说明、汇总 4 格与识别性能 6 格、模型表格表头与每行服务商/模型/使用时长/预估费用、麦克风状态、失败详情）、设备互联页（两列键值信息行与已配对设备卡片）、插件权限小标签、右上角状态胶囊、快捷键键帽、提示音音量百分比等原手绘文字全部可拖选、双击选词、`Ctrl+C` 复制；鼠标悬停提示（截断看全文、精确秒数、权限代码等）照常工作。被省略号截断的文字复制到的是屏幕上显示的那一段，完整内容可悬停查看（历史记录仍可用行尾「复制」按钮拿全文）；按钮、页签、开关、分段选择等控件文字仍属于控件本身，输入框内文字原本即可选中复制。
@@ -109,13 +111,14 @@ BBVoxi 是一个 Windows 桌面语音输入工具：**按住快捷键说话，�
 - 设置窗底部「检查更新」：查询 GitHub 最新发布 → 确认 → 下载 → 校验 SHA-256 → 备份旧版本 → 替换自身 → 重启。
 - 优先使用系统代理，失败可手动下载；下载/安装/重启期间不允许托盘退出，避免程序文件停在半成品状态。
 - 更新前旧版本备份采用临时文件完整写入后改名；新版本正常启动后自动清理备份。
-- 手动发布：改 `Cargo.toml` 版本号（同时更新 `Cargo.lock`）→ `cargo test --locked` / `cargo clippy --all-targets --locked -- -D warnings` → `cargo build --release --locked` → 将 `target\release\bbvoxi.exe` 复制为 `dist\BBVoxi-<版本>.exe` → 推送版本 Tag `1.10.2`（不带 v）触发工作流自动构建并创建 / 更新 GitHub Release。
+- 更新资产匹配（v1.10.3 起）：发布与打包的 exe 统一固定命名为 **`BBVoxi.exe`**（不带版本号后缀；版本号只显示在软件界面里）。`parse_release` 依次优先匹配 `BBVoxi.exe` → 旧命名 `BBVoxi-<版本>.exe` → 单 exe 兜底；1.10.2 及更早客户端靠原有单 exe 兜底可直接升级到本版的 `BBVoxi.exe`。
+- 手动发布：改 `Cargo.toml` 版本号（同时更新 `Cargo.lock`）→ `cargo test --locked` / `cargo clippy --all-targets --locked -- -D warnings` → `cargo build --release --locked` → 将 `target\release\bbvoxi.exe` 复制为 `dist\BBVoxi.exe` → 推送版本 Tag `1.10.3`（不带 v）触发 `release-windows.yml` 在云端自动构建并创建 / 更新 GitHub Release 并上传 `BBVoxi.exe`。
 
 ---
 
 ## 快速开始
 
-1. 从 GitHub Releases 下载 `BBVoxi-1.10.2.exe`，放到可写目录（不要放在只读的 `Program Files` 下，否则更新/配置备份可能失败）后双击运行；托盘出现图标，首次运行会弹出设置窗。
+1. 从 GitHub Releases 下载 **`BBVoxi.exe`**（自 v1.10.3 起附件固定叫这个名字，看 Release 标题 `BBVoxi 1.10.3` 确认版本；版本号只写在软件界面里），放到可写目录（不要放在只读的 `Program Files` 下，否则更新/配置备份可能失败）后双击运行；托盘出现图标，首次运行会弹出设置窗，右下角应显示 `v1.10.3`。手动替换旧版前请先从托盘右键退出旧版（否则单实例机制只会唤醒旧窗口）。
 2. 打开「语音服务」页，选择服务商并填写凭据：千问/豆包填对应 API Key；混元 (腾讯云) 实时接口填 AppID、SecretID、SecretKey（旧 TokenHub API Key 不能用于实时接口）。豆包可在「识别选项」页的「延迟档位」选择 low / medium / high（默认 high）。
 3. 点「测试识别（5 秒）」并说话，确认结果只显示在设置窗底部状态行（不会向外打字）。
 4. 在「识别选项 / 系统设置」按习惯调整开关、快捷键、麦克风、提示音、主题和悬浮条显示（悬浮条设置在「系统设置」页「录音悬浮条」卡片），点右下角「保存」。
@@ -168,7 +171,7 @@ BBVoxi 将数据保存在当前用户的 `%APPDATA%\BBVoxi\` 目录，配置备�
 | 插件语音快捷键 | `Win + Alt`（默认启用） | 在「插件管理 → 已安装插件 → 详情 → 插件语音输入」开启/修改/恢复默认；只调用当前选定的单个文本处理插件；与普通语音快捷键及系统保留组合冲突时拒绝保存并保留原设置；无法可靠检测全部系统级冲突（界面如实说明） |
 | 取消录音 | `Esc` | 在录音中或等待最终结果阶段拦截并取消；平时 Esc 正常传给前台程序 |
 | 悬浮条 | 显示，中号，未锁定 | 可调小 / 中 / 大，可拖动，可锁定为点击穿透 |
-| 主题 | 跟随系统 | 可切换浅色 / 深色 |
+| 主题 | 跟随系统 | 六种：跟随系统 / 浅紫 / 浅蓝（护眼）/ 米白（护眼）/ 浅绿（护眼）/ 深色；在「系统设置 → 启动与外观 → 界面主题」以 2×3 色板选择，切换立即生效并只保存主题（配置版本仍 3） |
 | 实时输入 / 保留结果到剪贴板 | 默认开启 | 均在「识别选项」页上半部分可调；千问 `message` 模型的实时输入映射 `intermediate_result_enabled` |
 | 口语顺滑 | 默认关闭 | 千问 `message` 模型映射 `disfluency_removal_enabled`，仅最终结果生效；千问 `streaming` 不支持 |
 | 千问上下文提示词 / 取最近 N 条 | 默认关闭 / 3 条（1~5） | 千问 3.1 系列（streaming / message）生效；3.0 等旧模型置灰 |
@@ -232,7 +235,7 @@ BBVoxi 将数据保存在当前用户的 `%APPDATA%\BBVoxi\` 目录，配置备�
 
 ```powershell
 cargo build --release --locked   # 产物：target\release\bbvoxi.exe
-cargo test --locked              # 单元测试：688 通过 / 14 条需真机、真实剪贴板或真实麦克风的手动用例默认忽略
+cargo test --locked              # 单元测试：704 通过 / 14 条需真机、真实剪贴板或真实麦克风的手动用例默认忽略
 cargo clippy --all-targets --locked -- -D warnings
 ```
 
@@ -253,14 +256,14 @@ cargo test --bin bbvoxi -- --ignored ai_translator --nocapture   # 宿主 + 真�
 cargo test --bin bbvoxi glass_backdrop_attaches_in_hidden_window -- --ignored --nocapture
 ```
 
-发布打包：
+发布打包（自 v1.10.3 起本地打包与正式 Release 资产统一叫 `BBVoxi.exe`，不带版本号后缀）：
 
 ```powershell
 cargo build --release --locked
-Copy-Item target\release\bbvoxi.exe dist\BBVoxi-1.10.2.exe -Force
+Copy-Item target\release\bbvoxi.exe dist\BBVoxi.exe -Force
 ```
 
-同时在 GitHub 同步 Release：标题 `BBVoxi 1.10.2`，上传 `dist\BBVoxi-1.10.2.exe`（自动更新会精确匹配 `BBVoxi-<版本>.exe`；插件分发压缩包 `dist\bbvoxi-ai-translator-1.0.1.zip` 与 v1.10.1 相同，可按需一并附上）。Tag 使用 `1.10.2`（不带 v：推送后会触发 `.github/workflows/release-windows.yml` 在 Windows runner 上自动构建并创建 / 更新 Release；用 `v1.10.2` 不会触发该工作流，需手动建 Release，两种 Tag 自动更新都认）。发布说明与版本简介可直接使用 `docs/RELEASE_v1.10.2.md`、`docs/v1.10.2-版本简介.md`，GitHub 发布正文可用 `docs/GITHUB发布文案-v1.10.2.md` / `docs/GITHUB_RELEASE_v1.10.2_EN.md`。AI 翻译插件产物另放 `dist\plugins\bbvoxi-ai-translator\`，主程序自动更新只匹配主 exe。提交说明规范：第一行只写版本号（如 `1.10.2`），详细说明放正文，详见 `docs/版本历史.md` §4。
+同时在 GitHub 同步 Release：标题 `BBVoxi 1.10.3`，Tag 使用 `1.10.3`（不带 v：推送后会触发 `.github/workflows/release-windows.yml` 在 Windows runner 上用 Rust 1.92.0 自动构建、把附件复制为 `dist/BBVoxi.exe` 并创建 / 更新 Release；用 `v1.10.3` 不会触发该工作流）。正式 Release 的主 exe 附件名固定为 **`BBVoxi.exe`**：自动更新 `parse_release` 依次精确匹配 `BBVoxi.exe`（忽略大小写）→ 旧命名 `BBVoxi-<版本>.exe` → 单 exe 兜底，因此 1.10.2 老客户端也能直接自动升级到本版。发布说明与版本简介可直接使用 `docs/RELEASE_v1.10.3.md`、`docs/v1.10.3-版本简介.md`，GitHub 发布正文可用 `docs/GITHUB发布文案-v1.10.3.md` / `docs/GITHUB_RELEASE_v1.10.3_EN.md`。AI 翻译插件产物（仍 1.0.1）另放 `dist\plugins\bbvoxi-ai-translator\`，分发包 `dist\bbvoxi-ai-translator-1.0.1.zip` 可按需附在 Release 上（`.zip` 不影响主程序挑 `.exe`），主程序自动更新只匹配主 exe。提交说明规范：第一行只写版本号（如 `1.10.3`），详细说明放正文，详见 `docs/版本历史.md` §4；`main`、Tag `1.10.3` 与 GitHub Release `1.10.3` 同步指向同一提交。
 
 ---
 
@@ -268,7 +271,7 @@ Copy-Item target\release\bbvoxi.exe dist\BBVoxi-1.10.2.exe -Force
 
 ```
 src/            程序源码（含 v1.8.1 新增 webdav/ 子模块、v1.8.2 新增 clipboard_watcher.rs、v1.9.0 新增 perf.rs）
-  main.rs       入口、托盘、窗口生命周期、悬浮条视口调度；v1.9.2 新增系统字体只读文件映射（map_font_file/load_font_data）、托盘/唤醒事件驱动重绘与按需调度（TRAY_MENU_EVENTS/TRAY_OPEN_REQUESTED/wake_pending/schedule_repaint）；v1.10.1 新增 apply_persistent_from_config（启动解析校验持久输入配置、非法/冲突回退默认「双击 Ctrl」）
+  main.rs       入口、托盘、窗口生命周期、悬浮条视口调度；v1.9.2 新增系统字体只读文件映射（map_font_file/load_font_data）、托盘/唤醒事件驱动重绘与按需调度（TRAY_MENU_EVENTS/TRAY_OPEN_REQUESTED/wake_pending/schedule_repaint）；v1.10.1 新增 apply_persistent_from_config（启动解析校验持久输入配置、非法/冲突回退默认「双击 Ctrl」）；v1.10.3 新增 wake_event_name（#[cfg(test)] 测试唤醒事件用 BBVoxi_ShowSettings_TestOnly 与正式版 BBVoxi_ShowSettings 隔离）
   overlay.rs    悬浮录音条与音符竖条绘制、毛玻璃/透明/拖动/位置；v1.9.2 收尾帧与拖动结束用 request_repaint_of(ROOT) 唤醒主窗口注销视口/落盘位置
   session.rs    会话编排、推流、收尾交付、历史/性能统计记账；v1.10.1 新增 Cmd::StartPersistent / SessionKind::Persistent 与持久模式最长 10 分钟自动结束提示
   audio.rs      麦克风采集与 16kHz 重采样、实时音量、空闲探测与麦克风状态诊断
@@ -281,14 +284,14 @@ src/            程序源码（含 v1.8.1 新增 webdav/ 子模块、v1.8.2 新�
   clipboard_watcher.rs  v1.8.2 新增：P2P / WebDAV 共用的 Windows 剪贴板监听线程（隐藏消息窗口 + WM_CLIPBOARDUPDATE）
   clipboard_sync/ 设备互联：官方 libximep2p 封装、剪贴板监听包装、配对与后台服务；shared_echo.rs 为 P2P/WebDAV 共享回声表
   webdav/       v1.8.1 新增：XIME 官方插件兼容的 WebDAV 云端剪贴板同步（协议/客户端/引擎/图片剪贴板/DPAPI 密码/监听包装/状态/模拟服务器与测试）；v1.9.2 扩展云端完整备份/恢复（协议 bbvoxi/backup.json、客户端 upload_backup/download_backup、服务 backup_to_cloud/download_cloud_backup 与 pending_restore、快照 CloudOp/WebdavCloudResult）
-  tag_input.rs  标签输入组件（个人词典 / 敏感词）
-  config.rs     配置模型、迁移、读写（含 WebdavConfig 与 DPAPI 密文、服务商展示名「混元 (腾讯云) / 混元 Hunyuan」；v1.10.0 新增 plugin_voice；v1.10.1 新增 PersistentInputConfig 与 DoubleTapSpeed 三档双击速度）
+  tag_input.rs  标签输入组件（个人词典 / 敏感词；v1.10.3 标签字体 12px、内边距 (8,4)，局部临时设置并恢复 interact_size.y 消除空框虚高）
+  config.rs     配置模型、迁移、读写（含 WebdavConfig 与 DPAPI 密文、服务商展示名「混元 (腾讯云) / 混元 Hunyuan」；v1.10.0 新增 plugin_voice；v1.10.1 新增 PersistentInputConfig 与 DoubleTapSpeed 三档双击速度；v1.10.3 ThemeMode 新增 light_blue/beige/light_green 三款护眼浅色（版本仍 3、light 仍浅紫），salvage_local_config 逐 JSON 叶子试装抢救替代旧 salvage_keys，单字段损坏不再丢其余设置或误清本机 password_enc）
   history.rs    识别历史（v1.9.2 新增 replace_all 整份恢复并写盘失败回滚）
   backup.rs     配置导入导出；v1.9.2 新增云端完整备份格式 bbvoxi-full-backup（build_full_backup/parse_full_backup/FullBackupPreview：配置+历史+性能统计，不含 WebDAV 密码与 P2P 配对）
-  update.rs     自动更新
+  update.rs     自动更新（v1.10.3 parse_release 资产匹配改为优先 BBVoxi.exe → 兼容旧名 BBVoxi-<版本>.exe → 单 exe 兜底，配合发布资产固定命名 BBVoxi.exe）
   autostart.rs  开机自启
   sound.rs      提示音合成与播放
-  ui.rs         设置界面（清爽紫调 / 真粗体 / 卡片分组标题 / 可见滚动条 / WebDAV 两行等宽按钮（测试连接·立即同步；立即备份·恢复备份·保存配置）与图片上限·拉取间隔同行对称 / v1.9.2 云端立即备份·恢复备份确认弹窗与 apply_cloud_restore、事件驱动调度辅助（update_polling_needed/status_remaining/needs_live_refresh/needs_immediate_logic_tick）、历史列表虚拟滚动（HISTORY_ROW_H=42/ROW_GAP=5）/ 性能统计页四张卡片、日周月全部时间范围与两张卡片各自「全部清除」 / 系统设置页签 / 设备互联两列对齐与配对·已配对设备紧凑排版 / v1.10.0 插件管理页「详情」与通用「插件语音输入」卡片：启用开关、当前快捷键键帽与默认徽章、修改快捷键录制→确认→保存、恢复默认、文本处理插件下拉框、冲突校验与写盘失败回滚、录制时钩子暂停、状态胶囊「插件处理中」；v1.10.0 修订插件管理页两卡排版精修：按钮等宽分组两行、统计摘要右对齐、浅紫提示条、元信息两列键值网格、中文能力/事件/权限与绿灰权限小标签 / v1.10.1 系统设置→快捷键与设备新增「持久输入」设置区：总开关、开始/暂停手势并排两列（当前手势 + 重新录制 + 恢复跟随）、双击速度三档分段选择、录制提示与候选确认、错误提示；手势录制状态机 gesture_capture_event 支持开始双击/组合键与暂停单击修饰键含 Win / v1.10.2 修复每小时价格输入框重开显示「未设置」（perf_model_table 首帧按 price_per_hour 回填、saved_price_text、commit_perf_price 写盘失败/非法输入回退输入框旧值），新增 selectable_galley 把性能统计/设备互联/状态胶囊/键帽/插件权限标签/音量百分比等手绘文字改为可拖选复制（悬停响应只感应悬停不挡拖选），新增 4 项回归测试）
+  ui.rs         设置界面（清爽紫调 / 真粗体 / 卡片分组标题 / 可见滚动条 / WebDAV 两行等宽按钮（测试连接·立即同步；立即备份·恢复备份·保存配置）与图片上限·拉取间隔同行对称 / v1.9.2 云端立即备份·恢复备份确认弹窗与 apply_cloud_restore、事件驱动调度辅助（update_polling_needed/status_remaining/needs_live_refresh/needs_immediate_logic_tick）、历史列表虚拟滚动（HISTORY_ROW_H=42/ROW_GAP=5）/ 性能统计页四张卡片、日周月全部时间范围与两张卡片各自「全部清除」 / 系统设置页签 / 设备互联两列对齐与配对·已配对设备紧凑排版 / v1.10.0 插件管理页「详情」与通用「插件语音输入」卡片：启用开关、当前快捷键键帽与默认徽章、修改快捷键录制→确认→保存、恢复默认、文本处理插件下拉框、冲突校验与写盘失败回滚、录制时钩子暂停、状态胶囊「插件处理中」；v1.10.0 修订插件管理页两卡排版精修：按钮等宽分组两行、统计摘要右对齐、浅紫提示条、元信息两列键值网格、中文能力/事件/权限与绿灰权限小标签 / v1.10.1 系统设置→快捷键与设备新增「持久输入」设置区：总开关、开始/暂停手势并排两列（当前手势 + 重新录制 + 恢复跟随）、双击速度三档分段选择、录制提示与候选确认、错误提示；手势录制状态机 gesture_capture_event 支持开始双击/组合键与暂停单击修饰键含 Win / v1.10.2 修复每小时价格输入框重开显示「未设置」（perf_model_table 首帧按 price_per_hour 回填、saved_price_text、commit_perf_price 写盘失败/非法输入回退输入框旧值），新增 selectable_galley 把性能统计/设备互联/状态胶囊/键帽/插件权限标签/音量百分比等手绘文字改为可拖选复制（悬停响应只感应悬停不挡拖选），新增 4 项回归测试 / v1.10.3 第一批皮肤：vspace 精确净间距、push_to_end 右缘精确贴合、LABEL_W=76 表单列、三选一等宽 104px、五档整数正文字号、card_header_impl 统一卡片头、modal_footer 10 处弹窗按钮、禁用主按钮不透明灰底深字；新增浅蓝/米白/浅绿三款护眼浅色与 Palette::for_mode/for_ctx（palette_ctx_id 存 ThemeMode）及 2×3 theme_picker 色板（六主题）；修复 discard_changes 恢复持久钩子与插件快捷键/总开关持久手势冲突校验（persistent_allows_plugin））
   storage.rs    数据目录、原子写盘与坏文件 .bad 备份
   log.rs        滚动日志
   plugins/      v1.10.0 新增：通用插件系统（protocol 协议/清单 manifest/有界帧 transport/进程与 Job Object process/配置隔离 config/运行时 runtime/管理器 manager；perf_probe 与 test_support 仅测试；ai_translator_e2e 为宿主+真实插件端到端手动测试）
@@ -306,11 +309,13 @@ THIRD_PARTY_LICENSES/   内嵌第三方字体的许可证原文
 
 ## 文档索引
 
-- [v1.10.2 发布说明](./docs/RELEASE_v1.10.2.md)｜[v1.10.2 版本简介](./docs/v1.10.2-版本简介.md)｜[性能统计单价显示与界面文字可选中修复报告](./docs/性能统计单价显示与界面文字可选中修复报告-v1.10.2.md)
+- [v1.10.3 发布说明](./docs/RELEASE_v1.10.3.md)｜[v1.10.3 版本简介](./docs/v1.10.3-版本简介.md)｜[护眼主题与排版皮肤及稳定性优化实现报告](./docs/护眼主题与排版皮肤及稳定性优化实现报告-v1.10.3.md)
+- [GitHub 发布文案 v1.10.3](./docs/GITHUB发布文案-v1.10.3.md)｜[English release copy](./docs/GITHUB_RELEASE_v1.10.3_EN.md)
+- [上一版 v1.10.2 发布说明](./docs/RELEASE_v1.10.2.md)｜[v1.10.2 版本简介](./docs/v1.10.2-版本简介.md)｜[性能统计单价显示与界面文字可选中修复报告](./docs/性能统计单价显示与界面文字可选中修复报告-v1.10.2.md)
 - [GitHub 发布文案 v1.10.2](./docs/GITHUB发布文案-v1.10.2.md)｜[English release copy](./docs/GITHUB_RELEASE_v1.10.2_EN.md)
-- [上一版 v1.10.1 发布说明](./docs/RELEASE_v1.10.1.md)｜[v1.10.1 版本简介](./docs/v1.10.1-版本简介.md)｜[持久输入与单击暂停实现报告](./docs/持久输入与单击暂停实现报告-v1.10.1.md)
+- [旧版 v1.10.1 发布说明](./docs/RELEASE_v1.10.1.md)｜[v1.10.1 版本简介](./docs/v1.10.1-版本简介.md)｜[持久输入与单击暂停实现报告](./docs/持久输入与单击暂停实现报告-v1.10.1.md)
 - [GitHub 发布文案 v1.10.1](./docs/GITHUB发布文案-v1.10.1.md)｜[English release copy](./docs/GITHUB_RELEASE_v1.10.1_EN.md)
-- [上一版 v1.10.0 发布说明](./docs/RELEASE_v1.10.0.md)｜[v1.10.0 版本简介](./docs/v1.10.0-版本简介.md)｜[插件语音输入与自定义快捷键实现报告](./docs/插件语音输入与自定义快捷键实现报告.md)
+- [旧版 v1.10.0 发布说明](./docs/RELEASE_v1.10.0.md)｜[v1.10.0 版本简介](./docs/v1.10.0-版本简介.md)｜[插件语音输入与自定义快捷键实现报告](./docs/插件语音输入与自定义快捷键实现报告.md)
 - [GitHub 发布文案 v1.10.0](./docs/GITHUB发布文案-v1.10.0.md)｜[English release copy](./docs/GITHUB_RELEASE_v1.10.0_EN.md)
 - [插件系统开发文档](./docs/插件系统开发文档.md)｜[插件系统性能测试报告](./docs/插件系统性能测试报告.md)｜[插件系统开发测试报告](./docs/插件系统开发测试报告.md)（v1.10.0 通用插件系统）
 - [AI 翻译插件使用说明](./plugins/bbvoxi-ai-translator/README.md)｜[开发文档](./plugins/bbvoxi-ai-translator/docs/开发文档.md)｜[测试报告](./plugins/bbvoxi-ai-translator/docs/测试报告.md)｜[性能报告](./plugins/bbvoxi-ai-translator/docs/性能报告.md)

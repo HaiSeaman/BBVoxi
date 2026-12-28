@@ -275,8 +275,8 @@ impl DictionaryTagInput {
         let mut remove_idx = None;
         let mut input_resp: Option<egui::Response> = None;
 
-        // 标签的固定样式（原 RichText 12.5 号；× 13 号）
-        let chip_font = egui::FontId::proportional(12.5);
+        // 标签字号与辅助说明统一为整数 12，输入框上下留白收紧以贴近普通控件高度
+        let chip_font = egui::FontId::proportional(12.0);
         let delete_font = egui::FontId::proportional(13.0);
         let chip_h = 22.0;
         let chip_pad_x = 6.0;
@@ -288,11 +288,15 @@ impl DictionaryTagInput {
                 .fill(field_fill)
                 .stroke(egui::Stroke::new(1.0, border))
                 .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(8, 6))
+                .inner_margin(egui::Margin::symmetric(8, 4))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     // 容器内部可用宽度：窗口拉宽/缩窄时标签与输入框都按它重新排
                     let full_w = ui.available_width().max(40.0);
+                    // horizontal_wrapped 默认按 interact_size.y(30) 预留行高，单行标签只有 22px；
+                    // 局部压到标签高，画完立刻恢复，避免空框比输入框高出一截。
+                    let prev_interact_h = ui.spacing().interact_size.y;
+                    ui.spacing_mut().interact_size.y = chip_h;
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                         let max_text_w =
@@ -380,6 +384,7 @@ impl DictionaryTagInput {
                         );
                         input_resp = Some(resp);
                     });
+                    ui.spacing_mut().interact_size.y = prev_interact_h;
                 });
         });
 

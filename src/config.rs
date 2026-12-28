@@ -111,9 +111,10 @@ pub enum Provider {
     Tencent,
 }
 
-/// 界面主题：跟随系统的深浅色，或固定其中一种。
+/// 界面主题：跟随系统的深浅色，或固定浅紫 / 深色 / 浅蓝 / 米白 / 浅绿其中一种。
 ///
-/// 序列化成小写字符串（"system" / "light" / "dark"），配置文件里一眼能看懂。
+/// 序列化成小写字符串（"system" / "light" / "dark" / "light_blue" / "beige" / "light_green"），
+/// 老配置里的 `"light"` 仍是经典浅紫，新增值对老配置读取纯增量兼容。
 /// `Config` 整体带 `#[serde(default)]`，所以老配置文件里没有这个字段时
 /// 自动落回「跟随系统」—— 不需要版本迁移，主人升级后行为不变。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -125,6 +126,15 @@ pub enum ThemeMode {
     Light,
     #[serde(rename = "dark")]
     Dark,
+    /// 柔和浅蓝护眼浅色主题
+    #[serde(rename = "light_blue")]
+    LightBlue,
+    /// 燕麦米白暖色护眼浅色主题
+    #[serde(rename = "beige")]
+    Beige,
+    /// 鼠尾草浅绿护眼浅色主题
+    #[serde(rename = "light_green")]
+    LightGreen,
 }
 
 /// 繁体输出（豆包官方 `output_zh_variant`）。
@@ -1033,61 +1043,82 @@ fn load_from(file: &std::path::Path) -> Result<(Config, bool)> {
             if !backup_unreadable(file, &format!("解析失败：{e}")) {
                 bail!("配置文件解析失败且无法先备份原文件，为避免覆盖原配置本次不启动：{e}");
             }
-            // 抢救回来的旧腾讯引擎名也要走同一套规范化（预览名已下线）。
-            Ok((normalize_imported(salvage_keys(&text)), false))
+            // 本地 config.json 部分字段损坏：只把坏字段换回默认，其余设置全部保住。
+            Ok((salvage_local_config(&text), false))
         }
     }
 }
 
-/// 整份配置解析失败时，把三家的 API Key 抢救回来填进默认配置。
-///
-/// 为什么：解析失败常常只是某一个字段的写法不对（比如手改配置把数字写成了字符串），
-/// 其余内容都是好的。回退默认配置等于把主人的密钥全丢了 —— 他得重新去三家后台
-/// 复制密钥，而原因只是一个手滑。原文件已经另存为 `.bad`，这里只捞最要紧的三把钥匙。
-fn salvage_keys(text: &str) -> Config {
-    let mut cfg = Config::default();
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
-        return cfg;
-    };
-    let pick = |section: &str| {
-        v.get(section)
-            .and_then(|s| s.get("api_key"))
-            .and_then(|k| k.as_str())
-            .map(str::to_owned)
-    };
-    if let Some(k) = pick("qwen") {
-        cfg.qwen.api_key = k;
-    }
-    if let Some(k) = pick("doubao") {
-        cfg.doubao.api_key = k;
-    }
-    if let Some(t) = v.get("tencent") {
-        let pick = |field: &str| t.get(field).and_then(Value::as_str);
-        if let Some(s) = pick("app_id") {
-            cfg.tencent.app_id = s.to_owned();
-        }
-        if let Some(s) = pick("secret_id") {
-            cfg.tencent.secret_id = s.to_owned();
-        }
-        if let Some(s) = pick("secret_key") {
-            cfg.tencent.secret_key = s.to_owned();
-        }
-        if let Some(s) = pick("engine_model_type")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            cfg.tencent.engine_model_type = s.to_owned();
-        }
-        // 旧版 TokenHub 的 Key/模型/地址也一起保住（虽然实时接口不用，但不能丢）。
-        for (field, slot) in [
-            ("api_key", &mut cfg.tencent.api_key),
-            ("model", &mut cfg.tencent.model),
-            ("base_url", &mut cfg.tencent.base_url),
-        ] {
-            if let Some(s) = pick(field) {
-                *slot = s.to_owned();
+fn collect_json_leaves(v: &Value, path: &mut Vec<String>, out: &mut Vec<(Vec<String>, Value)>) {
+    match v {
+        Value::Object(map) if !map.is_empty() => {
+            for (k, sub) in map {
+                path.push(k.clone());
+                collect_json_leaves(sub, path, out);
+                path.pop();
             }
         }
+        Value::Object(_) => {}
+        _ => out.push((path.clone(), v.clone())),
+    }
+}
+
+fn set_json_leaf(base: &mut Value, path: &[String], val: Value) -> bool {
+    let Value::Object(map) = base else {
+        return false;
+    };
+    if path.len() == 1 {
+        map.insert(path[0].clone(), val);
+        return true;
+    }
+    let child = map
+        .entry(path[0].clone())
+        .or_insert_with(|| Value::Object(Default::default()));
+    set_json_leaf(child, &path[1..], val)
+}
+
+/// 整份配置解析失败时，按字段逐个试装到默认配置上：只有能通过 Config 反序列化的字段才保留。
+///
+/// 解析失败常常只是某一个字段写法不对，其余内容都是好的；原来只捞三把密钥，还会误走
+/// `normalize_imported` 把本机 WebDAV 密码密文也清掉。这里保留好字段、仅替换坏字段，并走与
+/// 正常本地读取一致的密码解密/规范化流程（不写回原文件，原坏文件已由 `.bad` 完整备份）。
+fn salvage_local_config(text: &str) -> Config {
+    let Ok(src) = serde_json::from_str::<Value>(text) else {
+        return Config::default();
+    };
+    let Ok(mut merged) = serde_json::to_value(Config::default()) else {
+        return Config::default();
+    };
+    let mut leaves = Vec::new();
+    collect_json_leaves(&src, &mut Vec::new(), &mut leaves);
+    let mut dropped = 0usize;
+    for (path, val) in leaves {
+        let mut next = merged.clone();
+        if set_json_leaf(&mut next, &path, val) {
+            if serde_json::from_value::<Config>(next.clone()).is_ok() {
+                merged = next;
+            } else {
+                dropped += 1;
+            }
+        }
+    }
+    let mut cfg = serde_json::from_value::<Config>(merged).unwrap_or_default();
+    if let Err(e) = cfg.webdav.unseal_password() {
+        crate::log::log(format!(
+            "已保存的 WebDAV 密码无法解密（{e}）：请在「设备互联」页重新填写密码"
+        ));
+    }
+    let _ = clamp_sound_volume(&mut cfg);
+    let _ = normalize_tencent_engine(&mut cfg);
+    let _ = normalize_qwen_options(&mut cfg);
+    let _ = cfg.webdav.normalize();
+    let _ = migrate(&mut cfg);
+    cfg.trim_text_fields();
+    cfg.persistent.normalize();
+    if dropped > 0 {
+        crate::log::log(format!(
+            "配置文件有 {dropped} 个字段写法无效，已仅将这些字段恢复默认，其余设置保持不变"
+        ));
     }
     cfg
 }
@@ -1327,6 +1358,96 @@ mod tests {
         )
         .expect("老配置文件必须能读进来");
         assert_eq!(old.theme, ThemeMode::System, "缺字段时默认跟随系统");
+    }
+
+    #[test]
+    fn theme_new_soft_modes_serialize_and_old_values_keep_names() {
+        for (mode, name) in [
+            (ThemeMode::LightBlue, "light_blue"),
+            (ThemeMode::Beige, "beige"),
+            (ThemeMode::LightGreen, "light_green"),
+        ] {
+            let s = serde_json::to_string(&mode).unwrap();
+            assert_eq!(s, format!("\"{name}\""), "新主题序列化名应简短可读");
+            let back: ThemeMode = serde_json::from_str(&s).unwrap();
+            assert_eq!(back, mode, "新主题必须能完整往返");
+            let cfg: Config = serde_json::from_str(&format!("{{\"theme\":\"{name}\"}}")).unwrap();
+            assert_eq!(cfg.theme, mode, "写进 config.json 的主题字符串必须能读回");
+        }
+        assert_eq!(
+            serde_json::from_str::<ThemeMode>("\"light\"").unwrap(),
+            ThemeMode::Light,
+            "老配置里的 light 仍映射经典浅紫"
+        );
+        assert_eq!(
+            serde_json::from_str::<ThemeMode>("\"dark\"").unwrap(),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            serde_json::from_str::<ThemeMode>("\"system\"").unwrap(),
+            ThemeMode::System
+        );
+        assert!(
+            serde_json::from_str::<ThemeMode>("\"not-a-theme\"").is_err(),
+            "乱写主题名应报错走备份恢复，不能静默冒充另一套主题"
+        );
+    }
+
+    #[test]
+    fn single_bad_field_keeps_other_local_settings_and_password() {
+        let dir = std::env::temp_dir().join(format!("bbvoxi_partial_bad_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        let mut good = Config::default();
+        good.options.hotwords = "宝可梦,高达,BBVoxi".into();
+        good.options.mic_device = "wasapi:mic-xyz".into();
+        good.theme = ThemeMode::Beige;
+        good.webdav.server_url = "https://dav.example.com/dav/".into();
+        good.webdav.username = "tester".into();
+        good.webdav.password_enc = "LOCAL_DPAPI_CIPHERTEXT".into();
+        let mut v = serde_json::to_value(&good).unwrap();
+        // 手滑把音量数字写成了字符串（整份 Config 反序列化因此失败）
+        v["options"]["sound_volume"] = Value::String("100".into());
+        std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+
+        let (loaded, first_run) = load_from(&path).expect("单字段写错也必须能正常启动");
+        assert!(!first_run, "配置文件已存在，不算首次运行");
+        assert_eq!(
+            loaded.options.hotwords, good.options.hotwords,
+            "个人词典不能被重置"
+        );
+        assert_eq!(
+            loaded.options.mic_device, good.options.mic_device,
+            "麦克风选择不能被重置"
+        );
+        assert_eq!(loaded.theme, ThemeMode::Beige, "已选主题不能被重置");
+        assert_eq!(loaded.webdav.server_url, good.webdav.server_url);
+        assert_eq!(loaded.webdav.username, good.webdav.username);
+        assert_eq!(
+            loaded.webdav.password_enc, good.webdav.password_enc,
+            "这是本机 config.json 恢复，不是导入备份，绝不能顺手清掉本机已存的密码密文"
+        );
+        assert_eq!(
+            loaded.options.sound_volume,
+            Config::default().options.sound_volume,
+            "唯一写坏的字段应回默认值"
+        );
+        assert!(
+            path.with_extension("json.bad").exists(),
+            "原坏文件仍须先另存 .bad 备份"
+        );
+
+        // 坏的是 theme 枚举值本身：theme 回默认，其它好字段照样保住
+        let mut v2 = serde_json::to_value(&good).unwrap();
+        v2["theme"] = Value::String("not-a-real-theme".into());
+        std::fs::write(&path, serde_json::to_string(&v2).unwrap()).unwrap();
+        let (loaded2, _) = load_from(&path).expect("枚举值坏也能启动");
+        assert_eq!(loaded2.theme, ThemeMode::System);
+        assert_eq!(loaded2.options.hotwords, good.options.hotwords);
+        assert_eq!(loaded2.webdav.password_enc, good.webdav.password_enc);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// 默认快捷键必须是「Ctrl + Win」，而且必须真的能解析出来 ——

@@ -923,6 +923,16 @@ static PERSISTENT_START: AtomicU32 = AtomicU32::new(1); // double:ctrl
 static PERSISTENT_STOP: AtomicU32 = AtomicU32::new(0); // 0 = 跟随开始键
 static PERSISTENT_WINDOW_MS: AtomicU32 = AtomicU32::new(450);
 
+#[cfg(test)]
+pub(crate) static PERSISTENT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn persistent_snapshot_for_tests() -> (bool, String) {
+    let on = PERSISTENT_ENABLED.load(Ordering::Relaxed);
+    let start = decode_gesture(PERSISTENT_START.load(Ordering::Relaxed));
+    (on, start.map(|g| g.to_config()).unwrap_or_default())
+}
+
 /// 录制手势时钩子发给界面的原始按键事件（带时间戳与先后顺序，Win 被吞也能收到）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureKey {

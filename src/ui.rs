@@ -3,7 +3,7 @@
 //! 设计基调「统一清爽紫调」：全界面只留一个主紫（浅色 #5B21B6）+ 中性灰 + 状态色
 //! （成功/警告/危险），彩色只留在 Logo 与悬浮条；标题/行标题/选中页签/主按钮用真粗体
 //! （微软雅黑粗体 + Segoe UI Bold，见 `BOLD_FAMILY`），不再用只会改颜色的 `.strong()`。
-//! 顶部品牌栏 + 五页签分区 + 卡片行布局 + 底部固定操作条；所有颜色来自
+//! 顶部品牌栏 + 六页签分区 + 卡片行布局 + 底部固定操作条；所有颜色来自
 //! `Palette`，支持「跟随系统 / 浅色 / 深色」三选一（见 `ThemeMode`）。
 
 use crate::audio;
@@ -62,42 +62,99 @@ struct Palette {
     danger: Color32,
 }
 
+fn palette_ctx_id() -> egui::Id {
+    egui::Id::new("bbvoxi_theme_palette_mode")
+}
+
 impl Palette {
     fn of(dark: bool) -> Self {
-        if dark {
-            // 深色主题：中性深灰紫底 + 同一紫色系的亮紫强调（不再有蓝紫/青绿/珊瑚杂色）
-            Self {
-                bg: Color32::from_rgb(0x11, 0x10, 0x18),
-                card: Color32::from_rgb(0x19, 0x18, 0x22),
-                field: Color32::from_rgb(0x23, 0x21, 0x32),
-                border: Color32::from_rgb(0x35, 0x32, 0x47),
-                text: Color32::from_rgb(0xF4, 0xF2, 0xFA),
-                muted: Color32::from_rgb(0xA9, 0xA5, 0xBF),
-                // 亮紫：深色底上当强调文字/焦点，与主紫同色相
-                accent: Color32::from_rgb(0xA7, 0x8B, 0xFA),
-                // 深紫：主按钮 / 开启态开关轨道（白字在上面对比度约 5:1）
-                primary: Color32::from_rgb(0x7A, 0x50, 0xEE),
-                ok: Color32::from_rgb(0x4F, 0xE3, 0xA1),
-                warn: Color32::from_rgb(0xFF, 0xC9, 0x78),
-                danger: Color32::from_rgb(0xFF, 0x8A, 0x94),
-            }
+        Self::for_mode(if dark {
+            ThemeMode::Dark
         } else {
-            // 浅色主题：浅灰紫底 + 干净白卡片 + 统一主紫 #5B21B6（选中态/主按钮/开关同一个紫）
-            Self {
+            ThemeMode::Light
+        })
+    }
+
+    /// 从上下文取出当前主题对应的整套色板；跟随系统按当前明暗模式走浅紫/深紫。
+    fn for_ctx(ctx: &egui::Context, dark: bool) -> Self {
+        let stored = ctx.data(|d| d.get_temp::<ThemeMode>(palette_ctx_id()));
+        match stored {
+            Some(ThemeMode::System) | None => Self::of(dark),
+            Some(mode) => Self::for_mode(mode),
+        }
+    }
+
+    fn for_mode(mode: ThemeMode) -> Self {
+        match mode {
+            // 经典浅紫（跟随系统在浅色模式下也用这套）
+            ThemeMode::System | ThemeMode::Light => Self {
                 bg: Color32::from_rgb(0xF6, 0xF5, 0xFB),
                 card: Color32::WHITE,
                 field: Color32::from_rgb(0xF3, 0xF1, 0xFA),
-                border: Color32::from_rgb(0xE8, 0xE4, 0xF3),
+                border: Color32::from_rgb(0xD8, 0xD2, 0xEA),
                 text: Color32::from_rgb(0x1B, 0x18, 0x30),
                 muted: Color32::from_rgb(0x6A, 0x66, 0x82),
                 accent: Color32::from_rgb(0x5B, 0x21, 0xB6),
                 primary: Color32::from_rgb(0x5B, 0x21, 0xB6),
-                // 浅色主题的状态色**必须足够深**：它们既要印在白卡片上，还要印在
-                // 「自己 × 12% 透明度」的胶囊底上（WCAG 正文 ≥ 4.5:1）。
                 ok: Color32::from_rgb(0x08, 0x6B, 0x3F),
                 warn: Color32::from_rgb(0x83, 0x51, 0x00),
                 danger: Color32::from_rgb(0xAC, 0x26, 0x43),
-            }
+            },
+            ThemeMode::Dark => Self {
+                bg: Color32::from_rgb(0x11, 0x10, 0x18),
+                card: Color32::from_rgb(0x19, 0x18, 0x22),
+                field: Color32::from_rgb(0x23, 0x21, 0x32),
+                border: Color32::from_rgb(0x45, 0x3F, 0x5C),
+                text: Color32::from_rgb(0xF4, 0xF2, 0xFA),
+                muted: Color32::from_rgb(0xA9, 0xA5, 0xBF),
+                accent: Color32::from_rgb(0xA7, 0x8B, 0xFA),
+                primary: Color32::from_rgb(0x7A, 0x50, 0xEE),
+                ok: Color32::from_rgb(0x4F, 0xE3, 0xA1),
+                warn: Color32::from_rgb(0xFF, 0xC9, 0x78),
+                danger: Color32::from_rgb(0xFF, 0x8A, 0x94),
+            },
+            // 雾蓝护眼浅色：远峰蓝灰思路（参考 #EDF3F8 / #192736），按钮用沉稳湖蓝
+            ThemeMode::LightBlue => Self {
+                bg: Color32::from_rgb(0xE0, 0xEC, 0xF6),
+                card: Color32::from_rgb(0xF3, 0xF8, 0xFC),
+                field: Color32::from_rgb(0xE7, 0xF0, 0xF8),
+                border: Color32::from_rgb(0xBD, 0xD2, 0xE3),
+                text: Color32::from_rgb(0x19, 0x2B, 0x3B),
+                muted: Color32::from_rgb(0x4D, 0x64, 0x76),
+                accent: Color32::from_rgb(0x24, 0x5E, 0x87),
+                primary: Color32::from_rgb(0x2F, 0x6B, 0x99),
+                ok: Color32::from_rgb(0x1E, 0x6B, 0x47),
+                warn: Color32::from_rgb(0x7A, 0x50, 0x00),
+                danger: Color32::from_rgb(0xA9, 0x1D, 0x36),
+            },
+            // 燕麦米白暖色：参考羊皮纸 #F6F1E5 / #2E261D，配低饱和咖啡棕主色
+            ThemeMode::Beige => Self {
+                bg: Color32::from_rgb(0xEC, 0xE5, 0xD7),
+                card: Color32::from_rgb(0xFA, 0xF6, 0xEE),
+                field: Color32::from_rgb(0xF2, 0xEC, 0xE1),
+                border: Color32::from_rgb(0xD8, 0xCC, 0xB8),
+                text: Color32::from_rgb(0x2E, 0x26, 0x1D),
+                muted: Color32::from_rgb(0x6A, 0x5E, 0x50),
+                accent: Color32::from_rgb(0x74, 0x4A, 0x26),
+                primary: Color32::from_rgb(0x7D, 0x54, 0x30),
+                ok: Color32::from_rgb(0x2C, 0x5B, 0x39),
+                warn: Color32::from_rgb(0x7A, 0x4F, 0x00),
+                danger: Color32::from_rgb(0x9E, 0x26, 0x20),
+            },
+            // 鼠尾草浅绿护眼：柔豆沙绿思路（参考 #EAF3EC / #1B3323），不采用刺眼的纯绿豆沙
+            ThemeMode::LightGreen => Self {
+                bg: Color32::from_rgb(0xE0, 0xEE, 0xE5),
+                card: Color32::from_rgb(0xF3, 0xF9, 0xF5),
+                field: Color32::from_rgb(0xE7, 0xF2, 0xEB),
+                border: Color32::from_rgb(0xBF, 0xD6, 0xC9),
+                text: Color32::from_rgb(0x1B, 0x33, 0x23),
+                muted: Color32::from_rgb(0x4E, 0x68, 0x59),
+                accent: Color32::from_rgb(0x23, 0x66, 0x48),
+                primary: Color32::from_rgb(0x2C, 0x76, 0x52),
+                ok: Color32::from_rgb(0x1C, 0x6A, 0x44),
+                warn: Color32::from_rgb(0x78, 0x54, 0x00),
+                danger: Color32::from_rgb(0xB0, 0x23, 0x3D),
+            },
         }
     }
 }
@@ -225,14 +282,12 @@ pub fn setup_style(ctx: &egui::Context) {
         ] {
             w.corner_radius = CornerRadius::same(8);
         }
-        // 字号收敛到语义档位（旧代码有 47 处硬编码的 11/11.5/12/13/13.5/14/15/21，
-        // 想整体调一次字号得逐处改，还必然改漏几处）。四档 + 等宽：
-        // Heading 标题与弹窗（真粗体）/ Body 正文与选项 / Button 按钮 / Small 辅助说明。
+        // 字号统一用整数档位：弹窗标题 19 粗体 / 正文与按钮 13 / 辅助说明 12。
         style.text_styles = [
             (egui::TextStyle::Heading, bold_font(19.0)),
             (egui::TextStyle::Body, egui::FontId::proportional(13.0)),
             (egui::TextStyle::Button, egui::FontId::proportional(13.0)),
-            (egui::TextStyle::Small, egui::FontId::proportional(11.5)),
+            (egui::TextStyle::Small, egui::FontId::proportional(12.0)),
             (egui::TextStyle::Monospace, egui::FontId::monospace(13.0)),
         ]
         .into();
@@ -512,14 +567,15 @@ enum PerfClearKind {
     Performance,
 }
 
-/// 把配置里的主题选择灌进 egui（跟随系统 / 浅色 / 深色）。
-///
-/// `Palette` 每帧按 `visuals().dark_mode` 取色，所以这一句生效后
-/// 下一帧整套配色（含对比度校验过的所有文字色）自动跟上。
+/// 把配置里的主题选择灌进 egui：记下具体主题模式供 `Palette::for_ctx` 取整套色板，
+/// 同时告诉 egui 用浅色还是深色视觉（三款护眼主题都属于浅色模式，深色标题栏逻辑也据此工作）。
 pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
+    ctx.data_mut(|d| d.insert_temp(palette_ctx_id(), mode));
     let pref = match mode {
         ThemeMode::System => egui::ThemePreference::System,
-        ThemeMode::Light => egui::ThemePreference::Light,
+        ThemeMode::Light | ThemeMode::LightBlue | ThemeMode::Beige | ThemeMode::LightGreen => {
+            egui::ThemePreference::Light
+        }
         ThemeMode::Dark => egui::ThemePreference::Dark,
     };
     ctx.set_theme(pref);
@@ -1150,7 +1206,7 @@ impl SettingsApp {
         if self.tab == Tab::Perf {
             self.sync_perf_price_inputs();
         }
-        let p = Palette::of(ui.visuals().dark_mode);
+        let p = Palette::for_ctx(ui.ctx(), ui.visuals().dark_mode);
         apply_widget_style(ui, &p);
 
         // 输入框这帧不显示或被禁用时，不能把输入法的组字状态留到下一次保存：
@@ -1202,12 +1258,11 @@ impl SettingsApp {
                     .inner_margin(Margin::symmetric(16, 12)),
             )
             .show(ui, |ui| {
-                ui.add_space(1.0);
                 self.header(ui, &p);
-                ui.add_space(6.0);
+                vspace(ui, 8.0);
                 // 页签常驻滚动区外：切页永远一步可达
                 self.tabs_bar(ui, &p);
-                ui.add_space(6.0);
+                vspace(ui, 12.0);
 
                 // 页签以下采用「底部固定 + 中间弹性滚动」：
                 // `bottom_up` 从窗口底向上排，先放操作栏/状态行/分隔线，
@@ -1302,12 +1357,12 @@ impl SettingsApp {
                 ui.set_max_width(brand_max);
                 // 两行贴紧一点，品牌更像一个整体，也给页签栏腾出高度
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(RichText::new("BBVoxi").font(bold_font(22.0)).color(p.text));
+                ui.label(RichText::new("BBVoxi").font(bold_font(20.0)).color(p.text));
                 // 只保留「按住 xxx 说话」：依然截断不换行，快捷键很长时也不会把品牌栏撑高
                 ui.add(
                     egui::Label::new(
                         RichText::new(format!("按住 {hotkey_text} 说话"))
-                            .size(12.5)
+                            .size(12.0)
                             .color(p.muted),
                     )
                     .truncate(),
@@ -1325,9 +1380,8 @@ impl SettingsApp {
 
     // —— 页签栏 ——
 
-    /// 五个页签做成一条「导航轨」：底轨是浅凹槽，选中项浮起成白卡片 + 字色 accent，
+    /// 六个页签做成一条「导航轨」：底轨是浅凹槽，选中项浮起成白卡片 + 字色 accent，
     /// 底下压一小段 accent 线；未选中项无底色，悬停才出现很淡的 accent 底。
-    /// 比原来"四个大按钮平铺"安静得多，也不会和卡片的操作按钮抢视线。
     fn tabs_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let mut tab = self.tab;
         egui::Frame::new()
@@ -1407,7 +1461,7 @@ impl SettingsApp {
         self.tab = tab;
     }
 
-    // —— 五个页签的内容 ——
+    // —— 六个页签的内容 ——
 
     /// 语音服务页：三张独立卡片——「语音服务」「个人词典」「历史记录」。
     /// 词典放这页而不是「识别选项」：它是"教当前服务商认词"——三家实时接口都生效。
@@ -1429,9 +1483,9 @@ impl SettingsApp {
             // 否则切服务商时 egui 会把上一套的焦点/光标状态带到下一套字段上。
             ui.push_id(self.edit.provider.label(), |ui| self.credentials(ui, p));
         });
-        ui.add_space(CARD_GAP);
+        vspace(ui, CARD_GAP);
         card(p, ui, |ui, p| self.hotwords_section(ui, p));
-        ui.add_space(CARD_GAP);
+        vspace(ui, CARD_GAP);
         card(p, ui, |ui, p| self.history_section(ui, p));
     }
 
@@ -1504,7 +1558,7 @@ impl SettingsApp {
                 true,
             );
         });
-        ui.add_space(CARD_GAP);
+        vspace(ui, CARD_GAP);
         card(p, ui, |ui, p| {
             let title = match self.edit.provider {
                 Provider::Qwen => "千问专属设置",
@@ -1514,7 +1568,7 @@ impl SettingsApp {
             card_header(ui, p, title, "只影响当前选中的服务商");
             self.provider_specific_options(ui, p);
         });
-        ui.add_space(CARD_GAP);
+        vspace(ui, CARD_GAP);
         card(p, ui, |ui, p| {
             card_header(
                 ui,
@@ -1523,8 +1577,9 @@ impl SettingsApp {
                 "导出 / 导入全部设置（含明文 API Key，请勿外传；不含 WebDAV 密码与历史记录）",
             );
             ui.horizontal(|ui| {
-                // 按钮组贴右：右边缘和其它输入框/内容框一致，对齐卡片内容区右边
-                push_to_end(ui, 88.0 * 2.0);
+                // 传整组宽度（两颗按钮 + 中间一格 item_spacing），右缘贴齐卡片内容区右边
+                let group_w = 88.0 * 2.0 + ui.spacing().item_spacing.x;
+                push_to_end(ui, group_w);
                 if secondary_button(ui, p, "导出配置", 88.0, FORM_CTRL_H).clicked() {
                     self.export_config();
                 }
@@ -1664,8 +1719,8 @@ impl SettingsApp {
                 small(format!("备份文件：{}（内含明文 API Key，请勿外传）", preview.path.display()))
                     .color(p.warn),
             );
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
+            vspace(ui, 12.0);
+            modal_footer(ui, 72.0 + 8.0 + 112.0, |ui| {
                 if ghost_button(ui, p, "取消").clicked() {
                     choice = Some(Choice::Cancel);
                 }
@@ -1828,8 +1883,8 @@ impl SettingsApp {
                     )
                     .color(p.muted),
                 );
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
+                vspace(ui, 12.0);
+                modal_footer(ui, 72.0 + 8.0 + 112.0, |ui| {
                     if ghost_button(ui, p, "取消").clicked() {
                         choice = Some(Choice::Cancel);
                     }
@@ -2048,16 +2103,19 @@ impl SettingsApp {
             .options
             .qwen_history_context_count
             .clamp(QWEN_CONTEXT_RECENT_MIN, QWEN_CONTEXT_RECENT_MAX);
-        form_row(ui, "取最近 N 条", p, |ui, _w| {
+        form_row(ui, "取最近 N 条", p, |ui, w| {
             ui.push_id("qwen_context_count", |ui| {
                 ui.add_enabled_ui(supported, |ui| {
-                    ui.add(
-                        egui::DragValue::new(&mut count)
-                            .range(QWEN_CONTEXT_RECENT_MIN..=QWEN_CONTEXT_RECENT_MAX)
-                            .speed(1)
-                            .suffix(" 条"),
-                    )
-                    .on_hover_text("范围 1~5，默认 3 条；每条最多 400 个字符，超出从末尾截断");
+                    number_field(
+                        ui,
+                        p,
+                        &mut count,
+                        QWEN_CONTEXT_RECENT_MIN,
+                        QWEN_CONTEXT_RECENT_MAX,
+                        " 条",
+                        w,
+                        "范围 1~5，默认 3 条；每条最多 400 个字符，超出从末尾截断",
+                    );
                 });
             });
         });
@@ -2072,22 +2130,19 @@ impl SettingsApp {
         let entries = self.shared.history().entries();
         let today = history::today_local();
 
-        // 标题行：左侧时钟徽章 + 标题/条数，右侧「清空」
-        ui.horizontal(|ui| {
-            paint_history_badge(ui, p);
-            ui.add_space(2.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.label(bold_body("历史记录").color(p.text));
-                ui.label(small(format!("共 {} 条", entries.len())).color(p.muted));
-            });
-            push_to_end(ui, CLEAR_BTN_W);
-            if soft_danger_button(ui, p, "清空", CLEAR_BTN_W, 26.0, !entries.is_empty()).clicked()
-            {
-                self.history_clear_confirm = true;
-            }
-        });
-        ui.add_space(6.0);
+        let desc = format!("共 {} 条", entries.len());
+        if card_header_action(
+            ui,
+            p,
+            "历史记录",
+            &desc,
+            "清空",
+            CLEAR_BTN_W,
+            !entries.is_empty(),
+            "",
+        ) {
+            self.history_clear_confirm = true;
+        }
 
         if entries.is_empty() {
             ui.label(
@@ -2146,8 +2201,8 @@ impl SettingsApp {
                 ui.label(
                     body(format!("会删掉全部 {count} 条识别历史，删了找不回来。")).color(p.muted),
                 );
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
+                vspace(ui, 12.0);
+                modal_footer(ui, 72.0 + 8.0 + 64.0, |ui| {
                     if ghost_button(ui, p, "取消").clicked() {
                         choice = Some(Choice::Cancel);
                     }
@@ -2199,8 +2254,8 @@ impl SettingsApp {
             ui.label(heading(title).color(p.text));
             ui.add_space(6.0);
             ui.label(body(desc).color(p.muted));
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
+            vspace(ui, 12.0);
+            modal_footer(ui, 72.0 + 8.0 + 84.0, |ui| {
                 if ghost_button(ui, p, "取消").clicked() {
                     choice = Some(Choice::Cancel);
                 }
@@ -2255,7 +2310,7 @@ impl SettingsApp {
             );
             self.overlay_section(ui, p);
         });
-        ui.add_space(CARD_GAP);
+        vspace(ui, CARD_GAP);
         card(p, ui, |ui, p| {
             card_header(ui, p, "快捷键与设备", "快捷键、持久输入、麦克风与提示音");
             self.hotkey_row(ui, p);
@@ -2266,7 +2321,7 @@ impl SettingsApp {
             sep(ui, p);
             self.sound_rows(ui, p);
         });
-        ui.add_space(CARD_GAP);
+        vspace(ui, CARD_GAP);
         card(p, ui, |ui, p| {
             card_header(ui, p, "启动与外观", "开机自启与界面主题");
             self.autostart_row(ui, p);
@@ -2312,11 +2367,11 @@ impl SettingsApp {
         let snap = self.shared.perf().snapshot();
 
         self.perf_usage_card(ui, p, &usage_stats);
-        ui.add_space(CARD_GAP);
+        vspace(ui, CARD_GAP);
         self.perf_recognize_card(ui, p, &recog_stats);
-        ui.add_space(CARD_GAP);
+        vspace(ui, CARD_GAP);
         self.perf_mic_card(ui, p);
-        ui.add_space(CARD_GAP);
+        vspace(ui, CARD_GAP);
         self.perf_failure_card(ui, p, &snap);
     }
 
@@ -2451,7 +2506,7 @@ impl SettingsApp {
             ui.add_space(6.0);
             wrap_label(
                 ui,
-                small("说明：时长按实际提交给语音服务的音频计（不含连接与等待时间），结果以服务商官方账单为准；此处只是按你填写的单价做的预估估算，不包含最低计费时长、按次收费、连接时长收费等规则。")
+                small("说明：时长按实际提交给语音服务的音频计（不含连接与等待时间），结果以服务商官方账单为准；此处只是按你填写的单价做的估算，不包含最低计费时长、按次收费、连接时长收费等规则。")
                     .color(p.muted),
             );
         });
@@ -2494,7 +2549,7 @@ impl SettingsApp {
             None => "—".to_string(),
         };
         let scope_hint = match selected {
-            None => format!("{}：快捷键与测试识别都计入；按 Esc 取消不计", range.hint()),
+            None => format!("{}：不含 Esc 取消；响应时间只算成功任务", range.hint()),
             Some(pr) => format!(
                 "{} · 只统计{}；响应时间只算识别成功的任务",
                 range.hint(),
@@ -2524,7 +2579,7 @@ impl SettingsApp {
                     (
                         "累计识别次数",
                         effective.to_string(),
-                        "成功 + 失败（取消不计）",
+                        "成功 + 失败，不含取消",
                     ),
                     ("成功识别次数", st.successes.to_string(), "返回了有效文字"),
                     (
@@ -2532,9 +2587,9 @@ impl SettingsApp {
                         st.failures.to_string(),
                         "含空结果与连接失败",
                     ),
-                    ("识别成功率", rate, "成功率 = 成功 ÷ 有效任务"),
-                    ("平均首次响应", first_avg, "只算成功任务：开始 → 首个结果"),
-                    ("平均最终响应", final_avg, "只算成功任务：结束 → 最终结果"),
+                    ("识别成功率", rate, "成功 ÷ 有效任务"),
+                    ("平均首次响应", first_avg, "开始 → 首个结果"),
+                    ("平均最终响应", final_avg, "结束 → 最终结果"),
                 ],
             );
         });
@@ -2776,7 +2831,7 @@ impl SettingsApp {
                     wrap_label(ui, small(format!("错误：{err}")).color(p.danger));
                 }
             });
-            ui.add_space(CARD_GAP);
+            vspace(ui, CARD_GAP);
             self.plugin_voice_card(ui, p);
         } else {
             card(p, ui, |ui, p| {
@@ -2842,7 +2897,7 @@ impl SettingsApp {
                         .color(p.muted),
                 );
             });
-            ui.add_space(CARD_GAP);
+            vspace(ui, CARD_GAP);
 
             card(p, ui, |ui, p| {
                 card_header(
@@ -3205,8 +3260,8 @@ impl SettingsApp {
                         );
                     }
                 }
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
+                vspace(ui, 12.0);
+                modal_footer(ui, 72.0 + 8.0 + 112.0, |ui| {
                     if ghost_button(ui, p, "取消").clicked() {
                         choice = Some(Choice::Cancel);
                     }
@@ -3265,8 +3320,8 @@ impl SettingsApp {
                     );
                     ui.add_space(4.0);
                     ui.checkbox(&mut remove_data, "同时删除该插件的用户配置（不可恢复）");
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
+                    vspace(ui, 12.0);
+                    modal_footer(ui, 72.0 + 8.0 + 96.0, |ui| {
                         if ghost_button(ui, p, "取消").clicked() {
                             choice = Some(Choice::Cancel);
                         }
@@ -3349,12 +3404,18 @@ impl SettingsApp {
                         wrap_label(ui, body(format!("无法安装该目录：{e}")).color(p.danger));
                     }
                 }
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
+                vspace(ui, 12.0);
+                modal_footer(ui, 72.0 + 8.0 + 96.0, |ui| {
                     if ghost_button(ui, p, "取消").clicked() {
                         choice = Some(Choice::Cancel);
                     }
-                    if preview.is_ok() && primary_button(ui, p, "安装", 96.0, 32.0).clicked() {
+                    if ui
+                        .add_enabled_ui(preview.is_ok(), |ui| {
+                            primary_button(ui, p, "安装", 96.0, 32.0)
+                        })
+                        .inner
+                        .clicked()
+                    {
                         choice = Some(Choice::Install);
                     }
                 });
@@ -3693,7 +3754,7 @@ impl SettingsApp {
                                     let g_state = perf_elide(
                                         &painter,
                                         state_text,
-                                        egui::FontId::proportional(11.5),
+                                        egui::FontId::proportional(12.0),
                                         state_color,
                                         (row_rect.left() + 13.0 + left_w - state_x).max(20.0),
                                     );
@@ -3765,7 +3826,7 @@ impl SettingsApp {
                                     let g_detail = perf_elide(
                                         &painter,
                                         &detail,
-                                        egui::FontId::proportional(11.5),
+                                        egui::FontId::proportional(12.0),
                                         p.muted,
                                         total,
                                     );
@@ -3815,7 +3876,7 @@ impl SettingsApp {
         }
 
         // 同一页面下方的 WebDAV 云端同步卡片（与上面的局域网 P2P 独立，默认关闭）
-        ui.add_space(CARD_GAP);
+        vspace(ui, CARD_GAP);
         self.webdav_section(ui, p);
     }
 
@@ -4328,19 +4389,16 @@ impl SettingsApp {
             self.apply_overlay_pill_visibility_now(self.edit.options.show_recording_pill);
         }
         sep(ui, p);
-        ui.label(bold_body("悬浮条大小").color(p.text));
-        ui.label(small("小 / 中 / 大，默认中号").color(p.muted))
-            .on_hover_text("圆角、波形与数字按 1 / 2 / 3 倍同步放大");
-        ui.add_space(4.0);
         let sizes = [OverlaySize::Small, OverlaySize::Medium, OverlaySize::Large];
-        let picked = segmented(
+        let picked = segmented_row(
             ui,
             p,
-            p.card,
+            "悬浮条大小",
+            "小 / 中 / 大，默认中号",
+            "圆角、波形与数字按 1 / 2 / 3 倍同步放大",
             &mut self.edit.options.overlay_size,
             &sizes,
             overlay::size_label,
-            true,
         );
         if let Some(size) = picked {
             self.apply_overlay_size_now(size);
@@ -4352,7 +4410,7 @@ impl SettingsApp {
             p,
             "固定悬浮条位置",
             "锁定后位置不变、鼠标点击穿透",
-            "锁定后位置不变、鼠标点击直接穿透悬浮条；解锁可在这里或托盘菜单关闭",
+            "锁定后位置不变、鼠标点击穿透悬浮条；解锁可在这里或托盘菜单操作",
             &mut self.edit.options.overlay_locked,
             true,
         );
@@ -4657,29 +4715,13 @@ impl SettingsApp {
 
     /// 界面主题：三选一，点了立即生效并落盘（改颜色不该还要点「保存」）
     fn theme_row(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        ui.horizontal(|ui| {
-            let gap = ui.spacing().item_spacing.x;
-            let avail = ui.available_width();
-            ui.vertical(|ui| {
-                // 左列按选择器真实宽度反推，让右侧选择器（含间距）正好贴齐卡片右边
-                ui.set_min_width((avail - THEME_CTRL_W - gap).max(110.0));
-                ui.label(bold_body("界面主题").color(p.text));
-                ui.label(small("跟随系统，或固定一种").color(p.muted))
-                    .on_hover_text("跟随系统的深浅色，或固定一种");
-            });
-            let picked = segmented(
-                ui,
-                p,
-                p.card,
-                &mut self.edit.theme,
-                &THEME_MODES,
-                theme_label,
-                false,
-            );
-            if let Some(mode) = picked {
-                self.apply_theme_now(ui.ctx().clone(), mode);
-            }
-        });
+        ui.label(bold_body("界面主题").color(p.text));
+        ui.label(small("跟随系统，或选一款柔和浅色护眼配色").color(p.muted))
+            .on_hover_text("经典浅紫/深色，以及浅蓝、米白、浅绿三款柔和护眼浅色");
+        vspace(ui, 8.0);
+        if let Some(mode) = theme_picker(ui, p, &mut self.edit.theme) {
+            self.apply_theme_now(ui.ctx().clone(), mode);
+        }
     }
 
     /// 主题切换的即时落盘逻辑（`theme_row` 只负责画）。
@@ -4876,7 +4918,7 @@ impl SettingsApp {
                         .truncate(),
                     );
                     ui.horizontal(|ui| {
-                        if primary_button(ui, p, "确认", 56.0, FORM_CTRL_H).clicked() {
+                        if primary_button(ui, p, "确认", 72.0, 32.0).clicked() {
                             act = Some(Act::ConfirmCandidate);
                         }
                         if ghost_button(ui, p, "取消").clicked() {
@@ -4942,16 +4984,13 @@ impl SettingsApp {
                 });
         }
 
-        // 双击判定速度三档（标题/说明一行，选择器另起一行，避免与长文案挤宽卡片）
-        ui.horizontal(|ui| {
-            ui.label(bold_body("双击速度").color(p.text));
-            ui.label(small("两下之间的最长间隔").color(p.muted));
-        });
         let mut speed = self.edit.persistent.double_tap_speed;
-        if let Some(picked) = segmented(
+        if let Some(picked) = segmented_row(
             ui,
             p,
-            p.card,
+            "双击速度",
+            "两下之间的最长间隔",
+            "",
             &mut speed,
             &[
                 DoubleTapSpeed::Fast,
@@ -4959,7 +4998,6 @@ impl SettingsApp {
                 DoubleTapSpeed::Slow,
             ],
             |s| s.label(),
-            false,
         ) {
             act = Some(Act::Speed(picked));
         }
@@ -5083,7 +5121,7 @@ impl SettingsApp {
                 }
             } else if let Some(cand) = self.plugin_hotkey_candidate {
                 // 显示识别到的组合键 → 校验 → 用户确认后保存并立即生效
-                let caveat = plugin_hotkey_validation(&cand, &self.saved.hotkey);
+                let caveat = self.plugin_hotkey_candidate_check(&cand);
                 ui.horizontal(|ui| {
                     let display = cand.display();
                     hotkey_caps(ui, p, &display);
@@ -5110,7 +5148,7 @@ impl SettingsApp {
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    let valid = plugin_hotkey_validation(&cand, &self.saved.hotkey).is_ok();
+                    let valid = self.plugin_hotkey_candidate_check(&cand).is_ok();
                     if ui
                         .add_enabled_ui(valid, |ui| {
                             primary_button(ui, p, "确认保存", 88.0, FORM_CTRL_H)
@@ -5300,6 +5338,20 @@ impl SettingsApp {
         on: bool,
         save: impl FnOnce(&Config) -> anyhow::Result<()>,
     ) {
+        if on {
+            if let Err(msg) = persistent_allows_plugin(
+                self.saved.persistent.enabled,
+                &self.saved.persistent.start,
+                self.saved.persistent.stop.as_deref(),
+                &self.saved.hotkey,
+                &self.saved.plugin_voice.hotkey,
+            ) {
+                self.plugin_hotkey_error = Some(msg.clone());
+                self.plugin_notice = Some(msg.clone());
+                self.set_status(false, msg);
+                return;
+            }
+        }
         let mut disk = self.saved.clone();
         disk.plugin_voice.enabled = on;
         match save(&disk) {
@@ -5330,6 +5382,21 @@ impl SettingsApp {
     ///
     /// 顺序：校验（自身有效、不与普通语音/另一组快捷键冲突、非系统保留）→ 写盘 →
     /// 写盘成功才切换钩子与共享配置；写盘或校验失败时旧设置保持原样。
+    /// 插件语音快捷键完整校验：基础规则 + 不与已保存且开启的持久输入手势冲突。
+    /// 与 `save()` 的持久输入交叉校验保持一致，避免即时保存写出 `save()` 会拒绝的冲突组合。
+    fn plugin_hotkey_candidate_check(&self, cand: &Hotkey) -> Result<Option<String>, String> {
+        plugin_hotkey_validation(cand, &self.saved.hotkey).and_then(|warning| {
+            persistent_allows_plugin(
+                self.saved.persistent.enabled,
+                &self.saved.persistent.start,
+                self.saved.persistent.stop.as_deref(),
+                &self.saved.hotkey,
+                &cand.to_config(),
+            )
+            .map(|_| warning)
+        })
+    }
+
     fn save_plugin_hotkey(&mut self, candidate: Hotkey) {
         self.save_plugin_hotkey_with(candidate, |disk| disk.save());
     }
@@ -5339,7 +5406,7 @@ impl SettingsApp {
         candidate: Hotkey,
         save: impl FnOnce(&Config) -> anyhow::Result<()>,
     ) {
-        match plugin_hotkey_validation(&candidate, &self.saved.hotkey) {
+        match self.plugin_hotkey_candidate_check(&candidate) {
             Ok(_) => {}
             Err(err) => {
                 self.plugin_hotkey_error = Some(err.clone());
@@ -5415,8 +5482,8 @@ impl SettingsApp {
                             )
                             .color(p.muted),
                         );
-                        ui.add_space(12.0);
-                        ui.horizontal(|ui| {
+                        vspace(ui, 12.0);
+                        modal_footer(ui, 72.0 + 8.0 + 104.0, |ui| {
                             if ghost_button(ui, p, "取消").clicked() {
                                 choice = Some(false);
                             }
@@ -5463,8 +5530,13 @@ impl SettingsApp {
                         ui.add_space(6.0);
                         ui.label(small(why).color(p.danger));
                     }
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
+                    vspace(ui, 12.0);
+                    let group_w = if unsaved {
+                        72.0 + 116.0 + 104.0 + 16.0
+                    } else {
+                        72.0 + 104.0 + 8.0
+                    };
+                    modal_footer(ui, group_w, |ui| {
                         if ghost_button(ui, p, "稍后").clicked() {
                             choice = Some(false);
                         }
@@ -5536,8 +5608,8 @@ impl SettingsApp {
                     ui.label(body(&status.text).color(p.danger));
                 }
             }
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
+            vspace(ui, 12.0);
+            modal_footer(ui, 72.0 * 2.0 + 8.0 * 2.0 + 104.0, |ui| {
                 if ghost_button(ui, p, "取消").clicked() {
                     choice = Some(Choice::Cancel);
                 }
@@ -5598,6 +5670,8 @@ impl SettingsApp {
         }
         // 插件语音快捷键也是即时生效的：丢弃改动时同样要恢复成已保存的那组
         self.apply_plugin_hotkey_to_hook();
+        // 持久输入开关/手势也会即时改钩子：丢弃未保存改动时必须按已保存配置回滚钩子
+        self.apply_persistent_to_hook();
         // 会话线程读的是 `shared_cfg`：点过「测试识别」时它已被同步成未保存的
         // `edit`，这里不一起回滚的话，按快捷键仍会拿被丢弃的配置去录音。
         self.sync_to_shared();
@@ -5804,7 +5878,8 @@ impl SettingsApp {
             // 右对齐一组：版本号在左、主按钮「保存」在最右
             let version = concat!("v", env!("CARGO_PKG_VERSION"));
             let ver_w = text_width(ui, version, egui::TextStyle::Small);
-            push_to_end(ui, ver_w + 8.0 + SAVE_W);
+            let item_gap = ui.spacing().item_spacing.x;
+            push_to_end(ui, ver_w + item_gap + SAVE_W);
             ui.label(small(version).color(p.muted));
 
             // 「有改动还没保存」改由右上角状态胶囊显示黄色「未保存」，
@@ -6255,14 +6330,19 @@ impl SettingsApp {
 
 // —— 无状态小部件 ——
 
+/// 竖向布局里 egui 已在上一个控件后预留 `item_spacing.y`，换算成调用方想要的净间距。
+fn vspace(ui: &mut egui::Ui, gap: f32) {
+    ui.add_space(gap - ui.spacing().item_spacing.y);
+}
+
 /// 卡片：一层浮在冷雾底色上的白纸，靠细边框和很淡的投影区分层级
 fn card<R>(p: &Palette, ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui, &Palette) -> R) -> R {
-    // 投影只在浅色主题下明显；深色主题底下用黑色投影基本看不见，干脆更淡一点。
-    // 浅色投影带一点紫调（40, 28, 90）、更低透明度，比纯黑影子更柔和。
+    // 浅色主题投影带一点当前文字墨色的色调，浅蓝/米白/浅绿下不会出现突兀的紫影
     let shadow = if ui.visuals().dark_mode {
         Color32::from_black_alpha(64)
     } else {
-        Color32::from_rgba_unmultiplied(40, 28, 90, 16)
+        let [r, g, b, _] = p.text.to_array();
+        Color32::from_rgba_unmultiplied(r, g, b, 18)
     };
     egui::Frame::new()
         .fill(p.card)
@@ -6282,18 +6362,100 @@ fn card<R>(p: &Palette, ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui, &Pale
         .inner
 }
 
-/// 两张卡片之间的竖向留白（第二步：每页拆成多张带标题的独立卡片）
+/// 两张卡片之间的竖向净间距
 const CARD_GAP: f32 = 12.0;
 
-/// 卡片标题（真粗体 15px）+ 可选的一行灰色说明。
-///
-/// 每张卡片顶部统一走它，页面的层级一眼分明：卡片标题 > 行标题 > 小说明。
+/// 卡片标题统一为 15px 真粗体 + 12px 说明，标题到说明净距 3px、说明到正文净距 10px。
 fn card_header(ui: &mut egui::Ui, p: &Palette, title: &str, desc: &str) {
-    ui.label(RichText::new(title).font(bold_font(15.0)).color(p.text));
-    if !desc.is_empty() {
-        ui.label(small(desc).color(p.muted));
+    let _ = card_header_impl(ui, p, title, desc, None);
+}
+
+/// 带右侧危险操作按钮的卡片标题，与 `card_header` 共用同一套文字基线与间距。
+#[allow(clippy::too_many_arguments)]
+fn card_header_action(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    title: &str,
+    desc: &str,
+    btn_text: &str,
+    btn_w: f32,
+    btn_enabled: bool,
+    tip: &str,
+) -> bool {
+    card_header_impl(
+        ui,
+        p,
+        title,
+        desc,
+        Some((btn_text, btn_w, btn_enabled, tip)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn card_header_impl(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    title: &str,
+    desc: &str,
+    action: Option<(&str, f32, bool, &str)>,
+) -> bool {
+    let total = ui.available_width().max(120.0);
+    let btn_w = action.map(|a| a.1).unwrap_or(0.0);
+    let text_w = if action.is_some() {
+        (total - btn_w - 12.0).max(120.0)
+    } else {
+        total
+    };
+    let painter = ui.painter().clone();
+    let title_g = painter.layout_no_wrap(title.to_owned(), bold_font(15.0), p.text);
+    let title_h = title_g.size().y;
+    let desc_g = (!desc.is_empty()).then(|| {
+        painter.layout(
+            desc.to_owned(),
+            egui::FontId::proportional(12.0),
+            p.muted,
+            text_w,
+        )
+    });
+    let desc_h = desc_g.as_ref().map(|g| g.size().y).unwrap_or(0.0);
+    let desc_gap = if desc_g.is_some() { 3.0 } else { 0.0 };
+    let text_h = title_h + desc_gap + desc_h;
+    let head_h = if action.is_some() {
+        text_h.max(FORM_CTRL_H)
+    } else {
+        text_h
+    };
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(total, head_h), egui::Sense::hover());
+    selectable_galley(ui, egui::pos2(rect.left(), rect.top()), title_g);
+    if let Some(g) = desc_g {
+        selectable_galley(
+            ui,
+            egui::pos2(rect.left(), rect.top() + title_h + desc_gap),
+            g,
+        );
     }
-    ui.add_space(4.0);
+    let mut clicked = false;
+    if let Some((btn_text, _, btn_enabled, tip)) = action {
+        let btn_rect = egui::Rect::from_min_size(
+            egui::pos2(
+                rect.right() - btn_w,
+                rect.top() + (head_h - FORM_CTRL_H) * 0.5,
+            ),
+            egui::vec2(btn_w, FORM_CTRL_H),
+        );
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(btn_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        let resp = soft_danger_button(&mut child, p, btn_text, btn_w, FORM_CTRL_H, btn_enabled);
+        clicked = resp.clicked();
+        if !tip.is_empty() {
+            let _ = resp.on_hover_text(tip);
+        }
+    }
+    vspace(ui, 10.0);
+    clicked
 }
 
 fn unix_now() -> i64 {
@@ -6348,15 +6510,16 @@ fn format_last_seen(last_seen: Option<i64>, now: i64) -> String {
 /// WebDAV 图片大小上限下拉可选档位（MB）：落在配置允许的 1~20 范围内
 const WEBDAV_IMAGE_MAX_MB_CHOICES: [u32; 5] = [1, 2, 5, 10, 20];
 
-/// 设置卡里"标签列"的宽度：所有行都从这个位置开始排控件，右侧自然对齐成一条线
-const LABEL_W: f32 = 56.0;
+/// 表单最小标签列宽（能放下「取最近 N 条」等较长标签；超出时按实际宽度让位）
+const LABEL_W: f32 = 76.0;
 /// 表单里输入框 / 下拉框 / 按钮统一的行高（和 egui 默认 interact_size.y 对齐）
 const FORM_CTRL_H: f32 = 30.0;
 /// 开关（`toggle_glyph`）的宽度
 const TOGGLE_W: f32 = 40.0;
-/// 主题行右侧三段选择器的实际宽度：每段 80、段间 gap 6 + item_spacing 8 →
-/// 3×80 + 2×(6+8) = 268。左列宽度按它反推，行右边缘才能贴齐卡片右边。
-const THEME_CTRL_W: f32 = 268.0;
+/// 三选一分段选择器：段宽 104（能完整放下「标准 0.45 秒」），段间净距 6，总宽 324
+const SEGMENT_ITEM_W: f32 = 104.0;
+const SEGMENT_GAP: f32 = 6.0;
+const SEGMENT_GROUP_W: f32 = SEGMENT_ITEM_W * 3.0 + SEGMENT_GAP * 2.0;
 /// 快捷键行右侧「重新录制」按钮的固定宽度（和键帽一起贴齐卡片右边缘）
 const HOTKEY_BTN_W: f32 = 80.0;
 /// 通用页「麦克风」行右侧的宽度预算：下拉栏 + 间距 + 「刷新」按钮，贴齐卡片右边缘。
@@ -6442,9 +6605,9 @@ fn bold_body(text: impl Into<String>) -> RichText {
     RichText::new(text).font(bold_font(13.0))
 }
 
-/// 加粗小字（11.5px）：历史时间、弹窗小标题等需要重点的小字
+/// 加粗小字（12px）：历史时间、弹窗小标题等需要重点的小字
 fn bold_small(text: impl Into<String>) -> RichText {
-    RichText::new(text).font(bold_font(11.5))
+    RichText::new(text).font(bold_font(12.0))
 }
 
 /// 按钮档
@@ -6462,10 +6625,9 @@ fn small(text: impl Into<String>) -> RichText {
     RichText::new(text).text_style(egui::TextStyle::Small)
 }
 
-/// 统一表单行：`标签列(56) | 控件列(铺满到卡片右边)`。
+/// 统一表单行：`标签列(LABEL_W) | 控件列(铺满到卡片右边)`。
 ///
-/// 控件列宽度由总宽反推，所有输入框/下拉框的左边界和右边缘完全一致，
-/// 右侧直接贴齐卡片内容区右边（信息提示小图标已全部删除，不再留提示列）。
+/// 标签特别长时按实际标签宽度让位，控件宽度用真实标签宽度反推，保证左右边界一致。
 fn form_row(
     ui: &mut egui::Ui,
     label: impl Into<String>,
@@ -6475,11 +6637,15 @@ fn form_row(
     ui.horizontal(|ui| {
         let gap = ui.spacing().item_spacing.x;
         let total = ui.available_width();
-        ui.scope(|ui| {
-            ui.set_min_width(LABEL_W);
-            ui.label(body(label).color(p.muted));
-        });
-        let ctrl_w = (total - LABEL_W - gap).max(80.0);
+        let label_w = ui
+            .scope(|ui| {
+                ui.set_min_width(LABEL_W);
+                ui.label(body(label).color(p.muted));
+            })
+            .response
+            .rect
+            .width();
+        let ctrl_w = (total - label_w - gap).max(80.0);
         ui.allocate_ui_with_layout(
             egui::vec2(ctrl_w, FORM_CTRL_H),
             egui::Layout::left_to_right(egui::Align::Center),
@@ -6533,12 +6699,16 @@ fn form_column(
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            ui.scope(|ui| {
-                ui.set_min_width(LABEL_W);
-                ui.label(body(label).color(p.muted));
-            });
+            let label_w = ui
+                .scope(|ui| {
+                    ui.set_min_width(LABEL_W);
+                    ui.label(body(label).color(p.muted));
+                })
+                .response
+                .rect
+                .width();
             ui.add_space(gap);
-            let ctrl_w = (col_w - LABEL_W - gap).max(60.0);
+            let ctrl_w = (col_w - label_w - gap).max(60.0);
             ui.allocate_ui_with_layout(
                 egui::vec2(ctrl_w, FORM_CTRL_H),
                 egui::Layout::left_to_right(egui::Align::Center),
@@ -6694,13 +6864,10 @@ fn patch_shared_cfg(shared: &Arc<Mutex<Config>>, f: impl FnOnce(&mut Config)) {
 /// **把控件画到容器外**，右对齐的说明文字因此被窗口边缘切掉。自己量宽度、
 /// 自己补空白，位置完全可控。
 ///
-/// 为什么要扣一格 item_spacing：`add_space(pad)` 之后 egui 还会在下一个
-/// widget 之前自动加 `item_spacing.x`（默认 8px）。不扣的话"推到行尾"的
-/// 控件实际右沿会超出 max_rect —— 状态胶囊就因此把整个面板的 max_rect
-/// 撑宽了 4px，后面每一层（页签、卡片、版本号）全都跟着右移出窗。
+/// `width` 传后面整组控件的真实总宽（含组内间距）：`add_space(pad)` 之后
+/// 下一个控件直接落在光标处，不再额外扣 item_spacing，右缘才能正好贴齐。
 fn push_to_end(ui: &mut egui::Ui, width: f32) {
-    let item = ui.style().spacing.item_spacing.x;
-    let pad = (ui.available_width() - width - item).max(0.0);
+    let pad = (ui.available_width() - width).max(0.0);
     ui.add_space(pad);
 }
 
@@ -6783,7 +6950,7 @@ fn status_pill(ui: &mut egui::Ui, p: &Palette, color: Color32, text: &str) -> eg
 fn hotkey_caps(ui: &mut egui::Ui, p: &Palette, display: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(KEYCAPS_W, 30.0), egui::Sense::hover());
     let painter = ui.painter().clone();
-    let font = egui::FontId::monospace(12.5);
+    let font = egui::FontId::monospace(12.0);
     let dark = ui.visuals().dark_mode;
     let measure = |s: &str| {
         painter
@@ -7041,6 +7208,9 @@ fn plugin_permissions_row(
         .filter(|perm| info.granted.iter().any(|g| g == *perm))
         .count();
     let all_granted = granted_count == info.permissions.len();
+    // 小标签高 20px，不让 horizontal_wrapped 按默认 30px 预留行高
+    let prev_interact_h = ui.spacing().interact_size.y;
+    ui.spacing_mut().interact_size.y = 20.0;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
         ui.label(small("权限：").color(p.muted));
@@ -7065,6 +7235,7 @@ fn plugin_permissions_row(
         };
         ui.label(small(summary).color(color));
     });
+    ui.spacing_mut().interact_size.y = prev_interact_h;
 }
 
 /// 插件页状态胶囊的颜色与文字（与主界面状态胶囊同一套视觉）。
@@ -7317,28 +7488,24 @@ fn toggle_glyph(ui: &mut egui::Ui, p: &Palette, on: bool, enabled: bool) {
     ui.painter().circle_filled(egui::pos2(cx, cy), d / 2.0, dot);
 }
 
-/// 卡片内部的分组分隔线（比"再开一张卡片"省一大截高度）
+/// 卡片内部的分组分隔线：上下各留 8px 净空白
 fn sep(ui: &mut egui::Ui, p: &Palette) {
-    ui.add_space(8.0);
+    vspace(ui, 8.0);
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
     ui.painter()
         .rect_filled(rect, CornerRadius::same(0), p.border);
-    ui.add_space(8.0);
+    vspace(ui, 8.0);
 }
 
-/// 模型专属开关区专用的窄间隔分隔线（上下各 3px，比 `sep` 省 10px）。
-///
-/// 为什么单独做一个：识别选项页下半部分的模型专属区行数最多，用普通 `sep`
-/// 会无谓拉长页面；这里用紧一点的间距控制整页高度。
-/// 行与行之间的距离仍然看得见，只是不再留那么大空白。
+/// 模型专属区紧凑分隔线：上下各留 4px 净空白，避免选项密集区被拉大。
 fn sep_tight(ui: &mut egui::Ui, p: &Palette) {
-    ui.add_space(3.0);
+    vspace(ui, 4.0);
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
     ui.painter()
         .rect_filled(rect, CornerRadius::same(0), p.border);
-    ui.add_space(3.0);
+    vspace(ui, 4.0);
 }
 
 fn field_edit(ui: &mut egui::Ui, value: &mut String, password: bool, width: f32) {
@@ -7374,11 +7541,7 @@ fn secondary_button(
     .inner
 }
 
-/// 主按钮（保存/更新/重启）：深紫色实心底 + 白字 + 悬停/按下反馈。
-///
-/// 用透明 `Button` 负责占位与点击交互，底色和文字自己画：
-/// 1) 圆角底色直接刷在 egui 原生矩形上，边缘不发虚；
-/// 2) 文字加一层很淡的暗色投影并叠画加粗，深紫底上白字清晰醒目。
+/// 主按钮：开启时深紫底 + 纯白真粗体字，禁用时浅灰底 + 深色字；文字只画一次不发虚。
 fn primary_button(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -7386,7 +7549,7 @@ fn primary_button(
     min_w: f32,
     height: f32,
 ) -> egui::Response {
-    // 主按钮用真粗体（13px），不再靠叠画模拟加粗
+    let enabled = ui.is_enabled();
     let font = bold_font(13.0);
     let text_w = measure_font(ui.painter(), text, &font);
     let w = min_w.max(text_w + 24.0);
@@ -7402,7 +7565,6 @@ fn primary_button(
                 state.weak_bg_fill = Color32::TRANSPARENT;
                 state.bg_fill = Color32::TRANSPARENT;
                 state.bg_stroke = Stroke::NONE;
-                // 按钮本身不画字（文字由下面自己画），文字色统一按白色准备
                 state.fg_stroke = Stroke::new(1.0, Color32::WHITE);
             }
             ui.add(
@@ -7413,51 +7575,89 @@ fn primary_button(
         })
         .inner;
     let rect = response.rect;
-    let painter = ui.painter();
+    let painter = {
+        let mut pnt = ui.painter().clone();
+        // 禁用时自定义绘制不走外层透明度淡化，直接用不透明灰底+深字，保证文字对比度 ≥ 4.5
+        if !enabled {
+            pnt.set_opacity(1.0);
+        }
+        pnt
+    };
     painter.set(
         bg_idx,
-        egui::Shape::rect_filled(rect, CornerRadius::same(9), p.primary),
+        egui::Shape::rect_filled(
+            rect,
+            CornerRadius::same(9),
+            if enabled { p.primary } else { p.field },
+        ),
     );
-    if response.is_pointer_button_down_on() {
+    if enabled && response.is_pointer_button_down_on() {
         painter.rect_filled(rect, CornerRadius::same(9), Color32::from_black_alpha(26));
-    } else if response.hovered() {
+    } else if enabled && response.hovered() {
         painter.rect_filled(
             rect,
             CornerRadius::same(9),
             Color32::from_rgba_unmultiplied(255, 255, 255, 28),
         );
     }
-    if response.has_focus() {
+    if enabled && response.has_focus() {
         painter.rect_stroke(
             rect,
             CornerRadius::same(9),
-            Stroke::new(1.0, p.accent),
+            Stroke::new(1.0, blend_over(p.primary, Color32::WHITE, 0.6)),
             egui::StrokeKind::Inside,
         );
     }
-    let center = rect.center();
-    // 很淡的暗色投影 + 真粗体白字，保证深紫底上文字依然清楚
+    if !enabled {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(9),
+            Stroke::new(1.0, p.border),
+            egui::StrokeKind::Inside,
+        );
+    }
     painter.text(
-        center + egui::vec2(0.0, 1.0),
-        egui::Align2::CENTER_CENTER,
-        text,
-        font.clone(),
-        Color32::from_rgba_unmultiplied(0, 0, 0, 70),
-    );
-    painter.text(
-        center,
+        rect.center(),
         egui::Align2::CENTER_CENTER,
         text,
         font,
-        Color32::WHITE,
+        if enabled { Color32::WHITE } else { p.muted },
     );
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), text));
     response
 }
 
+/// 安静取消按钮：常态无底无边，悬停才出淡紫底；固定 32px 高与弹窗确认键同高。
 fn ghost_button(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
-    secondary_button(ui, p, text, 0.0, FORM_CTRL_H)
+    ui.scope(|ui| {
+        let v = ui.visuals_mut();
+        v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        v.widgets.inactive.bg_fill = Color32::TRANSPARENT;
+        v.widgets.inactive.bg_stroke = Stroke::NONE;
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0, p.muted);
+        for state in [&mut v.widgets.hovered, &mut v.widgets.active] {
+            let fill = blend_over(p.card, p.accent, 0.10);
+            state.weak_bg_fill = fill;
+            state.bg_fill = fill;
+            state.bg_stroke = Stroke::NONE;
+            state.fg_stroke = Stroke::new(1.0, p.accent);
+        }
+        ui.add(
+            egui::Button::new(button_text(text))
+                .min_size(egui::vec2(72.0, 32.0))
+                .corner_radius(CornerRadius::same(9)),
+        )
+    })
+    .inner
+}
+
+/// 弹窗底部按钮行：整组靠右对齐弹窗内容右沿，按钮统一 32px 高。
+fn modal_footer(ui: &mut egui::Ui, group_w: f32, add: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        push_to_end(ui, group_w);
+        add(ui);
+    });
 }
 
 // —— 历史记录列表 ——
@@ -7478,17 +7678,6 @@ const HISTORY_ROW_H: f32 = 42.0;
 /// 历史记录行间距（放进 `show_rows` 计算滚动总高时与 `HISTORY_ROW_H` 相加）
 const HISTORY_ROW_GAP: f32 = 5.0;
 
-/// 标题左侧的蓝紫小徽章：圆角方底 + 时钟图标
-fn paint_history_badge(ui: &mut egui::Ui, p: &Palette) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
-    ui.painter().rect_filled(
-        rect,
-        CornerRadius::same(9),
-        blend_over(p.card, p.accent, 0.14),
-    );
-    paint_clock_icon(ui.painter(), rect.center(), 7.5, p.accent);
-}
-
 /// 手绘时钟图标：圆框 + 两根指针（不依赖字体里有没有时钟字符）
 fn paint_clock_icon(painter: &egui::Painter, center: egui::Pos2, radius: f32, color: Color32) {
     let stroke = Stroke::new(1.5, color);
@@ -7508,6 +7697,7 @@ fn soft_danger_button(
     enabled: bool,
 ) -> egui::Response {
     ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = height;
         let v = ui.visuals_mut();
         let idle_fill = tint_over(p.card, p.danger);
         let idle_border = blend_over(p.border, p.danger, 0.35);
@@ -7525,7 +7715,7 @@ fn soft_danger_button(
         v.widgets.active.fg_stroke = Stroke::new(1.0, p.danger);
         ui.add_enabled(
             enabled,
-            egui::Button::new(bold_small(text).color(p.danger))
+            egui::Button::new(RichText::new(text).font(bold_font(13.0)).color(p.danger))
                 .min_size(egui::vec2(min_w, height))
                 .corner_radius(CornerRadius::same(8)),
         )
@@ -7614,6 +7804,21 @@ fn capture_is_stale(capturing: bool, idle: Duration) -> bool {
 ///   （界面另行展示「系统级快捷键无法全部自动检测」的说明）。
 ///
 /// 返回 `Ok(可选警告)` 表示允许保存；`Err(原因)` 表示拒绝保存、保留原设置。
+/// 校验某组插件语音快捷键能否与当前持久输入手势共存（复用 `validate_persistent` 同一套权威规则）。
+/// 持久输入未开启时允许保存；开启时若候选与开始/暂停组合冲突，返回给用户的冲突说明。
+fn persistent_allows_plugin(
+    enabled: bool,
+    start: &str,
+    stop: Option<&str>,
+    normal_hk: &str,
+    plugin_hk: &str,
+) -> Result<(), String> {
+    if !enabled {
+        return Ok(());
+    }
+    hotkey::validate_persistent(start, stop, normal_hk, Some(plugin_hk)).map(|_| ())
+}
+
 fn plugin_hotkey_validation(
     candidate: &Hotkey,
     normal_hotkey: &str,
@@ -7986,15 +8191,139 @@ fn open_url(_url: &str) -> Result<(), String> {
     Err("仅支持 Windows".into())
 }
 
-/// 主题三选一的选项表（顺序即显示顺序）
-const THEME_MODES: [ThemeMode; 3] = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark];
+/// 全部主题选项（顺序 = 2×3 色板网格从左到右、从上到下）
+const THEME_MODES: [ThemeMode; 6] = [
+    ThemeMode::System,
+    ThemeMode::Light,
+    ThemeMode::LightBlue,
+    ThemeMode::Beige,
+    ThemeMode::LightGreen,
+    ThemeMode::Dark,
+];
 
 fn theme_label(mode: ThemeMode) -> &'static str {
     match mode {
         ThemeMode::System => "跟随系统",
-        ThemeMode::Light => "浅色",
+        ThemeMode::Light => "浅紫",
         ThemeMode::Dark => "深色",
+        ThemeMode::LightBlue => "浅蓝",
+        ThemeMode::Beige => "米白",
+        ThemeMode::LightGreen => "浅绿",
     }
+}
+
+fn theme_tip(mode: ThemeMode) -> &'static str {
+    match mode {
+        ThemeMode::System => "跟随 Windows 系统的浅色/深色模式",
+        ThemeMode::Light => "经典浅紫：干净白卡片配清爽主紫",
+        ThemeMode::Dark => "深色：低亮度深灰紫底配亮紫强调",
+        ThemeMode::LightBlue => "浅蓝（雾蓝）：柔和蓝灰底、深青墨字与沉稳湖蓝主色",
+        ThemeMode::Beige => "米白（燕麦暖纸）：类纸张暖米色，减少刺眼白光，配咖啡棕主色",
+        ThemeMode::LightGreen => "浅绿（豆沙薄雾）：低饱和柔和豆沙绿，配深墨绿字与松绿主色",
+    }
+}
+
+/// 2×3 色板选择器：左边双环色球展示“底色 + 主色”，右边写主题名；纯绘制/选中状态，落盘由调用方负责。
+fn theme_picker(ui: &mut egui::Ui, p: &Palette, current: &mut ThemeMode) -> Option<ThemeMode> {
+    const COLS: usize = 3;
+    const GAP: f32 = 8.0;
+    const ITEM_H: f32 = 36.0;
+    let total = ui.available_width().max(120.0);
+    let cell_w = (total - GAP * (COLS as f32 - 1.0)) / COLS as f32;
+    let enabled = ui.is_enabled();
+    let mut picked = None;
+    for row in 0..2 {
+        let (row_rect, _) = ui.allocate_exact_size(egui::vec2(total, ITEM_H), egui::Sense::hover());
+        for col in 0..COLS {
+            let mode = THEME_MODES[row * COLS + col];
+            let x0 = row_rect.left() + col as f32 * (cell_w + GAP);
+            let x1 = if col + 1 == COLS {
+                row_rect.right()
+            } else {
+                x0 + cell_w
+            };
+            let rect = egui::Rect::from_min_max(
+                egui::pos2(x0, row_rect.top()),
+                egui::pos2(x1, row_rect.bottom()),
+            );
+            let selected = *current == mode;
+            let fill = if selected {
+                tint_over(p.card, p.accent)
+            } else {
+                p.field
+            };
+            let edge = if selected { p.accent } else { p.border };
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            let resp = child
+                .scope(|ui| {
+                    let v = ui.visuals_mut();
+                    apply_soft_visuals(v, p, fill, edge, p.text);
+                    if selected {
+                        for st in [
+                            &mut v.widgets.inactive,
+                            &mut v.widgets.hovered,
+                            &mut v.widgets.active,
+                        ] {
+                            st.weak_bg_fill = fill;
+                            st.bg_fill = fill;
+                            st.bg_stroke = Stroke::new(1.0, edge);
+                        }
+                    }
+                    ui.add(
+                        egui::Button::new("")
+                            .min_size(rect.size())
+                            .corner_radius(CornerRadius::same(9)),
+                    )
+                })
+                .inner;
+            if resp.clicked() {
+                *current = mode;
+                picked = Some(mode);
+            }
+
+            let cy = rect.center().y;
+            let (outer, sw_edge, dot) = match mode {
+                ThemeMode::System => (p.field, p.muted, p.accent),
+                _ => {
+                    let m = Palette::for_mode(mode);
+                    (m.card, m.border, m.primary)
+                }
+            };
+            let sc = egui::pos2(rect.left() + 17.0, cy);
+            ui.painter().circle_filled(sc, 7.5, outer);
+            ui.painter()
+                .circle_stroke(sc, 7.5, Stroke::new(1.0, sw_edge));
+            ui.painter().circle_filled(sc, 3.2, dot);
+            let font = if selected {
+                bold_font(13.0)
+            } else {
+                egui::TextStyle::Button.resolve(ui.style())
+            };
+            let color = if selected { p.accent } else { p.text };
+            ui.painter().text(
+                egui::pos2(rect.left() + 31.0, cy),
+                egui::Align2::LEFT_CENTER,
+                theme_label(mode),
+                font,
+                color,
+            );
+
+            let label = theme_label(mode);
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label)
+            });
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let _ = resp.on_hover_text(theme_tip(mode));
+        }
+        if row == 0 {
+            vspace(ui, GAP);
+        }
+    }
+    picked
 }
 
 /// 主题即时落盘用的配置副本：**上一次保存的配置 + 新主题**。
@@ -8015,14 +8344,8 @@ fn overlay_size_disk_copy(saved: &Config, size: OverlaySize) -> Config {
     disk
 }
 
-/// 分段选择器：几个互斥的选项排一排，选中项 = accent 胶囊底 + accent 字。
-///
-/// 页签（`tabs_bar`）、悬浮条大小、主题（`theme_row`）共用这一个控件，
-/// 视觉语言全窗口统一。返回本次点中的选项（没点返回 None），
-/// "点了之后做什么"（立即生效 or 只改内存）由调用方决定。
-///
-/// `base` 是控件所在底色：选中底 = accent × `PILL_ALPHA` 叠在它上面，
-/// 传错底色会让对比度校验（`palette_contrast_meets_wcag`）量不到真实值。
+/// 分段选择器：用于页签以外的互斥选项。`fill_width=true` 铺满给定宽度，
+/// `false` 用固定段宽 `SEGMENT_ITEM_W`；段间净距统一由 `item_spacing.x` 提供。
 fn segmented<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -8034,23 +8357,14 @@ fn segmented<T: Copy + PartialEq>(
 ) -> Option<T> {
     let mut picked = None;
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = SEGMENT_GAP;
         let count = items.len() as f32;
-        let gap = 6.0;
-        // egui 在水平布局里给相邻 widget 自动加 item_spacing.x，加上显式
-        // add_space(gap)，每两段之间实际隔 gap + item_spacing.x —— 等分公式
-        // 里两笔都要扣，否则三段总宽比可用宽多出 2×item_spacing（实测
-        // 选择器被撑出卡片、页签右沿画出窗口）。
-        let seg_gap = gap + ui.style().spacing.item_spacing.x;
-        // 等宽模式（页签、服务商）：铺满整行；行内模式（主题）：按固定宽
         let w = if fill_width {
-            (ui.available_width() - (count - 1.0) * seg_gap) / count
+            (ui.available_width() - (count - 1.0) * SEGMENT_GAP) / count
         } else {
-            80.0
+            SEGMENT_ITEM_W
         };
-        for (i, item) in items.iter().enumerate() {
-            if i > 0 {
-                ui.add_space(gap);
-            }
+        for item in items.iter() {
             let selected = *current == *item;
             // 用 `add_sized` 钉死每段恰好占 w 宽：直接 `ui.add(Button…min_size)`
             // 会把 Button 自带边距也加到段宽上（实测三段总宽比可用宽多 2×8px，
@@ -8084,6 +8398,36 @@ fn segmented<T: Copy + PartialEq>(
         }
     });
     picked
+}
+
+/// 三选一设置行统一模板：左侧标题+说明，右侧 264px 固定宽选择器贴齐内容右沿。
+#[allow(clippy::too_many_arguments)]
+fn segmented_row<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    title: &str,
+    desc: &str,
+    tip: &str,
+    current: &mut T,
+    items: &[T],
+    label_of: impl Fn(T) -> &'static str,
+) -> Option<T> {
+    ui.horizontal(|ui| {
+        let gap = ui.spacing().item_spacing.x;
+        let avail = ui.available_width();
+        let left_w = (avail - SEGMENT_GROUP_W - gap).max(110.0);
+        ui.vertical(|ui| {
+            // 钉死左列宽度，说明文字再长也不把右侧选择器往右推
+            ui.set_width(left_w);
+            ui.add(egui::Label::new(bold_body(title).color(p.text)).truncate());
+            let label = ui.add(egui::Label::new(small(desc).color(p.muted)).truncate());
+            if !tip.is_empty() {
+                label.on_hover_text(tip);
+            }
+        });
+        segmented(ui, p, p.card, current, items, label_of, false)
+    })
+    .inner
 }
 
 // —— 性能统计页（v1.9.0）的排版常量与小部件 ——
@@ -8146,43 +8490,16 @@ fn perf_card_header_action(
     desc: &str,
     btn_text: &str,
 ) -> bool {
-    let total = ui.available_width().max(120.0);
-    let btn_w = 80.0_f32;
-    let btn_h = 26.0_f32;
-    let gap = 10.0_f32;
-    let text_w = (total - btn_w - gap).max(120.0);
-    let painter = ui.painter().clone();
-    let title_g = painter.layout_no_wrap(title.to_owned(), bold_font(15.0), p.text);
-    let title_h = title_g.size().y;
-    let desc_g = (!desc.is_empty()).then(|| {
-        painter.layout(
-            desc.to_owned(),
-            egui::FontId::proportional(11.5),
-            p.muted,
-            text_w,
-        )
-    });
-    let desc_h = desc_g.as_ref().map(|g| g.size().y + 2.0).unwrap_or(0.0);
-    let head_h = (title_h + desc_h).max(btn_h);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(total, head_h), egui::Sense::hover());
-    selectable_galley(ui, egui::pos2(rect.left(), rect.top()), title_g);
-    if let Some(g) = desc_g {
-        selectable_galley(ui, egui::pos2(rect.left(), rect.top() + title_h + 2.0), g);
-    }
-    let btn_rect = egui::Rect::from_min_size(
-        egui::pos2(rect.right() - btn_w, rect.top() + (head_h - btn_h) / 2.0),
-        egui::vec2(btn_w, btn_h),
-    );
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(btn_rect)
-            .layout(egui::Layout::top_down(egui::Align::Min)),
-    );
-    let resp = soft_danger_button(&mut child, p, btn_text, btn_w, btn_h, true);
-    let clicked = resp.clicked();
-    let _ = resp.on_hover_text("只清空本卡片的数据（会先弹确认框，确认后才清除）");
-    ui.add_space(4.0);
-    clicked
+    card_header_action(
+        ui,
+        p,
+        title,
+        desc,
+        btn_text,
+        80.0,
+        true,
+        "只清空本卡片的数据（会先弹确认框，确认后才清除）",
+    )
 }
 
 /// 一张信息卡片格子的内容：标题 / 数值 / 底部说明（汇总卡无说明）、数值颜色
@@ -8208,10 +8525,10 @@ fn perf_info_grid(
     let cols_f = cols as f32;
     let w = ((total - gap * (cols_f - 1.0)) / cols_f).max(40.0);
     let rows = items.len().div_ceil(cols);
-    let title_font = egui::FontId::proportional(11.5);
+    let title_font = egui::FontId::proportional(12.0);
     let value_font = bold_font(15.0);
-    let hint_font = egui::FontId::proportional(11.5);
-    // 三行卡片的垂直排版：标题顶 8、数值顶 25、说明顶 47（cell_h 至少 62 时画说明）
+    let hint_font = egui::FontId::proportional(12.0);
+    // 三行卡片的垂直排版：标题顶 8、数值顶 26、说明顶 50（cell_h 至少 62 时画说明）
     let show_hint = cell_h >= 62.0;
     for r in 0..rows {
         let (row_rect, _) = ui.allocate_exact_size(egui::vec2(total, cell_h), egui::Sense::hover());
@@ -8247,7 +8564,7 @@ fn perf_info_grid(
             );
             selectable_galley(
                 ui,
-                egui::pos2(rect.left() + 10.0, rect.top() + 25.0),
+                egui::pos2(rect.left() + 10.0, rect.top() + 26.0),
                 g_value,
             );
             if show_hint {
@@ -8255,7 +8572,7 @@ fn perf_info_grid(
                 elided |= g_hint.elided;
                 selectable_galley(
                     ui,
-                    egui::pos2(rect.left() + 10.0, rect.top() + 47.0),
+                    egui::pos2(rect.left() + 10.0, rect.top() + 50.0),
                     g_hint,
                 );
             }
@@ -8266,7 +8583,7 @@ fn perf_info_grid(
             }
         }
         if r + 1 < rows {
-            ui.add_space(gap);
+            vspace(ui, gap);
         }
     }
 }
@@ -8349,8 +8666,8 @@ fn perf_model_table(
     let x_price = x_duration + PERF_COL_DURATION_W + gap;
     let x_cost = total - PERF_COL_COST_W;
 
-    let small_font = egui::FontId::proportional(11.5);
-    let bold_small_font = bold_font(11.5);
+    let small_font = egui::FontId::proportional(12.0);
+    let bold_small_font = bold_font(12.0);
 
     // 表头：与数据行共用同一套列坐标
     let (hrect, _) = ui.allocate_exact_size(egui::vec2(total, 18.0), egui::Sense::hover());
@@ -8542,7 +8859,7 @@ fn per_metric_grid(ui: &mut egui::Ui, p: &Palette, items: &[(&str, String, &str)
             value_color: p.text,
         })
         .collect();
-    perf_info_grid(ui, p, "perf_metric", 3, 66.0, &cells);
+    perf_info_grid(ui, p, "perf_metric", 3, 72.0, &cells);
 }
 
 /// 性能统计页卡内共用的「服务商下拉 + 时间范围（日/周/月/全部）」同一行排布。
@@ -8574,7 +8891,7 @@ fn perf_scope_row(
 
     // 右侧四段各至少留够两字（「全部」）的宽度：窗口窄时先压缩服务商下拉，
     // 保证四段不会被挤出卡片、右边缘始终贴齐卡片内容区右边。
-    let seg_gap = 6.0 + ui.style().spacing.item_spacing.x;
+    let seg_gap = SEGMENT_GAP;
     let seg_min = 4.0 * 52.0 + 3.0 * seg_gap;
     let combo_w = (total - label_w - gap * 2.0 - seg_min).clamp(110.0, 200.0);
     let combo_rect = egui::Rect::from_min_size(
@@ -8642,7 +8959,7 @@ fn kv_pair_row(
 ) {
     let total = ui.available_width().max(120.0);
     let col_w = ((total - KV_PAIR_GAP) * 0.5).max(80.0);
-    let label_font = egui::FontId::proportional(12.5);
+    let label_font = egui::FontId::proportional(12.0);
     let value_font = egui::FontId::proportional(13.0);
     let row_h = 22.0_f32;
     let (row_rect, _) = ui.allocate_exact_size(egui::vec2(total, row_h), egui::Sense::hover());
@@ -8702,7 +9019,7 @@ fn per_kv_row(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str) {
 /// 缩进到「值」那一列的换行说明文字（与 kv 行的值左边缘对齐）
 fn perf_note(ui: &mut egui::Ui, p: &Palette, text: &str) {
     let total = ui.available_width().max(120.0);
-    let font = egui::FontId::proportional(11.5);
+    let font = egui::FontId::proportional(12.0);
     let x_off = PERF_KV_LABEL_W + PERF_KV_GAP;
     let max_w = (total - x_off).max(60.0);
     let g = ui.painter().layout(text.to_owned(), font, p.muted, max_w);
@@ -10290,11 +10607,27 @@ mod layout {
         tab: Tab,
         tune: impl FnOnce(&mut SettingsApp),
     ) -> Snapshot {
+        probe_with_theme(cfg, w, h, false, prepare, tab, tune)
+    }
+
+    pub fn probe_with_theme(
+        cfg: Config,
+        w: f32,
+        h: f32,
+        dark: bool,
+        prepare: impl FnOnce(&Shared),
+        tab: Tab,
+        tune: impl FnOnce(&mut SettingsApp),
+    ) -> Snapshot {
         require_cjk_font();
         let ctx = egui::Context::default();
         crate::setup_cjk_font(&ctx);
         setup_style(&ctx);
-        ctx.set_theme(egui::ThemePreference::Light);
+        ctx.set_theme(if dark {
+            egui::ThemePreference::Dark
+        } else {
+            egui::ThemePreference::Light
+        });
         let mut app = super::test_util::app(cfg, prepare);
         app.tab = tab;
         tune(&mut app);
@@ -12580,22 +12913,11 @@ mod layout {
                 "通用页「{label}」右边缘 {r:.1} 没对齐输入框右边界 {base_right:.1}"
             );
         }
-        let theme_ty = gen.text_y("界面主题").expect("界面主题行");
-        let theme_right = gen
-            .rects
-            .iter()
-            .filter(|r| {
-                r.fill == fill
-                    && (28.0..=36.0).contains(&r.h)
-                    && r.w > 40.0
-                    && theme_ty + 8.0 >= r.y - 2.0
-                    && theme_ty + 8.0 <= r.y + r.h + 2.0
-            })
-            .map(|r| r.x + r.w)
-            .fold(0.0f32, f32::max);
+        // 主题选择器现为标题下方 2×3 色板网格：最后一行（含「深色」）右缘仍应与内容右沿对齐
+        let theme_right = box_right(&gen, "深色");
         assert!(
             (theme_right - base_right).abs() < 1.5,
-            "界面主题选择器右边缘 {theme_right:.1} 没对齐输入框右边界 {base_right:.1}"
+            "界面主题色板右边缘 {theme_right:.1} 没对齐输入框右边界 {base_right:.1}"
         );
         let pct = gen
             .texts
@@ -13630,7 +13952,7 @@ mod layout {
                     .iter()
                     .filter(|r| {
                         (r.fill == field_fill || r.fill == accent_fill)
-                            && (45.0..=70.0).contains(&r.w)
+                            && (45.0..=90.0).contains(&r.w)
                             && (28.0..=34.0).contains(&r.h)
                             && r.x >= card.x
                             && r.x + r.w <= card.x + card.w
@@ -15279,6 +15601,9 @@ mod layout {
     /// 持久输入设置：录制暂停、候选确认/冲突回退、暂停手势与恢复跟随、保存前校验、配置往返。
     #[test]
     fn persistent_setting_candidate_validation_and_save() {
+        let _guard = hotkey::PERSISTENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut app = plugin_voice_app(Config::default());
         let ctx = egui::Context::default();
         assert!(app.edit.persistent.enabled);
@@ -15895,5 +16220,948 @@ mod layout {
             "重开后费用应按 0.7 重新计算（¥0.700）"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn skin_cards(snap: &Snapshot, card_color: [u8; 4]) -> Vec<&RectI> {
+        let mut cards: Vec<&RectI> = snap
+            .rects
+            .iter()
+            .filter(|r| {
+                r.fill == card_color && r.w > snap.w - 40.0 && r.w < snap.w - 10.0 && r.h > 40.0
+            })
+            .collect();
+        cards.sort_by(|a, b| a.y.total_cmp(&b.y));
+        cards
+    }
+
+    fn skin_btn_rect(snap: &Snapshot, label: &str) -> RectI {
+        let t = snap
+            .texts
+            .iter()
+            .filter(|t| t.s == label)
+            .max_by(|a, b| a.y.total_cmp(&b.y))
+            .unwrap_or_else(|| panic!("找不到按钮文字「{label}」"));
+        let (cx, cy) = (t.x + t.w * 0.5, t.y + t.h * 0.5);
+        let mut rs: Vec<&RectI> = snap
+            .rects
+            .iter()
+            .filter(|r| {
+                r.h >= 20.0
+                    && r.h <= 40.0
+                    && r.w >= 30.0
+                    && cx >= r.x
+                    && cx <= r.x + r.w
+                    && cy >= r.y
+                    && cy <= r.y + r.h
+            })
+            .collect();
+        rs.sort_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)));
+        assert!(!rs.is_empty(), "「{label}」文字外没找到按钮背景矩形");
+        rs[0].clone()
+    }
+
+    fn skin_text<'a>(snap: &'a Snapshot, s: &str) -> &'a Text {
+        snap.texts
+            .iter()
+            .find(|t| t.s == s)
+            .unwrap_or_else(|| panic!("缺少文字「{s}」"))
+    }
+
+    #[test]
+    fn skin_batch1_right_edges_align() {
+        for dark in [false, true] {
+            for w in [640.0_f32, 520.0] {
+                let s = probe_with_theme(full_cfg(), w, 1600.0, dark, |_| {}, Tab::Service, |_| {});
+                let card_color = Palette::of(dark).card.to_array();
+                let cards = skin_cards(&s, card_color);
+                assert_eq!(cards.len(), 3, "语音服务页应有 3 张卡片");
+                let outer_right = w - 16.0;
+                let inner_right = cards[0].x + cards[0].w - 19.0;
+
+                let pill = s
+                    .rects
+                    .iter()
+                    .filter(|r| (r.h - 32.0).abs() < 1.0 && r.y < 60.0)
+                    .max_by(|a, b| a.x.total_cmp(&b.x))
+                    .expect("右上角应有状态胶囊");
+                assert!(
+                    (pill.x + pill.w - outer_right).abs() <= 1.0,
+                    "dark={dark} w={w} 状态胶囊右缘 {:.1} 应贴齐卡片外沿 {outer_right:.1}",
+                    pill.x + pill.w
+                );
+                let save = skin_btn_rect(&s, "保存");
+                assert!(
+                    (save.x + save.w - outer_right).abs() <= 1.0,
+                    "底部保存右缘 {:.1} 应贴齐 {outer_right:.1}",
+                    save.x + save.w
+                );
+                let input_right = s
+                    .rects
+                    .iter()
+                    .filter(|r| {
+                        r.fill == Palette::of(dark).field.to_array()
+                            && r.y > cards[0].y
+                            && r.y + r.h < cards[0].y + cards[0].h
+                            && r.w > 150.0
+                            && (28.0..=34.0).contains(&r.h)
+                    })
+                    .map(|r| r.x + r.w)
+                    .fold(0.0_f32, f32::max);
+                assert!((input_right - inner_right).abs() <= 1.0);
+                let clear = skin_btn_rect(&s, "清空");
+                assert!(
+                    (clear.x + clear.w - input_right).abs() <= 1.0,
+                    "dark={dark} w={w} 历史卡清空右缘 {:.1} 应与输入框右缘 {input_right:.1} 对齐",
+                    clear.x + clear.w
+                );
+
+                let opt =
+                    probe_with_theme(full_cfg(), w, 1600.0, dark, |_| {}, Tab::Options, |_| {});
+                let ocards = skin_cards(&opt, card_color);
+                let export_r = skin_btn_rect(&opt, "导出配置");
+                let import_r = skin_btn_rect(&opt, "导入配置");
+                let group_right = (export_r.x + export_r.w).max(import_r.x + import_r.w);
+                let opt_inner_right = ocards[2].x + ocards[2].w - 19.0;
+                assert!(
+                    (group_right - opt_inner_right).abs() <= 1.0,
+                    "dark={dark} w={w} 导出/导入按钮组右缘 {group_right:.1} 应贴齐内容右沿 {opt_inner_right:.1}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn skin_batch1_card_and_header_rhythm() {
+        for dark in [false, true] {
+            let card_color = Palette::of(dark).card.to_array();
+            let service = probe_with_theme(
+                full_cfg(),
+                640.0,
+                1800.0,
+                dark,
+                |_| {},
+                Tab::Service,
+                |_| {},
+            );
+            let sc = skin_cards(&service, card_color);
+            for pair in sc.windows(2) {
+                let gap = pair[1].y - (pair[0].y + pair[0].h);
+                assert!(
+                    (gap - 12.0).abs() <= 0.6,
+                    "卡片净间距应为 12，实测 {gap:.2}"
+                );
+            }
+            // 顶部页签也叫「语音服务」，必须限定在第一张卡片内部取卡片标题
+            let base_title = service
+                .texts
+                .iter()
+                .find(|t| t.s == "语音服务" && t.y >= sc[0].y && t.y < sc[0].y + 40.0)
+                .expect("第一张卡片内应有语音服务标题");
+            let base_x = base_title.x;
+            let base_h = base_title.h;
+
+            let general = probe_with_theme(
+                full_cfg(),
+                640.0,
+                1800.0,
+                dark,
+                |_| {},
+                Tab::General,
+                |_| {},
+            );
+            let perf = probe_with_theme(full_cfg(), 640.0, 1800.0, dark, |_| {}, Tab::Perf, |_| {});
+
+            for (snap, titles) in [
+                (
+                    &service,
+                    &["语音服务", "个人词典（即时热词）", "历史记录"][..],
+                ),
+                (&general, &["录音悬浮条", "快捷键与设备", "启动与外观"][..]),
+                (
+                    &perf,
+                    &[
+                        "服务商使用时长与费用估算",
+                        "语音识别性能",
+                        "麦克风状态",
+                        "最近一次识别失败",
+                    ][..],
+                ),
+            ] {
+                let cards = skin_cards(snap, card_color);
+                for (idx, title_s) in titles.iter().enumerate() {
+                    let card = cards[idx];
+                    let t = snap
+                        .texts
+                        .iter()
+                        .filter(|t| t.s == *title_s && t.y >= card.y && t.y < card.y + 50.0)
+                        .min_by(|a, b| a.y.total_cmp(&b.y))
+                        .unwrap_or_else(|| panic!("卡片内缺标题「{title_s}」"));
+                    assert!(
+                        (t.x - base_x).abs() <= 0.6 && (t.h - base_h).abs() <= 0.8,
+                        "标题「{title_s}」字号/左缩进不一致：x={:.1}（基准 {base_x:.1}） h={:.1}（基准 {base_h:.1}）",
+                        t.x, t.h
+                    );
+                    let desc = snap
+                        .texts
+                        .iter()
+                        .filter(|d| {
+                            d.s != *title_s
+                                && (d.x - t.x).abs() <= 1.0
+                                && d.y > t.y + 1.0
+                                && d.y < t.y + 60.0
+                        })
+                        .min_by(|a, b| a.y.total_cmp(&b.y))
+                        .unwrap_or_else(|| panic!("标题「{title_s}」下找不到说明文字"));
+                    let gap = desc.y - (t.y + t.h);
+                    assert!(
+                        (gap - 3.0).abs() <= 0.6,
+                        "dark={dark} 标题「{title_s}」到说明净间距应为 3，实测 {gap:.2}"
+                    );
+                }
+            }
+
+            // 640 宽下汇总格宽约 136px、三列指标格宽约 185px：只取三列指标格验横纵行距
+            let mut cells: Vec<&RectI> = perf
+                .rects
+                .iter()
+                .filter(|r| {
+                    r.fill == Palette::of(dark).field.to_array()
+                        && (160.0..=210.0).contains(&r.w)
+                        && (50.0..=80.0).contains(&r.h)
+                })
+                .collect();
+            cells.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+            let col_gap = cells[1].x - (cells[0].x + cells[0].w);
+            let row1_bottom = cells
+                .iter()
+                .filter(|r| (r.y - cells[0].y).abs() < 1.0)
+                .map(|r| r.y + r.h)
+                .fold(0.0_f32, f32::max);
+            let row2_top = cells
+                .iter()
+                .filter(|r| r.y > row1_bottom + 1.0)
+                .map(|r| r.y)
+                .fold(f32::INFINITY, f32::min);
+            let row_gap = row2_top - row1_bottom;
+            assert!(
+                (col_gap - 8.0).abs() <= 0.6 && (row_gap - 8.0).abs() <= 0.6,
+                "性能格子横向间距应等于纵向间距 8，实测横 {col_gap:.2} 纵 {row_gap:.2}"
+            );
+        }
+    }
+
+    #[test]
+    fn skin_batch1_separators_have_exact_padding() {
+        for (tight, expected) in [(false, 8.0_f32), (true, 4.0_f32)] {
+            let ctx = egui::Context::default();
+            crate::setup_cjk_font(&ctx);
+            setup_style(&ctx);
+            let p = Palette::of(false);
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    apply_widget_style(ui, &p);
+                    ui.set_width(320.0);
+                    ui.label(body("上方内容").color(p.text));
+                    if tight {
+                        sep_tight(ui, &p);
+                    } else {
+                        sep(ui, &p);
+                    }
+                    ui.label(body("下方内容").color(p.text));
+                },
+            );
+            let mut snap = Snapshot {
+                w: 400.0,
+                h: 300.0,
+                texts: Vec::new(),
+                rects: Vec::new(),
+            };
+            for cs in &out.shapes {
+                walk(&cs.shape, &mut snap);
+            }
+            let above = skin_text(&snap, "上方内容");
+            let below = skin_text(&snap, "下方内容");
+            let line = snap
+                .rects
+                .iter()
+                .find(|r| r.fill == p.border.to_array() && r.h <= 2.0)
+                .expect("缺少分隔线");
+            let top_gap = line.y - (above.y + above.h);
+            let bottom_gap = below.y - (line.y + line.h);
+            assert!((top_gap - expected).abs() <= 0.6 && (bottom_gap - expected).abs() <= 0.6,
+                "tight={tight} 分隔线上下净留白应为 {expected}，实测 {top_gap:.2} / {bottom_gap:.2}");
+        }
+    }
+
+    #[test]
+    fn skin_batch1_form_and_tag_columns_align() {
+        for w in [640.0_f32, 520.0] {
+            let mut cfg = full_cfg();
+            cfg.provider = Provider::Qwen;
+            cfg.qwen.model = "qwen-audio-3.1-asr-flash-streaming".into();
+            let opt = probe_tab(cfg, w, 1800.0, |_| {}, Tab::Options);
+            let label_ctrl = |label: &str| -> (f32, f32) {
+                let t = skin_text(&opt, label);
+                let cy = t.y + t.h * 0.5;
+                let mut rs: Vec<&RectI> = opt
+                    .rects
+                    .iter()
+                    .filter(|r| {
+                        r.fill == Palette::of(false).field.to_array()
+                            && r.x > t.x + 20.0
+                            && r.w > 30.0
+                            && (20.0..=45.0).contains(&r.h)
+                            && cy >= r.y - 2.0
+                            && cy <= r.y + r.h + 2.0
+                    })
+                    .collect();
+                assert!(!rs.is_empty(), "「{label}」右侧找不到控件");
+                rs.sort_by(|a, b| a.x.total_cmp(&b.x));
+                (
+                    rs[0].x,
+                    rs.iter().map(|r| r.x + r.w).fold(0.0_f32, f32::max),
+                )
+            };
+            let (silence_l, silence_r) = label_ctrl("停顿断句");
+            let (count_l, count_r) = label_ctrl("取最近 N 条");
+            assert!((count_l - silence_l).abs() <= 1.5 && (count_r - silence_r).abs() <= 1.5,
+                "w={w} 取最近 N 条控件边界 ({count_l:.1}, {count_r:.1}) 应与停顿断句 ({silence_l:.1}, {silence_r:.1}) 对齐");
+
+            let service = probe_tab(full_cfg(), w, 1200.0, |_| {}, Tab::Service);
+            let api_label = skin_text(&service, "API Key");
+            let api_cy = api_label.y + api_label.h * 0.5;
+            let input_h = service
+                .rects
+                .iter()
+                .filter(|r| {
+                    r.fill == Palette::of(false).field.to_array()
+                        && r.w > 200.0
+                        && (25.0..=40.0).contains(&r.h)
+                        && api_cy >= r.y
+                        && api_cy <= r.y + r.h
+                })
+                .map(|r| r.h)
+                .fold(f32::INFINITY, f32::min);
+            let hint = service
+                .texts
+                .iter()
+                .find(|t| t.s.contains("输入热词"))
+                .expect("应有热词提示");
+            let hcy = hint.y + hint.h * 0.5;
+            let tag_h = service
+                .rects
+                .iter()
+                .filter(|r| {
+                    r.fill == Palette::of(false).field.to_array()
+                        && r.w > 200.0
+                        && (20.0..=60.0).contains(&r.h)
+                        && hcy >= r.y
+                        && hcy <= r.y + r.h
+                })
+                .map(|r| r.h)
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                (tag_h - input_h).abs() <= 4.0,
+                "w={w} 热词框高 {tag_h:.1} 与普通输入框高 {input_h:.1} 差太多"
+            );
+        }
+    }
+
+    #[test]
+    fn skin_batch1_three_option_segments_match() {
+        for dark in [false, true] {
+            for w in [640.0_f32, 520.0] {
+                let snap =
+                    probe_with_theme(full_cfg(), w, 1800.0, dark, |_| {}, Tab::General, |_| {});
+                let cards = skin_cards(&snap, Palette::of(dark).card.to_array());
+                let groups = [
+                    ["小", "中", "大"],
+                    ["快 0.3 秒", "标准 0.45 秒", "慢 0.6 秒"],
+                ];
+                for labels in groups {
+                    let mut rects: Vec<RectI> =
+                        labels.iter().map(|l| skin_btn_rect(&snap, l)).collect();
+                    rects.sort_by(|a, b| a.x.total_cmp(&b.x));
+                    let r0 = rects[0].clone();
+                    let card = cards
+                        .iter()
+                        .find(|c| r0.y >= c.y && r0.y < c.y + c.h)
+                        .expect("分段按钮应在卡片内");
+                    let inner_right = card.x + card.w - 19.0;
+                    for r in &rects {
+                        assert!(
+                            (r.w - 104.0).abs() <= 0.8,
+                            "三选一按钮宽应统一为 104，实测 {:.1}",
+                            r.w
+                        );
+                    }
+                    for pair in rects.windows(2) {
+                        let gap = pair[1].x - (pair[0].x + pair[0].w);
+                        assert!(
+                            (gap - 6.0).abs() <= 0.8,
+                            "三选一段间净间距应为 6，实测 {gap:.1}"
+                        );
+                    }
+                    let right = rects[2].x + rects[2].w;
+                    assert!((right - inner_right).abs() <= 1.0,
+                        "dark={dark} w={w} 三选一组右缘 {right:.1} 应与卡片内容右沿 {inner_right:.1} 对齐");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn skin_batch1_buttons_and_typography_tokens() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let style = ctx.global_style();
+        assert!(
+            (egui::TextStyle::Small.resolve(&style).size - 12.0).abs() < 0.01,
+            "辅助说明字号应统一为 12px"
+        );
+
+        let p = Palette::of(false);
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                apply_widget_style(ui, &p);
+                let ghost = ghost_button(ui, &p, "取消");
+                assert!(
+                    (ghost.rect.height() - 32.0).abs() <= 0.5,
+                    "ghost 取消按钮高度应为 32，实测 {:.1}",
+                    ghost.rect.height()
+                );
+                let danger_small = soft_danger_button(ui, &p, "清空", 64.0, 30.0, true);
+                assert!(
+                    (danger_small.rect.height() - 30.0).abs() <= 0.5,
+                    "请求 30 高的危险按钮实测高度应准确，实测 {:.1}",
+                    danger_small.rect.height()
+                );
+                ui.add_enabled_ui(false, |ui| {
+                    primary_button(ui, &p, "启用…", 76.0, 30.0);
+                });
+            },
+        );
+        let mut snap = Snapshot {
+            w: 600.0,
+            h: 200.0,
+            texts: Vec::new(),
+            rects: Vec::new(),
+        };
+        for cs in &out.shapes {
+            walk(&cs.shape, &mut snap);
+        }
+        // ghost 取消按钮的文字周围不应有实色灰底矩形
+        let gtext = skin_text(&snap, "取消");
+        let (gx, gy) = (gtext.x + gtext.w * 0.5, gtext.y + gtext.h * 0.5);
+        assert!(
+            !snap.rects.iter().any(|r| r.w < 200.0
+                && r.h > 15.0
+                && r.h < 40.0
+                && gx >= r.x
+                && gx <= r.x + r.w
+                && gy >= r.y
+                && gy <= r.y + r.h
+                && r.fill != p.primary.to_array()),
+            "ghost 按钮应为无底色的安静按钮"
+        );
+        // 禁用的紫色主按钮不应再使用高饱和紫色底
+        let primary_like = snap
+            .rects
+            .iter()
+            .filter(|r| (r.w - 76.0).abs() < 2.0 && (r.h - 30.0).abs() < 2.0);
+        for r in primary_like {
+            let [rr, gg, bb, _] = r.fill;
+            let span = rr.max(gg).max(bb) - rr.min(gg).min(bb);
+            assert!(
+                span <= 18,
+                "禁用主按钮底色应接近中性灰，实际 rgba={:?}",
+                r.fill
+            );
+        }
+        // 深浅色边框都应比原先更清楚，同时保持柔和
+        for dark in [false, true] {
+            let pal = Palette::of(dark);
+            assert!(
+                contrast_ratio(pal.border, pal.card) >= 1.45,
+                "dark={dark} 卡片边框对比度不足：{:.2}",
+                contrast_ratio(pal.border, pal.card)
+            );
+        }
+    }
+
+    #[test]
+    fn skin_batch1_modal_group_widths_are_exact() {
+        type Case = (Vec<(&'static str, u8, f32)>, f32);
+        let cases: Vec<Case> = vec![
+            (
+                vec![("取消", 0, 72.0), ("清空", 2, 64.0)],
+                72.0 + 8.0 + 64.0,
+            ),
+            (
+                vec![("取消", 0, 72.0), ("全部清除", 2, 84.0)],
+                72.0 + 8.0 + 84.0,
+            ),
+            (
+                vec![("取消", 0, 72.0), ("导入并生效", 1, 112.0)],
+                72.0 + 8.0 + 112.0,
+            ),
+            (
+                vec![("取消", 0, 72.0), ("确认卸载", 2, 96.0)],
+                72.0 + 8.0 + 96.0,
+            ),
+            (
+                vec![("取消", 0, 72.0), ("安装", 1, 96.0)],
+                72.0 + 8.0 + 96.0,
+            ),
+            (
+                vec![("取消", 0, 72.0), ("现在更新", 1, 104.0)],
+                72.0 + 8.0 + 104.0,
+            ),
+            (
+                vec![
+                    ("稍后", 0, 72.0),
+                    ("保存并重启", 1, 116.0),
+                    ("立刻重启", 1, 104.0),
+                ],
+                72.0 + 116.0 + 104.0 + 16.0,
+            ),
+            (
+                vec![
+                    ("取消", 0, 72.0),
+                    ("不保存", 0, 72.0),
+                    ("保存并关闭", 1, 104.0),
+                ],
+                72.0 * 2.0 + 8.0 * 2.0 + 104.0,
+            ),
+        ];
+        for (spec, group_w) in cases {
+            let ctx = egui::Context::default();
+            crate::setup_cjk_font(&ctx);
+            setup_style(&ctx);
+            let p = Palette::of(false);
+            let mut measured = Vec::new();
+            let mut expected_right = 0.0_f32;
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 120.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    apply_widget_style(ui, &p);
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(Rect::from_min_size(
+                                Pos2::new(20.0, 20.0),
+                                Vec2::new(380.0, 60.0),
+                            ))
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    expected_right = child.max_rect().right();
+                    modal_footer(&mut child, group_w, |ui| {
+                        for (label, kind, w) in &spec {
+                            let r = match kind {
+                                0 => ghost_button(ui, &p, label),
+                                1 => primary_button(ui, &p, label, *w, 32.0),
+                                _ => soft_danger_button(ui, &p, label, *w, 32.0, true),
+                            };
+                            measured.push((r.rect, *w));
+                        }
+                    });
+                },
+            );
+            assert_eq!(measured.len(), spec.len());
+            for (i, (r, expected_w)) in measured.iter().enumerate() {
+                let want_w = if spec[i].1 == 0 { 72.0 } else { *expected_w };
+                assert!(
+                    (r.width() - want_w).abs() <= 0.6 && (r.height() - 32.0).abs() <= 0.6,
+                    "弹窗按钮「{}」尺寸异常：实测 {:.1}x{:.1} 预期 {:.1}x32",
+                    spec[i].0,
+                    r.width(),
+                    r.height(),
+                    want_w
+                );
+                if i > 0 {
+                    let gap = r.left() - measured[i - 1].0.right();
+                    assert!(
+                        (gap - 8.0).abs() <= 0.5,
+                        "弹窗按钮间距应为 8，实测 {gap:.2}"
+                    );
+                }
+            }
+            let right = measured.last().unwrap().0.right();
+            assert!((right - expected_right).abs() <= 0.6,
+                "按钮组最右缘 {right:.2} 应贴齐弹窗内容右沿 {expected_right:.2}（组宽参数 {group_w}）");
+        }
+    }
+
+    fn soft_hex32(s: &str) -> Color32 {
+        let h = s.trim_start_matches('#');
+        Color32::from_rgb(
+            u8::from_str_radix(&h[0..2], 16).unwrap(),
+            u8::from_str_radix(&h[2..4], 16).unwrap(),
+            u8::from_str_radix(&h[4..6], 16).unwrap(),
+        )
+    }
+
+    #[test]
+    fn soft_theme_palettes_match_spec_and_wcag_contrast() {
+        let specs = [
+            (
+                ThemeMode::LightBlue,
+                (
+                    "#E0ECF6", "#F3F8FC", "#E7F0F8", "#BDD2E3", "#2F6B99", "#192B3B",
+                ),
+            ),
+            (
+                ThemeMode::Beige,
+                (
+                    "#ECE5D7", "#FAF6EE", "#F2ECE1", "#D8CCB8", "#7D5430", "#2E261D",
+                ),
+            ),
+            (
+                ThemeMode::LightGreen,
+                (
+                    "#E0EEE5", "#F3F9F5", "#E7F2EB", "#BFD6C9", "#2C7652", "#1B3323",
+                ),
+            ),
+        ];
+        for (mode, (bg, card, field, border, primary, text)) in specs {
+            let p = Palette::for_mode(mode);
+            assert_eq!(p.bg, soft_hex32(bg), "{mode:?} bg 色值");
+            assert_eq!(p.card, soft_hex32(card), "{mode:?} card 色值");
+            assert_eq!(p.field, soft_hex32(field), "{mode:?} field 色值");
+            assert_eq!(p.border, soft_hex32(border), "{mode:?} border 色值");
+            assert_eq!(p.primary, soft_hex32(primary), "{mode:?} primary 色值");
+            assert_eq!(p.text, soft_hex32(text), "{mode:?} text 色值");
+        }
+
+        for mode in [
+            ThemeMode::Light,
+            ThemeMode::Dark,
+            ThemeMode::LightBlue,
+            ThemeMode::Beige,
+            ThemeMode::LightGreen,
+        ] {
+            let p = Palette::for_mode(mode);
+            let mut bad = Vec::new();
+            let mut ck = |what: &str, fg: Color32, surf: Color32| {
+                let r = contrast_ratio(fg, surf);
+                if r < 4.5 {
+                    bad.push(format!("{what}={r:.2}"));
+                }
+            };
+            for (sn, s) in [("card", p.card), ("field", p.field), ("bg", p.bg)] {
+                ck(&format!("text/{sn}"), p.text, s);
+                ck(&format!("muted/{sn}"), p.muted, s);
+            }
+            for (sn, s) in [("card", p.card), ("bg", p.bg)] {
+                for (n, c) in [("ok", p.ok), ("warn", p.warn), ("danger", p.danger)] {
+                    ck(&format!("{n}/{sn}"), c, s);
+                    ck(&format!("{n}/pill_{sn}"), c, tint_over(s, c));
+                }
+            }
+            ck("white/primary", Color32::WHITE, p.primary);
+            ck("accent/card", p.accent, p.card);
+            ck("accent/tint", p.accent, tint_over(p.card, p.accent));
+            // 禁用主按钮按不透明 p.field 底 + p.muted 字直接绘制（不走外层透明度）
+            ck("disabled_primary_text", p.muted, p.field);
+            assert!(bad.is_empty(), "{mode:?} 对比度不达标：{bad:?}");
+            assert!(contrast_ratio(p.border, p.card) >= 1.4, "{mode:?} 边框太浅");
+            assert_eq!(p.muted.to_array()[3], 255, "{mode:?} muted 必须不透明");
+        }
+    }
+
+    fn soft_probe_render(mode: ThemeMode) -> (Snapshot, bool) {
+        let ctx = egui::Context::default();
+        crate::setup_cjk_font(&ctx);
+        setup_style(&ctx);
+        apply_theme(&ctx, mode);
+        let mut app = test_util::app(Config::default(), |_| {});
+        app.tab = Tab::Service;
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 900.0))),
+                ..Default::default()
+            },
+            |ui| app.ui(ui),
+        );
+        let dark_mode = ctx.global_style().visuals.dark_mode;
+        let mut snap = Snapshot {
+            w: 640.0,
+            h: 900.0,
+            texts: Vec::new(),
+            rects: Vec::new(),
+        };
+        for cs in &out.shapes {
+            walk(&cs.shape, &mut snap);
+        }
+        (snap, dark_mode)
+    }
+
+    #[test]
+    fn soft_apply_theme_renders_matching_palette_and_egui_mode() {
+        let cases = [
+            (ThemeMode::Light, "#FFFFFF", "#5B21B6", false),
+            (ThemeMode::Dark, "#191822", "#7A50EE", true),
+            (ThemeMode::LightBlue, "#F3F8FC", "#2F6B99", false),
+            (ThemeMode::Beige, "#FAF6EE", "#7D5430", false),
+            (ThemeMode::LightGreen, "#F3F9F5", "#2C7652", false),
+        ];
+        for (mode, card_hex, primary_hex, want_dark) in cases {
+            let (snap, dark_mode) = soft_probe_render(mode);
+            assert_eq!(dark_mode, want_dark, "{mode:?} egui dark_mode 明暗模式不对");
+            let want_card = soft_hex32(card_hex).to_array();
+            let want_primary = soft_hex32(primary_hex).to_array();
+            assert!(snap.rects.iter().any(|r| r.fill == want_card && r.w > 500.0),
+                "{mode:?} 页面实际卡片底色应为 {card_hex}（若仍是默认白/紫，说明 app.ui 只按 dark_mode 取了默认色）");
+            assert!(
+                snap.rects
+                    .iter()
+                    .any(|r| r.fill == want_primary && (r.w - 68.0).abs() < 3.0),
+                "{mode:?} 页面主按钮底色应为 {primary_hex}"
+            );
+        }
+    }
+
+    #[test]
+    fn soft_theme_picker_2x3_grid_and_click_in_memory() {
+        let ctx = egui::Context::default();
+        crate::setup_cjk_font(&ctx);
+        setup_style(&ctx);
+        apply_theme(&ctx, ThemeMode::Light);
+        let p = Palette::for_mode(ThemeMode::Light);
+        let labels = ["跟随系统", "浅紫", "浅蓝", "米白", "浅绿", "深色"];
+        let last_ret = std::cell::Cell::new(None::<ThemeMode>);
+        let frame = |cur: &mut ThemeMode, events: Vec<egui::Event>, t: f64| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 300.0))),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    apply_widget_style(ui, &p);
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(Rect::from_min_size(
+                                Pos2::new(30.0, 20.0),
+                                Vec2::new(570.0, 240.0),
+                            ))
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    child.set_width(570.0);
+                    let r = theme_picker(&mut child, &p, cur);
+                    last_ret.set(r);
+                },
+            )
+        };
+        let mut cur = ThemeMode::Beige;
+        let out = frame(&mut cur, vec![], 0.0);
+        let mut snap = Snapshot {
+            w: 700.0,
+            h: 300.0,
+            texts: Vec::new(),
+            rects: Vec::new(),
+        };
+        for cs in &out.shapes {
+            walk(&cs.shape, &mut snap);
+        }
+        let mut row0: Vec<RectI> = Vec::new();
+        let mut row1: Vec<RectI> = Vec::new();
+        for (i, l) in labels.iter().enumerate() {
+            let r = skin_btn_rect(&snap, l);
+            assert!(
+                (r.h - 36.0).abs() <= 0.8,
+                "主题色板按钮高度应统一 36，实测 {:.1}",
+                r.h
+            );
+            if i < 3 {
+                row0.push(r);
+            } else {
+                row1.push(r);
+            }
+        }
+        row0.sort_by(|a, b| a.x.total_cmp(&b.x));
+        row1.sort_by(|a, b| a.x.total_cmp(&b.x));
+        for row in [&row0, &row1] {
+            assert!(
+                (row[0].x - 30.0).abs() <= 1.0 && (row[2].x + row[2].w - 600.0).abs() <= 1.0,
+                "每行三格必须贴齐容器左右边界 30..600：实际 {:.1}..{:.1}",
+                row[0].x,
+                row[2].x + row[2].w
+            );
+            for pair in row.windows(2) {
+                assert!((pair[0].w - row[0].w).abs() <= 0.8, "同一行三格必须等宽");
+                assert!(
+                    (pair[1].x - (pair[0].x + pair[0].w) - 8.0).abs() <= 0.8,
+                    "三格横向净间距应为 8"
+                );
+            }
+        }
+        for i in 0..3 {
+            assert!(
+                (row1[i].x - row0[i].x).abs() <= 1.0,
+                "上下两行同列必须左对齐"
+            );
+        }
+        assert!(
+            (row1[0].y - (row0[0].y + row0[0].h) - 8.0).abs() <= 0.8,
+            "两行纵向净间距应为 8"
+        );
+        let beige_btn = skin_btn_rect(&snap, "米白");
+        assert_eq!(
+            beige_btn.fill,
+            tint_over(p.card, p.accent).to_array(),
+            "当前选中的米白主题按钮应有选中底"
+        );
+
+        // 纯内存点击「浅蓝」「深色」「跟随系统」：不经过 SettingsApp，不写任何配置文件
+        for (idx, (label, want)) in [
+            ("浅蓝", ThemeMode::LightBlue),
+            ("深色", ThemeMode::Dark),
+            ("跟随系统", ThemeMode::System),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = skin_btn_rect(&snap, label);
+            let pos = Pos2::new(r.x + r.w * 0.5, r.y + r.h * 0.5);
+            let base = 1.0 + idx as f64 * 0.5;
+            let _ = frame(
+                &mut cur,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ],
+                base,
+            );
+            assert_eq!(cur, want, "点击「{label}」后选择器当前值应变成对应主题");
+            assert_eq!(
+                last_ret.get(),
+                Some(want),
+                "点击「{label}」返回值应回报被选中的主题"
+            );
+        }
+    }
+
+    #[test]
+    fn discard_changes_restores_persistent_hook_state() {
+        let _guard = hotkey::PERSISTENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut app = test_util::app(Config::default(), |_| {});
+        assert_eq!(hotkey::persistent_snapshot_for_tests().1, "double:ctrl");
+
+        // 未保存关掉持久开关 + 改掉手势并立即应用到钩子
+        app.edit.persistent.enabled = false;
+        app.apply_persistent_to_hook();
+        assert!(
+            !hotkey::persistent_snapshot_for_tests().0,
+            "前置：临时关闭后运行时钩子确实关了"
+        );
+
+        // 选「不保存」：界面和钩子都必须回到已保存的开启 + 默认双击 Ctrl
+        app.discard_changes();
+        assert!(app.edit.persistent.enabled);
+        let (hook_on, hook_start) = hotkey::persistent_snapshot_for_tests();
+        assert!(
+            hook_on,
+            "选「不保存」后持久输入钩子必须恢复已保存的开启状态"
+        );
+        assert_eq!(hook_start, "double:ctrl", "钩子手势也必须回滚到已保存手势");
+
+        // 开关保持开但手势未保存被改，丢弃时同样回滚手势
+        app.edit.persistent.start = "combo:ctrl+alt".into();
+        app.apply_persistent_to_hook();
+        assert_eq!(hotkey::persistent_snapshot_for_tests().1, "combo:ctrl+alt");
+        app.discard_changes();
+        assert_eq!(hotkey::persistent_snapshot_for_tests().1, "double:ctrl");
+    }
+
+    #[test]
+    fn plugin_hotkey_save_rejects_persistent_gesture_conflict() {
+        assert!(
+            persistent_allows_plugin(true, "combo:ctrl+alt", None, "ctrl+win", "ctrl+alt").is_err()
+        );
+        assert!(
+            persistent_allows_plugin(false, "combo:ctrl+alt", None, "ctrl+win", "ctrl+alt").is_ok()
+        );
+        assert!(
+            persistent_allows_plugin(true, "double:ctrl", None, "ctrl+win", "ctrl+alt").is_ok()
+        );
+
+        let _guard = hotkey::PERSISTENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut cfg = Config::default();
+        cfg.persistent.start = "combo:ctrl+alt".into();
+        let mut app = test_util::app(cfg.clone(), |_| {});
+        app.saved = cfg.clone();
+
+        let cand = hotkey::parse("ctrl+alt").unwrap();
+        let save_called = std::cell::Cell::new(false);
+        app.save_plugin_hotkey_with(cand, |_| {
+            save_called.set(true);
+            Ok(())
+        });
+        assert!(!save_called.get(), "与持久手势冲突的插件快捷键绝不能写盘");
+        assert_eq!(
+            app.saved.plugin_voice.hotkey, cfg.plugin_voice.hotkey,
+            "保存被拒时旧插件快捷键保持不变"
+        );
+        assert!(
+            app.plugin_hotkey_error
+                .as_deref()
+                .is_some_and(|e| e.contains("冲突")),
+            "拒绝时必须把冲突原因显示给用户：{:?}",
+            app.plugin_hotkey_error
+        );
+
+        let ok_cand = hotkey::parse("alt+f2").unwrap();
+        let ok_called = std::cell::Cell::new(false);
+        app.save_plugin_hotkey_with(ok_cand, |_| {
+            ok_called.set(true);
+            Ok(())
+        });
+        assert!(ok_called.get(), "不冲突的新快捷键应照常保存");
+        assert_eq!(app.saved.plugin_voice.hotkey, ok_cand.to_config());
+
+        // 开启插件语音总开关时，也不能把与持久手势冲突的已存组合直接落盘生效
+        let mut cfg2 = Config::default();
+        cfg2.persistent.start = "combo:ctrl+alt".into();
+        cfg2.plugin_voice.enabled = false;
+        cfg2.plugin_voice.hotkey = "ctrl+alt".into();
+        let mut app2 = test_util::app(cfg2.clone(), |_| {});
+        app2.saved = cfg2;
+        let enable_saved = std::cell::Cell::new(false);
+        app2.set_plugin_voice_enabled_with(true, |_| {
+            enable_saved.set(true);
+            Ok(())
+        });
+        assert!(
+            !enable_saved.get(),
+            "开启插件语音时若与持久手势冲突也不能直接落盘"
+        );
+        hotkey::set_persistent(true, hotkey::Gesture::parse("double:ctrl").ok(), None, 450);
     }
 }

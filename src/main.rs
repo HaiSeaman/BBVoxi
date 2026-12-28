@@ -133,18 +133,35 @@ const TRAY_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
 /// 跨实例唤醒：第二个实例通过命名事件通知第一个实例打开设置窗。
 /// 事件创建失败只损失该功能（返回 None），不影响主流程。
+/// 测试进程用独立事件名：避免跑测试时与正在运行的正式 BBVoxi 互相抢唤醒或弹它的窗口。
+/// `#[cfg(not(test))]` 分支保持正式版名字不变。
+fn wake_event_name() -> &'static str {
+    #[cfg(test)]
+    {
+        "BBVoxi_ShowSettings_TestOnly"
+    }
+    #[cfg(not(test))]
+    {
+        "BBVoxi_ShowSettings"
+    }
+}
+
 struct WakeEvent(windows::Win32::Foundation::HANDLE);
 
 impl WakeEvent {
     /// 首个实例：创建命名事件，之后在 UI 帧循环里轮询
     fn create() -> Option<Self> {
         use windows::Win32::System::Threading::CreateEventW;
+        let wide: Vec<u16> = wake_event_name()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         unsafe {
             match CreateEventW(
                 None,
                 false, // 自动复位：一次唤醒只弹一次窗
                 false,
-                windows::core::w!("BBVoxi_ShowSettings"),
+                windows::core::PCWSTR(wide.as_ptr()),
             ) {
                 Ok(h) if !h.is_invalid() => Some(Self(h)),
                 _ => None,
@@ -156,10 +173,12 @@ impl WakeEvent {
     /// 置位它即可唤醒首个实例；句柄随本进程退出自动回收
     fn signal_running_instance() {
         use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+        let wide: Vec<u16> = wake_event_name()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         unsafe {
-            if let Ok(h) =
-                CreateEventW(None, false, false, windows::core::w!("BBVoxi_ShowSettings"))
-            {
+            if let Ok(h) = CreateEventW(None, false, false, windows::core::PCWSTR(wide.as_ptr())) {
                 let _ = SetEvent(h);
             }
         }
@@ -1331,8 +1350,16 @@ mod tests {
 
     /// 唤醒机制的内核对象语义（不启 UI、不开窗口）：
     /// 同名事件是同一个内核对象；置位后 poll 能看到一次，且自动复位
-    /// （一次唤醒只弹一次窗）。注意：跑测试时若 BBVoxi 正在运行，
-    /// 对方也会轮询同一事件，此测试可能出现竞态失败——属环境问题。
+    /// （一次唤醒只弹一次窗）。测试事件名与正式版隔离，正式软件开着也不影响本测试。
+    #[test]
+    fn wake_event_test_name_is_isolated_from_production() {
+        assert_ne!(
+            wake_event_name(),
+            "BBVoxi_ShowSettings",
+            "测试进程必须使用独立唤醒事件名，不能与正在运行的正式软件抢事件或弹它的窗口"
+        );
+    }
+
     #[test]
     fn wake_event_signal_is_seen_once_and_auto_resets() {
         let first = WakeEvent::create().expect("创建命名事件应成功");
