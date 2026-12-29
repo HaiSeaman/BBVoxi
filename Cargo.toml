@@ -43,7 +43,12 @@ name = "bbvoxi"
 # 云端恢复明文密钥提醒、导入/恢复两列摘要网格、历史空态引导卡、Win11 标题栏随主题色同步）+
 # AI 翻译插件源码 Bug 修复（弹窗首帧关闭、开关整行可点、warn_fg_color、粗体兜底；插件版本仍 1.0.1）；
 # 左上角 Logo、6 页签结构与卡片归属、KPI 15px、录音悬浮条与 plugin manager 均未改动。
-version = "1.10.6"
+# 1.10.7：修复单测误覆盖真实 %APPDATA%\BBVoxi\config.json 导致发版后 API Key 与 WebDAV 丢失的严重 Bug：
+# storage::data_dir() 与 backup::default_path() 在 cfg(test) 下硬拦截（if cfg!(test) panic，零额外警告），
+# SettingsApp 增加 config_path 注入并统一收口全部 10 处写盘点；修复 UI 单测未隔离配置路径；
+# Config::save_to 在凭据/WebDAV 被改动或清空前原子保留 config.prev.json 滚动快照（失败中止清空覆盖），
+# load_from 对空配置且存在快照写入恢复提示日志；导出/导入按钮补充备份路径悬停提示。
+version = "1.10.7"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "BBVoxi - Windows 语音输入法：按住快捷键说话，松开即自动输入；支持 XIME 设备互联、局域网 P2P 与 WebDAV 云端剪贴板同步（文字/图片）"

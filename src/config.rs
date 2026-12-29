@@ -1035,6 +1035,14 @@ fn load_from(file: &std::path::Path) -> Result<(Config, bool)> {
                     crate::log::log(format!("升级配置后写回失败（下次启动会再试一遍）: {e}"));
                 }
             }
+            if is_main_config_path(file)
+                && !has_any_credential_or_webdav(&cfg)
+                && file.with_file_name(PREV_CONFIG_FILE_NAME).is_file()
+            {
+                crate::log::log(
+                    "当前配置中未填写 API Key 或 WebDAV，但检测到历史快照 config.prev.json，如非主动清空可查看恢复",
+                );
+            }
             Ok((cfg, false))
         }
         Err(e) => {
@@ -1167,6 +1175,108 @@ pub(crate) fn normalize_imported(mut cfg: Config) -> Config {
     cfg
 }
 
+const PREV_CONFIG_FILE_NAME: &str = "config.prev.json";
+
+fn is_main_config_path(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("config.json"))
+}
+
+/// 配置中是否包含任意非空 ASR 凭据或 WebDAV 连接信息（含 DPAPI 密码密文）。
+fn has_any_credential_or_webdav(cfg: &Config) -> bool {
+    !cfg.qwen.api_key.trim().is_empty()
+        || !cfg.doubao.api_key.trim().is_empty()
+        || !cfg.tencent.app_id.trim().is_empty()
+        || !cfg.tencent.secret_id.trim().is_empty()
+        || !cfg.tencent.secret_key.trim().is_empty()
+        || !cfg.tencent.api_key.trim().is_empty()
+        || !cfg.webdav.server_url.trim().is_empty()
+        || !cfg.webdav.username.trim().is_empty()
+        || !cfg.webdav.remote_path.trim().is_empty()
+        || !cfg.webdav.password_enc.trim().is_empty()
+}
+
+/// 返回 `(是否需要备份旧文件, 是否有凭据/WebDAV 从非空变空)`。
+///
+/// 注意：DPAPI 每次加密都会加入随机盐，因此这里不直接比较密文字符串，
+/// 只比较明文凭据字段与 WebDAV 地址/用户名/目录，以及「旧文件有密码密文而新文件没有」。
+fn credential_change(old: &Config, next: &Config) -> (bool, bool) {
+    if !has_any_credential_or_webdav(old) {
+        return (false, false);
+    }
+    let pairs = [
+        (old.qwen.api_key.trim(), next.qwen.api_key.trim()),
+        (old.doubao.api_key.trim(), next.doubao.api_key.trim()),
+        (old.tencent.app_id.trim(), next.tencent.app_id.trim()),
+        (old.tencent.secret_id.trim(), next.tencent.secret_id.trim()),
+        (
+            old.tencent.secret_key.trim(),
+            next.tencent.secret_key.trim(),
+        ),
+        (old.tencent.api_key.trim(), next.tencent.api_key.trim()),
+        (old.webdav.server_url.trim(), next.webdav.server_url.trim()),
+        (old.webdav.username.trim(), next.webdav.username.trim()),
+        (
+            old.webdav.remote_path.trim(),
+            next.webdav.remote_path.trim(),
+        ),
+    ];
+    let dropped_text = pairs.iter().any(|(a, b)| !a.is_empty() && b.is_empty());
+    let changed_text = pairs.iter().any(|(a, b)| !a.is_empty() && a != b);
+    let dropped_pw =
+        !old.webdav.password_enc.trim().is_empty() && next.webdav.password_enc.trim().is_empty();
+    (changed_text || dropped_pw, dropped_text || dropped_pw)
+}
+
+/// 覆盖正式的 `config.json` 前，若旧文件含有凭据/WebDAV 且即将被改动或清空，
+/// 先原子保留一份原始副本 `config.prev.json`。
+fn maybe_backup_prev(path: &std::path::Path, next: &Config) -> Result<()> {
+    if !is_main_config_path(path) {
+        return Ok(());
+    }
+    let old_bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            crate::log::log(format!(
+                "保存配置前读取旧文件 {} 失败，跳过更新 config.prev.json：{e}",
+                path.display()
+            ));
+            return Ok(());
+        }
+    };
+    let Ok(old_cfg) = serde_json::from_slice::<Config>(&old_bytes) else {
+        // 旧文件已损坏时由 load_from 另存 .json.bad；这里绝不拿损坏内容覆盖上一份好快照
+        return Ok(());
+    };
+    let (changed, dropped) = credential_change(&old_cfg, next);
+    if !changed {
+        return Ok(());
+    }
+    let prev_path = path.with_file_name(PREV_CONFIG_FILE_NAME);
+    if let Err(e) = crate::storage::atomic_write(&prev_path, &old_bytes) {
+        if dropped {
+            return Err(e).with_context(|| {
+                format!(
+                    "保存配置前备份旧凭据到 {} 失败，已中止覆盖以防数据丢失",
+                    prev_path.display()
+                )
+            });
+        }
+        crate::log::log(format!(
+            "保存配置前更新上一份快照 {} 失败（继续保存）：{e}",
+            prev_path.display()
+        ));
+    } else if dropped {
+        crate::log::log(format!(
+            "检测到凭据或 WebDAV 配置被清空/减少，已先将旧配置备份至 {}",
+            prev_path.display()
+        ));
+    }
+    Ok(())
+}
+
 impl Config {
     /// 去掉接口地址 / 模型名 / 资源 ID / 各家密钥与腾讯实时凭据的首尾空白。
     ///
@@ -1207,6 +1317,7 @@ impl Config {
         // 绝不能把 WebDAV 明文密码写进配置文件：在内存副本里先用 DPAPI 加密成密文再序列化
         let mut disk = self.clone();
         disk.webdav.seal_password()?;
+        maybe_backup_prev(path, &disk)?;
         let json = serde_json::to_string_pretty(&disk)?;
         crate::storage::atomic_write(path, json.as_bytes())?;
         Ok(())
@@ -2173,10 +2284,9 @@ mod tests {
 
     #[test]
     fn save_creates_dir_and_roundtrips() {
-        let path = std::env::temp_dir()
-            .join("bbvoxi_selftest")
-            .join("config.json");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let dir = std::env::temp_dir().join(format!("bbvoxi_selftest_{}", uuid::Uuid::new_v4()));
+        let path = dir.join("config.json");
+        let _ = std::fs::remove_dir_all(&dir);
         let cfg = Config {
             provider: Provider::Doubao,
             ..Default::default()
@@ -2184,6 +2294,88 @@ mod tests {
         cfg.save_to(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_backs_up_config_prev_only_when_credentials_or_webdav_change_or_drop() {
+        let dir = std::env::temp_dir().join(format!("bbvoxi_prev_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let prev = dir.join(PREV_CONFIG_FILE_NAME);
+
+        // 1) 初次写入有凭据配置：没有旧文件，不生成 config.prev.json
+        let mut cfg = Config::default();
+        cfg.qwen.api_key = "sk-qwen-a".into();
+        cfg.webdav.server_url = "https://dav.example.com/dav/".into();
+        cfg.webdav.username = "alice".into();
+        cfg.webdav.password = "pw-secret".into();
+        cfg.save_to(&path).unwrap();
+        assert!(!prev.exists());
+
+        // 2) 仅切换主题（DPAPI 密文因随机盐会变化）：不应触发无意义的快照覆盖
+        cfg.theme = ThemeMode::Dark;
+        cfg.save_to(&path).unwrap();
+        assert!(
+            !prev.exists(),
+            "仅改主题（凭据/WebDAV 未变）不应写 config.prev.json"
+        );
+
+        // 3) 仅新增另一家密钥（旧凭据未改未删）：不触发快照
+        cfg.doubao.api_key = "sk-doubao-a".into();
+        cfg.save_to(&path).unwrap();
+        assert!(!prev.exists());
+
+        // 4) 覆盖成空配置：必须先保留含旧凭据与密文的 config.prev.json
+        let before_wipe = std::fs::read_to_string(&path).unwrap();
+        Config::default().save_to(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&prev).unwrap(), before_wipe);
+
+        // 5) 再次保存空配置：旧文件已无凭据，绝不能冲掉 config.prev.json
+        let empty_dark = Config {
+            theme: ThemeMode::LightBlue,
+            ..Default::default()
+        };
+        empty_dark.save_to(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&prev).unwrap(), before_wipe);
+
+        // 6) 非 config.json 文件名（如 config.before-import.json）不产生 config.prev.json
+        let other = dir.join("config.before-import.json");
+        let other_prev = dir.join("config.before-import.prev.json");
+        cfg.save_to(&other).unwrap();
+        Config::default().save_to(&other).unwrap();
+        assert!(!other_prev.exists());
+
+        // 7) 更换现有密钥时应更新 config.prev.json 为更换前内容
+        cfg.save_to(&path).unwrap();
+        let before_rotate = std::fs::read_to_string(&path).unwrap();
+        let mut rotated = cfg.clone();
+        rotated.qwen.api_key = "sk-qwen-b".into();
+        rotated.save_to(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&prev).unwrap(), before_rotate);
+
+        // 8) 仅清空 WebDAV 密码（保留地址与用户名）也必须先备份
+        let before_pw_drop = std::fs::read_to_string(&path).unwrap();
+        let mut dropped_pw = rotated.clone();
+        dropped_pw.webdav.password.clear();
+        dropped_pw.save_to(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&prev).unwrap(), before_pw_drop);
+
+        // 9) 凭据即将被清空但 config.prev.json 不可写（设为目录）：中止覆盖，保护原 config.json
+        let _ = std::fs::remove_file(&prev);
+        std::fs::create_dir(&prev).unwrap();
+        let protected_before = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            Config::default().save_to(&path).is_err(),
+            "清空凭据前备份失败必须中止覆盖"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            protected_before,
+            "中止后原 config.json 必须完整无损"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

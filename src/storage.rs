@@ -7,7 +7,14 @@
 use std::path::{Path, PathBuf};
 
 /// 程序的数据目录：`{系统配置目录}/BBVoxi`
+///
+/// 单元测试下严禁访问真实用户目录（与 `log.rs` 防止污染真实日志同一原则）：
+/// 曾有 UI 单测误点「保存」，直接覆盖了真实的 `%APPDATA%\BBVoxi\config.json`。
+/// 测试必须显式注入临时路径，而不是回落到这里。
 pub fn data_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        panic!("单元测试禁止调用 storage::data_dir() 访问真实用户数据目录，请显式传入临时路径");
+    }
     dirs::config_dir().map(|d| d.join("BBVoxi"))
 }
 
@@ -102,5 +109,11 @@ mod tests {
             "失败后临时文件必须删掉，不能留在磁盘上"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[should_panic(expected = "单元测试禁止调用 storage::data_dir()")]
+    fn data_dir_refuses_real_user_dir_in_tests() {
+        let _ = data_dir();
     }
 }

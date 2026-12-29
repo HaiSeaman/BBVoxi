@@ -58,6 +58,9 @@ impl ImportPreview {
 
 /// 默认备份文件路径：`{exe 所在目录}/bbvoxi-backup.json`
 pub fn default_path() -> Result<PathBuf> {
+    if cfg!(test) {
+        panic!("单元测试禁止调用 backup::default_path() 访问程序目录，请使用带路径的内部函数");
+    }
     let exe = std::env::current_exe().context("无法定位当前程序的位置")?;
     let dir = exe
         .parent()
@@ -536,6 +539,12 @@ mod tests {
         assert!(preview.has_any_key());
         assert_eq!(preview.app_version, env!("CARGO_PKG_VERSION"));
         assert!(!preview.exported_at.is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "单元测试禁止调用 backup::default_path()")]
+    fn default_path_refuses_exe_dir_in_tests() {
+        let _ = default_path();
     }
 
     /// 云端备份格式不对 / 损坏 / 版本较新 / 性能统计无效 / 快捷键非法都要拒绝。

@@ -3,7 +3,7 @@
 > 目标：把三家语音识别服务**官方真实支持**的可调功能，做成软件里看得见、拨得动、拨了真生效的开关；
 > 同时把现在那些「拨了也不接线」的假开关修掉。
 >
-> 核对时间：2026-12-15；最新增补：2026-12-30（v1.10.6 见 §三十四；v1.10.5 见 §三十三；v1.10.4 见 §三十二；v1.10.3 见 §三十一；v1.10.2 见 §三十；v1.10.1 见 §二十九；v1.10.0 修订见 §二十八；v1.10.0 见 §二十七；v1.9.2 见 §二十六；v1.9.1 见 §二十五；v1.9.0 见 §二十四；v1.8.2 见 §二十三；v1.8.1 见 §二十二；v1.8.0 见 §二十一）。官方文档随时会变，所有结论都标了来源链接（见文末）。
+> 核对时间：2026-12-15；最新增补：2026-12-30（v1.10.7 见 §三十五；v1.10.6 见 §三十四；v1.10.5 见 §三十三；v1.10.4 见 §三十二；v1.10.3 见 §三十一；v1.10.2 见 §三十；v1.10.1 见 §二十九；v1.10.0 修订见 §二十八；v1.10.0 见 §二十七；v1.9.2 见 §二十六；v1.9.1 见 §二十五；v1.9.0 见 §二十四；v1.8.2 见 §二十三；v1.8.1 见 §二十二；v1.8.0 见 §二十一）。官方文档随时会变，所有结论都标了来源链接（见文末）。
 >
 > **状态：已实施，随 v1.5.0（2026-12-15）发布。** 实施结果与偏差记录见 §5.4 与 §7 的说明；
 > 实际测试为 258 条通过 / 0 失败 / 8 条标 `ignore` 的手动用例。
@@ -1347,10 +1347,20 @@ HMAC-SHA1 签名；而 **腾讯云 TokenHub 大模型服务平台**的语音识�
 
 ---
 
-## 三十四、v1.10.6 补充：UI P0+P1 精修与插件 UI Bug 修复（2026-12-30，当前实现）
+## 三十四、v1.10.6 补充：UI P0+P1 精修与插件 UI Bug 修复（2026-12-30）
 
-> 本节是 v1.10.6 的现行状态说明。本版**不改动任何语音识别协议、模型、参数、开关字段、端点或请求构造**：`src/asr/`、`src/audio.rs`、`src/session.rs`、`src/hotkey.rs`、`src/config.rs`、`src/overlay.rs`、`src/plugins/manager.rs` 等源码零改动；§十九～§三十三 中的模型开关映射与双版本更新结论继续有效。配置版本仍为 3，`perf.json` 仍为 4，`history.json` 格式不变，直接依赖仍 24 个无增删，AI 翻译插件版本仍 1.0.1（源码修复 4 处 UI Bug，未重打插件 zip）。完整记录见 [RELEASE_v1.10.6.md](./RELEASE_v1.10.6.md)、[版本简介](./v1.10.6-版本简介.md)、[实现报告](./UI精修与插件Bug修复实现报告-v1.10.6.md) 与 [版本历史](./版本历史.md)。
+> 本节为 v1.10.6 历史状态说明。本版**不改动任何语音识别协议、模型、参数、开关字段、端点或请求构造**：`src/asr/`、`src/audio.rs`、`src/session.rs`、`src/hotkey.rs`、`src/config.rs`、`src/overlay.rs`、`src/plugins/manager.rs` 等源码零改动；§十九～§三十三 中的模型开关映射与双版本更新结论继续有效。配置版本仍为 3，`perf.json` 仍为 4，`history.json` 格式不变，直接依赖仍 24 个无增删，AI 翻译插件版本仍 1.0.1（源码修复 4 处 UI Bug，未重打插件 zip）。完整记录见 [RELEASE_v1.10.6.md](./RELEASE_v1.10.6.md)、[版本简介](./v1.10.6-版本简介.md)、[实现报告](./UI精修与插件Bug修复实现报告-v1.10.6.md) 与 [版本历史](./版本历史.md)。
 
 - **UI 精修（`src/ui.rs`）**：五套主题升级 v2 色板并新增 `ok_bg`/`warn_bg`/`danger_bg`/`toggle_off`；修复浅绿/米白撞色、浅色护眼主题表面明度反转及浅紫警告胶囊混色发灰；`R_CARD=12`/`R_CTRL=8`/`R_INNER=6` 四档圆角收敛；`secondary_button`/`soft_danger_button` 居中绘字、禁用危险按钮不透明中性灰；`toggle_glyph` 关闭态采用 `toggle_off`；`tabs_bar` 高 `30→32px` 并下移短线；10 处弹窗应用 `modal_frame`、调整更新完成/关窗按钮层级、插件弹窗补回中文能力/权限映射、导入/云端恢复改两列摘要网格并给云端恢复补充明文密钥提醒；历史空态改凹槽引导卡。左上角 Logo、6 页签结构与卡片归属、KPI 15px/`cell_h=72`/「累计」文案完全不变。
 - **标题栏与插件 Bug 修复**：`src/main.rs` 新增 Win11 `DWMWA_CAPTION_COLOR`/`DWMWA_TEXT_COLOR`（属性 35/36）与 `titlebar_state` 三元组缓存；`plugins/bbvoxi-ai-translator/src/ui.rs` 修复双弹窗首帧关闭、`toggle_row` 整行点击、`warn_fg_color = p.warn` 与粗体字族兜底。
 - **验证**：`rustfmt --check`（改动 Rust 文件）通过，主程序与插件 `clippy -D warnings` 零警告；主程序 `cargo test --locked` **793 passed / 0 failed / 21 ignored**，插件 **87 passed / 0 failed / 1 ignored**；本地产物 `dist\BBVoxi.exe` 11,679,232 字节 SHA-256 `7D5A47959E2EED895ACB01CF5B1B13F96F6B1F6309271ABFE53EBBFDAF556182`，`dist\BBVoxi-Setup.exe` 6,043,452 字节 SHA-256 `3E3D06B4ED23C409D7D41F6C10C4D91C05751486110D74CDFFD8AF1F222ABE12`（PE `1.10.6`）。未执行真实 GUI/安装/卸载/麦克风/SendInput 测试。
+
+---
+
+## 三十五、v1.10.7 补充：单测误覆盖真实配置 Bug 修复与滚动快照保护（2026-12-30，当前实现）
+
+> 本节是 v1.10.7 的现行状态说明。本版**不改动任何语音识别协议、模型、参数、开关字段、端点或请求构造**：`src/asr/`、`src/audio.rs`、`src/session.rs`、`src/hotkey.rs`、`src/overlay.rs`、`src/plugins/`、`plugins/` 等源码零改动；§十九～§三十四 中的模型开关映射、UI 精修与双版本更新结论继续有效。配置版本仍为 3，`perf.json` 仍为 4，`history.json` 格式不变，直接依赖仍 24 个无增删，AI 翻译插件版本仍 1.0.1。完整记录见 [RELEASE_v1.10.7.md](./RELEASE_v1.10.7.md)、[版本简介](./v1.10.7-版本简介.md)、[根因审查与修复报告](./配置丢失根因审查与修复报告-v1.10.7.md) 与 [版本历史](./版本历史.md)。
+
+- **根因**：`installer/BBVoxi.iss` 从不触碰 `%APPDATA%\BBVoxi`；v1.10.2 引入的单测 `price_entered_in_input_persists_and_shows_after_restart`（`src/ui.rs`）以 `Config::default()` 构造 `SettingsApp` 却只隔离了 `perf.json`，模拟点击底部「保存」时直接覆盖了真实的 `%APPDATA%\BBVoxi\config.json`。
+- **修复与加固**：`storage::data_dir()`（`src/storage.rs`）与 `backup::default_path()`（`src/backup.rs`）加入 `if cfg!(test)` 硬拦截（零额外警告）；`SettingsApp` 新增 `config_path` 注入并将全部 10 处写盘点收口至 `persist_config` / `before_import_backup_path` / `save_config_to_opt`；修复相关测试并新增 4 项回归测试；`Config::save_to`（`src/config.rs`）在凭据/WebDAV 改动或清空前原子保留 `config.prev.json` 滚动快照（规避 DPAPI 随机盐误判，清空前备份失败中止覆盖），`load_from` 空配置且存在快照时写日志提示。
+- **验证**：`rustfmt --check`（改动 4 文件）通过，`cargo clippy --all-targets --locked -- -D warnings` 零警告；`cargo test --locked` **797 passed / 0 failed / 21 ignored**（零警告），测试前后真实 `%APPDATA%\BBVoxi\config.json` SHA-256 与修改时间不变；本地产物 `dist\BBVoxi.exe` 11,740,160 字节 SHA-256 `B492CF0CE80321282290B5DF2575B6CF0B5F2D642B3EFD8024AFF075270CA1ED`，`dist\BBVoxi-Setup.exe` 6,052,647 字节 SHA-256 `E7416A90695CA33BCC7955F9C92177D38F8F1056AEE11119F3AD237BCCA2933E`（PE `1.10.7`）。未执行真实 GUI/安装/卸载/麦克风/SendInput 测试。

@@ -751,6 +751,10 @@ pub struct SettingsApp {
     perf_price_inputs: std::collections::HashMap<(Provider, String), String>,
     /// 性能统计页「全部清除」确认弹窗的目标（`None` = 没打开）
     perf_clear_confirm: Option<PerfClearKind>,
+    /// 配置文件目标路径（避免改动主构造签名）：
+    /// 生产环境为 `None`（走 `Config::save()` 即 `%APPDATA%\BBVoxi\config.json`）；
+    /// 单测注入临时路径，绝不碰真实用户配置。
+    config_path: Option<std::path::PathBuf>,
     /// 性能统计页麦克风的空闲探测结果（只读设备信息，不打开采集流）
     perf_mic_probe: Option<audio::MicProbe>,
     /// 上一次探测时用的麦克风选择：选择变了要重新探测（如换了一台设备）
@@ -829,6 +833,7 @@ impl SettingsApp {
             perf_recog_range: TimeRange::All,
             perf_price_inputs: std::collections::HashMap::new(),
             perf_clear_confirm: None,
+            config_path: None,
             perf_mic_probe: None,
             perf_mic_probed_for: None,
         };
@@ -836,6 +841,29 @@ impl SettingsApp {
         // 而不是要他自己先想起来点一下「刷新」。
         app.refresh_mics();
         app
+    }
+
+    /// 测试专用：把当前实例的配置保存路径与 `config.before-import.json` 备份目录
+    /// 重定向到临时文件，避免任何测试触碰真实的 `%APPDATA%\BBVoxi\config.json`。
+    #[cfg(test)]
+    pub(crate) fn with_config_path(mut self, path: std::path::PathBuf) -> Self {
+        self.config_path = Some(path);
+        self
+    }
+
+    /// 写入配置到当前实例的目标路径（生产走默认 `Config::save()`，单测走注入的临时路径）。
+    fn persist_config(&self, cfg: &Config) -> anyhow::Result<()> {
+        save_config_to_opt(cfg, self.config_path.as_deref())
+    }
+
+    /// `config.before-import.json` 放在当前配置文件同目录（单测随之落入临时目录）。
+    fn before_import_backup_path(&self) -> Option<std::path::PathBuf> {
+        match &self.config_path {
+            Some(path) => path
+                .parent()
+                .map(|dir| dir.join("config.before-import.json")),
+            None => crate::storage::data_dir().map(|dir| dir.join("config.before-import.json")),
+        }
     }
 
     /// 重新列一遍本机的麦克风（`new` 里一次，之后每次打开设置窗 `main::show_settings`
@@ -1690,10 +1718,16 @@ impl SettingsApp {
                 // 传整组宽度（两颗按钮 + 中间一格 item_spacing），右缘贴齐卡片内容区右边
                 let group_w = 88.0 * 2.0 + ui.spacing().item_spacing.x;
                 push_to_end(ui, group_w);
-                if secondary_button(ui, p, "导出配置", 88.0, FORM_CTRL_H).clicked() {
+                if secondary_button(ui, p, "导出配置", 88.0, FORM_CTRL_H)
+                    .on_hover_text("导出到程序目录下的 bbvoxi-backup.json（安装版位于 LocalAppData\\Programs\\BBVoxi\\）")
+                    .clicked()
+                {
                     self.export_config();
                 }
-                if secondary_button(ui, p, "导入配置", 88.0, FORM_CTRL_H).clicked() {
+                if secondary_button(ui, p, "导入配置", 88.0, FORM_CTRL_H)
+                    .on_hover_text("从程序目录下的 bbvoxi-backup.json 读取并确认后覆盖当前配置")
+                    .clicked()
+                {
                     self.begin_import_config();
                 }
             });
@@ -1750,12 +1784,12 @@ impl SettingsApp {
     /// 确认导入：先备份当前配置文件，再原子写入导入配置，最后立刻刷新所有运行状态
     fn apply_import(&mut self, ctx: &egui::Context, cfg: Config) -> anyhow::Result<()> {
         // 先给当前配置留一份退路（写失败就不继续，避免数据丢失）
-        if let Some(dir) = crate::storage::data_dir() {
+        if let Some(backup_path) = self.before_import_backup_path() {
             self.saved
-                .save_to(&dir.join("config.before-import.json"))
+                .save_to(&backup_path)
                 .map_err(|e| anyhow::anyhow!("备份当前配置失败，已取消导入：{e:#}"))?;
         }
-        cfg.save()
+        self.persist_config(&cfg)
             .map_err(|e| anyhow::anyhow!("写入配置失败：{e:#}"))?;
         self.edit = cfg.clone();
         self.saved = cfg.clone();
@@ -4643,7 +4677,7 @@ impl SettingsApp {
     pub fn persist_overlay_pos(&mut self, pos: [i32; 2]) {
         let mut disk = self.saved.clone();
         disk.options.overlay_pos = Some(pos);
-        if let Err(e) = disk.save() {
+        if let Err(e) = self.persist_config(&disk) {
             self.set_status(false, format!("保存悬浮条位置失败：{e:#}"));
             // 写盘失败：把共享副本里的位置退回已保存的旧值，避免运行时与磁盘不一致
             let old = self.saved.options.overlay_pos;
@@ -4664,7 +4698,7 @@ impl SettingsApp {
         });
         let mut disk = self.saved.clone();
         disk.options.show_recording_pill = show;
-        match disk.save() {
+        match self.persist_config(&disk) {
             Ok(()) => {
                 self.saved = disk;
                 self.set_status(
@@ -4704,7 +4738,7 @@ impl SettingsApp {
         }
         let mut disk = self.saved.clone();
         disk.options.overlay_locked = locked;
-        match disk.save() {
+        match self.persist_config(&disk) {
             Ok(()) => {
                 self.saved = disk;
                 self.edit.options.overlay_locked = locked;
@@ -4746,7 +4780,7 @@ impl SettingsApp {
         self.edit.options.overlay_size = size;
         patch_shared_cfg(&self.shared_cfg, |cfg| cfg.options.overlay_size = size);
         let disk = overlay_size_disk_copy(&self.saved, size);
-        match disk.save() {
+        match self.persist_config(&disk) {
             Ok(()) => {
                 self.saved = disk;
                 self.set_status(true, "悬浮条大小已切换并保存");
@@ -4764,7 +4798,7 @@ impl SettingsApp {
     fn reset_overlay_pos_now(&mut self) {
         let mut disk = self.saved.clone();
         disk.options.overlay_pos = None;
-        match disk.save() {
+        match self.persist_config(&disk) {
             Ok(()) => {
                 self.saved = disk;
                 self.edit.options.overlay_pos = None;
@@ -4920,7 +4954,7 @@ impl SettingsApp {
         apply_theme(&ctx, mode);
         self.edit.theme = mode;
         let disk = theme_disk_copy(&self.saved, mode);
-        match disk.save() {
+        match self.persist_config(&disk) {
             Ok(()) => {
                 // 共享副本只改主题这一项：里面可能装着「测试识别」同步过去的
                 // 未保存配置（比如刚填的新 Key），整份覆盖会把它悄悄冲掉。
@@ -5517,7 +5551,8 @@ impl SettingsApp {
         if self.edit.plugin_voice.enabled == on && self.saved.plugin_voice.enabled == on {
             return;
         }
-        self.set_plugin_voice_enabled_with(on, |disk| disk.save())
+        let target = self.config_path.clone();
+        self.set_plugin_voice_enabled_with(on, |disk| save_config_to_opt(disk, target.as_deref()))
     }
 
     fn set_plugin_voice_enabled_with(
@@ -5585,7 +5620,10 @@ impl SettingsApp {
     }
 
     fn save_plugin_hotkey(&mut self, candidate: Hotkey) {
-        self.save_plugin_hotkey_with(candidate, |disk| disk.save());
+        let target = self.config_path.clone();
+        self.save_plugin_hotkey_with(candidate, |disk| {
+            save_config_to_opt(disk, target.as_deref())
+        });
     }
 
     fn save_plugin_hotkey_with(
@@ -6166,7 +6204,7 @@ impl SettingsApp {
         self.edit.options.sound_volume = self.edit.options.sound_volume.min(SOUND_VOLUME_MAX);
         // 粘贴进来的接口地址 / 模型名 / 资源 ID 的首尾空白在落盘前统一去掉（和导入备份同一处实现）
         self.edit.trim_text_fields();
-        match self.edit.save() {
+        match self.persist_config(&self.edit) {
             Ok(()) => {
                 // 快捷键要立刻生效，不能等重启（否则用户改完按了没反应，以为坏了）
                 hotkey::set_current(hk);
@@ -8651,6 +8689,13 @@ fn theme_picker(ui: &mut egui::Ui, p: &Palette, current: &mut ThemeMode) -> Opti
 ///
 /// 抽成纯函数是为了把"落盘的东西不带编辑中的半成品"这件事钉进单测：
 /// 主人改了一半的 API Key、没校验过的快捷键，都不该跟着主题一起写进文件。
+fn save_config_to_opt(cfg: &Config, target: Option<&std::path::Path>) -> anyhow::Result<()> {
+    match target {
+        Some(path) => cfg.save_to(path),
+        None => cfg.save(),
+    }
+}
+
 fn theme_disk_copy(saved: &Config, mode: ThemeMode) -> Config {
     let mut disk = saved.clone();
     disk.theme = mode;
@@ -9391,6 +9436,13 @@ mod test_util {
         let shared = Arc::new(Shared::new(ctx));
         prepare(&shared);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cfg_path = std::env::temp_dir()
+            .join(format!(
+                "bbvoxi-ui-test-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ))
+            .join("config.json");
         SettingsApp::new(
             cfg,
             shared_cfg,
@@ -9401,6 +9453,7 @@ mod test_util {
             WebdavService::for_tests(),
             crate::plugins::PluginManager::for_tests(),
         )
+        .with_config_path(cfg_path)
     }
 }
 
@@ -16287,6 +16340,7 @@ mod layout {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("perf.json");
+        let cfg_path = dir.join("config.json");
         let cfg = Config::default();
         let ctx = egui::Context::default();
         crate::setup_cjk_font(&ctx);
@@ -16328,7 +16382,8 @@ mod layout {
             ClipboardSync::for_tests(),
             WebdavService::for_tests(),
             crate::plugins::PluginManager::for_tests(),
-        );
+        )
+        .with_config_path(cfg_path.clone());
         assert_eq!(app.tab, Tab::Service, "启动默认停在语音服务页");
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 1600.0));
         let frame =
@@ -16419,6 +16474,7 @@ mod layout {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("perf.json");
+        let cfg_path = dir.join("config.json");
         let cfg = Config::default();
         let ctx = egui::Context::default();
         crate::setup_cjk_font(&ctx);
@@ -16451,7 +16507,8 @@ mod layout {
                 ClipboardSync::for_tests(),
                 WebdavService::for_tests(),
                 crate::plugins::PluginManager::for_tests(),
-            );
+            )
+            .with_config_path(cfg_path.clone());
             app.tab = Tab::Perf;
             let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 1600.0));
             let frame =
@@ -16587,7 +16644,8 @@ mod layout {
             ClipboardSync::for_tests(),
             WebdavService::for_tests(),
             crate::plugins::PluginManager::for_tests(),
-        );
+        )
+        .with_config_path(cfg_path.clone());
         app.tab = Tab::Perf;
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 1600.0));
         let output = ctx.run_ui(
@@ -16618,6 +16676,43 @@ mod layout {
             texts.iter().any(|t| t == "¥0.700"),
             "重开后费用应按 0.7 重新计算（¥0.700）"
         );
+        assert!(
+            cfg_path.is_file(),
+            "点击底部「保存」必须写入注入的临时 config.json，而不是真实用户目录"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归：SettingsApp 的保存 / 即时设置 / 导入备份全部走注入的 config_path。
+    #[test]
+    fn settings_app_persists_and_backs_up_only_to_injected_config_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "bbvoxi-ui-cfg-iso-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let cfg_path = dir.join("config.json");
+        let before_import = dir.join("config.before-import.json");
+        let ctx = egui::Context::default();
+        let mut initial = Config::default();
+        initial.qwen.api_key = "sk-old".into();
+        let mut app = test_util::app(initial, |_| {}).with_config_path(cfg_path.clone());
+
+        assert!(app.save());
+        assert!(cfg_path.is_file());
+        app.apply_theme_now(ctx.clone(), ThemeMode::Dark);
+        let after_theme: Config =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(after_theme.theme, ThemeMode::Dark);
+        assert_eq!(after_theme.qwen.api_key, "sk-old");
+
+        let mut imported = Config::default();
+        imported.doubao.api_key = "sk-new".into();
+        app.apply_import(&ctx, imported).unwrap();
+        assert!(before_import.is_file(), "导入前备份必须落在临时目录");
+        let after_import: Config =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(after_import.doubao.api_key, "sk-new");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
