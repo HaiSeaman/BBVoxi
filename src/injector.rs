@@ -88,18 +88,36 @@ pub fn type_text(text: &str) -> Injection {
 /// 已提交"（那个数直接决定上层会不会把整段重粘、打出重复的字）。
 fn type_text_with(
     text: &str,
+    send: impl FnMut(&mut Vec<INPUT>, usize, usize) -> Result<usize>,
+) -> Injection {
+    type_text_with_batch_units(text, BATCH_UNITS, send)
+}
+
+/// 统一的分批实现：`batch_units` 是每批 UTF-16 编码单元上限。
+/// 生产走 `BATCH_UNITS`，基准测试可通过测试专用入口传入 16/32/64，避免复制分批算法。
+fn type_text_with_batch_units(
+    text: &str,
+    batch_units: usize,
     mut send: impl FnMut(&mut Vec<INPUT>, usize, usize) -> Result<usize>,
 ) -> Injection {
     let done = |committed: usize, error: Option<anyhow::Error>| Injection { committed, error };
     if text.is_empty() {
         return done(0, None);
     }
-    let mut buf: Vec<INPUT> = Vec::with_capacity(BATCH_UNITS * 2 + crate::hotkey::MODIFIERS.len());
+    if batch_units == 0 || batch_units > 1 << 16 {
+        return done(
+            0,
+            Some(anyhow!("非法批大小：{batch_units}（允许 1..=65536）")),
+        );
+    }
+    let batch_event_threshold = batch_units * 2;
+    let mut buf: Vec<INPUT> =
+        Vec::with_capacity(batch_event_threshold + crate::hotkey::MODIFIERS.len());
     push_modifier_reset(&mut buf);
     // 修饰键重置只出现在第一个批次里，换算"提交了几个字符"时要先把它扣掉
     let mut header = crate::hotkey::MODIFIERS.len();
     let mut committed = 0usize; // 已确认提交成功的编码单元数
-    let mut batch_units = 0usize; // 当前批次里已排入的编码单元数
+    let mut batch_units_in_flight = 0usize; // 当前批次里已排入的编码单元数
     for unit in text.encode_utf16() {
         match unit {
             // 回车/Tab 走命名键，但必须带真实扫描码：只读扫描码的程序
@@ -113,17 +131,19 @@ fn type_text_with(
                 push_unicode(&mut buf, unit, true);
             }
         }
-        batch_units += 1;
-        if buf.len() >= BATCH_UNITS * 2 {
-            match send(&mut buf, batch_units, header) {
-                Ok(n) if n >= batch_units => committed += n,
+        batch_units_in_flight += 1;
+        if buf.len() >= batch_event_threshold {
+            match send(&mut buf, batch_units_in_flight, header) {
+                Ok(n) if n >= batch_units_in_flight => committed += n,
                 Ok(n) => {
                     // 这一批只进去一部分：后面的批次**绝不能再发** —— 否则没进去的
                     // 那段会变成"中间的空洞"，而调用方只会在尾巴上补粘
                     // （"缺的一定在末尾"正是那条规则的前提），结果就是错位与重复。
                     return done(
                         committed + n,
-                        Some(anyhow!("模拟键盘输入只提交了 {n}/{batch_units} 个字符")),
+                        Some(anyhow!(
+                            "模拟键盘输入只提交了 {n}/{batch_units_in_flight} 个字符"
+                        )),
                     );
                 }
                 // 整批被拒：**已经进去的那一截要如实报出来**（旧实现在这里把计数丢了，
@@ -131,17 +151,37 @@ fn type_text_with(
                 Err(e) => return done(committed, Some(e)),
             }
             header = 0;
-            batch_units = 0;
+            batch_units_in_flight = 0;
         }
     }
     if !buf.is_empty() {
-        match send(&mut buf, batch_units, header) {
+        match send(&mut buf, batch_units_in_flight, header) {
             // 最后一批只进去一部分：缺的正好在尾巴上，按"部分成功"报，交给调用方补粘
             Ok(n) => committed += n,
             Err(e) => return done(committed, Some(e)),
         }
     }
     done(committed, None)
+}
+
+/// 测试/基准专用：用指定批大小走同一套生产分批逻辑。
+#[cfg(test)]
+pub(crate) fn type_text_with_batch_for_bench(
+    text: &str,
+    batch_units: usize,
+    send: impl FnMut(&mut Vec<INPUT>, usize, usize) -> Result<usize>,
+) -> Injection {
+    type_text_with_batch_units(text, batch_units, send)
+}
+
+/// 测试/基准专用：暴露真实批次提交函数，供基准包装"发送前检查前台窗口"和统计调用次数。
+#[cfg(test)]
+pub(crate) fn flush_batch_for_bench(
+    buf: &mut Vec<INPUT>,
+    units: usize,
+    header: usize,
+) -> Result<usize> {
+    flush_batch(buf, units, header)
 }
 
 /// `type_text` 的提交计数口径：UTF-16 编码单元里除去 `\r` 的数量。
@@ -847,9 +887,13 @@ mod tests {
 
     /// 第一批装几个单元（修饰键重置占了开头 11 个事件的位置，
     /// 与 `type_text_with` / `backspace` 的 `buf.len() >= BATCH_UNITS * 2` 阈值一致）
-    fn first_batch_units() -> usize {
+    fn first_batch_units_for(batch_units: usize) -> usize {
         let header = crate::hotkey::MODIFIERS.len();
-        (BATCH_UNITS * 2 - header).div_ceil(2)
+        (batch_units * 2 - header).div_ceil(2)
+    }
+
+    fn first_batch_units() -> usize {
+        first_batch_units_for(BATCH_UNITS)
     }
 
     fn three_batch_text() -> String {
@@ -874,6 +918,18 @@ mod tests {
     fn run(text: &str, plan: Vec<Result<usize, &'static str>>) -> (Injection, usize) {
         let mut script = Script { calls: 0, plan };
         let out = type_text_with(text, |buf, units, header| script.send(buf, units, header));
+        (out, script.calls)
+    }
+
+    fn run_with_batch(
+        text: &str,
+        batch_units: usize,
+        plan: Vec<Result<usize, &'static str>>,
+    ) -> (Injection, usize) {
+        let mut script = Script { calls: 0, plan };
+        let out = type_text_with_batch_units(text, batch_units, |buf, units, header| {
+            script.send(buf, units, header)
+        });
         (out, script.calls)
     }
 
@@ -1143,5 +1199,156 @@ mod tests {
             })
             .count();
         assert_eq!(backs, count, "VK_BACK 按下次数必须等于请求退格数");
+    }
+
+    /// 16/32/64 三种批大小走同一套分批逻辑：第一批容量、后续批次容量与边界正确。
+    #[test]
+    fn batch_boundaries_for_16_32_64_use_same_logic() {
+        for batch_units in [16usize, 32, 64] {
+            let first = first_batch_units_for(batch_units);
+            for (units, expected_calls) in [
+                (first, 1usize),
+                (first + 1, 2),
+                (first + batch_units, 2),
+                (first + batch_units + 1, 3),
+            ] {
+                let text = "字".repeat(units);
+                let (out, calls) = run_with_batch(&text, batch_units, vec![]);
+                assert_eq!(
+                    out.committed, units,
+                    "batch={batch_units} units={units} committed"
+                );
+                assert!(out.error.is_none(), "batch={batch_units} units={units}");
+                assert_eq!(
+                    calls, expected_calls,
+                    "batch={batch_units} units={units} calls"
+                );
+            }
+        }
+    }
+
+    /// 16/32/64 下部分提交与整批失败都必须停止后续发送，committed 准确。
+    #[test]
+    fn partial_and_failed_batches_stop_for_16_32_64() {
+        for batch_units in [16usize, 32, 64] {
+            let first = first_batch_units_for(batch_units);
+            let text = "字".repeat(first + batch_units + 13);
+
+            let (out, calls) = run_with_batch(&text, batch_units, vec![Ok(first), Ok(4)]);
+            assert_eq!(out.committed, first + 4, "batch={batch_units} part success");
+            assert!(out.error.is_some(), "batch={batch_units}");
+            assert_eq!(calls, 2, "batch={batch_units} 部分成功后不得再发");
+
+            let (out, calls) =
+                run_with_batch(&text, batch_units, vec![Ok(first), Err("被拦截")]);
+            assert_eq!(out.committed, first, "batch={batch_units} reject prefix");
+            assert!(
+                out.error
+                    .as_ref()
+                    .is_some_and(|e| e.to_string().contains("被拦截")),
+                "batch={batch_units} 应保留失败原因"
+            );
+            assert_eq!(calls, 2, "batch={batch_units} 失败后不得再发");
+
+            // 三批文本的最后一批部分成功：无 error，但 committed 少于期望
+            let tail_text = "字".repeat(first + batch_units + 3);
+            let (out, calls) = run_with_batch(
+                &tail_text,
+                batch_units,
+                vec![Ok(first), Ok(batch_units), Ok(2)],
+            );
+            let expected = first + batch_units + 3;
+            assert_eq!(out.committed, expected - 1, "batch={batch_units} final partial");
+            assert!(out.error.is_none(), "batch={batch_units}");
+            assert_eq!(calls, 3, "batch={batch_units}");
+        }
+    }
+
+    /// 非法批大小必须立即返回错误，不进入分批循环、不调用发送。
+    #[test]
+    fn invalid_batch_sizes_return_error_without_sending() {
+        assert_eq!(BATCH_UNITS, 64, "生产默认批大小保持 64");
+        for bad in [0usize, (1 << 16) + 1, usize::MAX] {
+            let mut calls = 0usize;
+            let out = type_text_with_batch_units("你好", bad, |buf, _, _| {
+                calls += 1;
+                buf.clear();
+                Ok(1)
+            });
+            assert_eq!(out.committed, 0, "bad={bad}");
+            assert!(out.error.is_some(), "bad={bad}");
+            assert_eq!(calls, 0, "bad={bad} 不应发送");
+        }
+    }
+
+    /// 16/32/64 下 Emoji/生僻字 UTF-16 顺序完全一致，且真实批次事件数与调用次数一致。
+    #[test]
+    fn batch_sizes_preserve_utf16_order_and_batch_event_counts() {
+        let _guard = test_sink::install();
+        let header = crate::hotkey::MODIFIERS.len();
+        let text = "A你🙂𠮷b".repeat(30);
+        let expected_units: Vec<u16> = text.encode_utf16().collect();
+        assert_eq!(expected_units.len(), typeable_units(&text));
+        for batch_units in [16usize, 32, 64] {
+            test_sink::clear();
+            let mut calls = 0usize;
+            let out = type_text_with_batch_for_bench(&text, batch_units, |buf, units, h| {
+                calls += 1;
+                flush_batch_for_bench(buf, units, h)
+            });
+            assert_eq!(out.committed, expected_units.len(), "batch={batch_units}");
+            assert!(out.error.is_none(), "batch={batch_units}");
+            let events = test_sink::take().unwrap();
+            assert_eq!(
+                unicode_keydown_units(&events),
+                expected_units,
+                "batch={batch_units} 的 UTF-16 顺序必须原样保持"
+            );
+            let batches = test_sink::take_batches().unwrap();
+            assert_eq!(batches.len(), calls, "batch={batch_units} 调用次数=实际批次数");
+
+            let first = first_batch_units_for(batch_units);
+            let mut left = expected_units.len();
+            let mut expected_batches = Vec::new();
+            let first_take = left.min(first);
+            if first_take > 0 {
+                expected_batches.push(header + first_take * 2);
+                left -= first_take;
+            }
+            while left > 0 {
+                let take = left.min(batch_units);
+                expected_batches.push(take * 2);
+                left -= take;
+            }
+            assert_eq!(batches, expected_batches, "batch={batch_units} 批次大小");
+        }
+    }
+
+    /// 模拟焦点丢失（发送闭包返回错误）后，后续批次必须立即停止发送。
+    #[test]
+    fn focus_loss_stops_further_batches_for_16_32_64() {
+        for batch_units in [16usize, 32, 64] {
+            let first = first_batch_units_for(batch_units);
+            let text = "字".repeat(first + batch_units + 13);
+            let mut calls = 0usize;
+            let mut foreground = true;
+            let out = type_text_with_batch_units(&text, batch_units, |buf, units, _| {
+                if !foreground {
+                    return Err(anyhow!("前台窗口已变化，中止后续批次"));
+                }
+                calls += 1;
+                buf.clear();
+                foreground = false; // 模拟第一批发送后焦点丢失
+                Ok(units)
+            });
+            assert_eq!(calls, 1, "batch={batch_units} 焦点丢失后不得再发下一批");
+            assert_eq!(out.committed, first, "batch={batch_units}");
+            assert!(
+                out.error
+                    .as_ref()
+                    .is_some_and(|e| e.to_string().contains("前台")),
+                "batch={batch_units} 应保留焦点丢失原因"
+            );
+        }
     }
 }

@@ -34,6 +34,152 @@ fn time_ns(f: impl FnOnce()) -> u64 {
     u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
+// ───────────────────────────── 真实 SendInput 批大小对比 ─────────────────────────────
+
+const WARMUP_REPS: usize = 2;
+const MEASURED_REPS: usize = 10;
+const BATCH_SIZES: [usize; 3] = [16, 32, 64];
+const _: () = assert!(MEASURED_REPS >= 10);
+
+/// 三组批大小共用同一批文本，确保长度都足够跨多个批次。
+fn batch_scenarios() -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "en_digits",
+            "Hello BBVoxi 2026 test 12345 67890. ".repeat(5),
+        ),
+        (
+            "chinese",
+            "今天天气不错我们开始测试语音输入速度。".repeat(8),
+        ),
+        ("emoji", "🙂🚀🎉✨🔥".repeat(14)),
+        ("rare", "𠮷𠀀𠀁𠀂𠀃".repeat(14)),
+        (
+            "mixed_long",
+            "BBVoxi 语音识别 2026 测试 English mixed 12345。".repeat(6),
+        ),
+    ]
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct MetricStats {
+    avg: f64,
+    median: f64,
+    min: f64,
+    max: f64,
+}
+
+fn summarize(samples: &mut [f64]) -> MetricStats {
+    if samples.is_empty() {
+        return MetricStats::default();
+    }
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let len = samples.len();
+    let avg = samples.iter().sum::<f64>() / len as f64;
+    let median = if len % 2 == 1 {
+        samples[len / 2]
+    } else {
+        (samples[len / 2 - 1] + samples[len / 2]) / 2.0
+    };
+    MetricStats {
+        avg,
+        median,
+        min: samples[0],
+        max: samples[len - 1],
+    }
+}
+
+fn units_per_sec(units: usize, total_ms: f64) -> f64 {
+    if total_ms > 0.0 {
+        units as f64 * 1000.0 / total_ms
+    } else {
+        0.0
+    }
+}
+
+fn received_matches(expected: &[u16], actual: &[u16]) -> bool {
+    expected == actual
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RunRecord {
+    calls: usize,
+    api_ms: f64,
+    total_ms: f64,
+    throughput: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct RunCounters {
+    partial: usize,
+    failed: usize,
+    invalid: usize,
+}
+
+impl RunCounters {
+    fn record_abort(&mut self, abort: &RunAbort) {
+        if abort.partial {
+            self.partial += 1;
+        }
+        if abort.failed {
+            self.failed += 1;
+        }
+        if abort.invalid {
+            self.invalid += 1;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RunAbort {
+    partial: bool,
+    failed: bool,
+    invalid: bool,
+    reason: String,
+}
+
+impl RunAbort {
+    fn invalid(reason: impl Into<String>) -> Self {
+        Self {
+            partial: false,
+            failed: false,
+            invalid: true,
+            reason: reason.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BatchStats {
+    batch_units: usize,
+    reps: usize,
+    calls: MetricStats,
+    api_ms: MetricStats,
+    total_ms: MetricStats,
+    throughput: MetricStats,
+    partial: usize,
+    failed: usize,
+    invalid: usize,
+}
+
+fn aggregate_runs(batch_units: usize, runs: &[RunRecord], counters: RunCounters) -> BatchStats {
+    let mut calls: Vec<f64> = runs.iter().map(|run| run.calls as f64).collect();
+    let mut api_times: Vec<f64> = runs.iter().map(|run| run.api_ms).collect();
+    let mut total_times: Vec<f64> = runs.iter().map(|run| run.total_ms).collect();
+    let mut throughputs: Vec<f64> = runs.iter().map(|run| run.throughput).collect();
+    BatchStats {
+        batch_units,
+        reps: runs.len(),
+        calls: summarize(&mut calls),
+        api_ms: summarize(&mut api_times),
+        total_ms: summarize(&mut total_times),
+        throughput: summarize(&mut throughputs),
+        partial: counters.partial,
+        failed: counters.failed,
+        invalid: counters.invalid,
+    }
+}
+
 // ───────────────────────────── 文字差异计算 ─────────────────────────────
 
 #[test]
@@ -501,6 +647,27 @@ mod real_send_input {
         RECEIVED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
+    fn received_units() -> Vec<u16> {
+        RECEIVED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn is_foreground(hwnd: isize) -> bool {
+        unsafe { GetForegroundWindow() == HWND(hwnd as *mut _) }
+    }
+
+    /// 保存测试开始前的前台窗口，结束时（含提前 return/panic 展开）尽力恢复。
+    struct ForegroundRestore(HWND);
+
+    impl Drop for ForegroundRestore {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.0.is_invalid() {
+                    let _ = SetForegroundWindow(self.0);
+                }
+            }
+        }
+    }
+
     fn received_len() -> usize {
         RECEIVED.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
@@ -592,6 +759,164 @@ mod real_send_input {
             }
         }
     }
+
+    /// 单轮真实注入：每批 SendInput 之前检查前台窗口；任何焦点丢失、失败、部分提交、
+    /// 接收超时或内容不一致都会立即返回错误并停止后续发送。
+    fn run_single(
+        win: &WindowThread,
+        text: &str,
+        expected_units: &[u16],
+        batch_units: usize,
+    ) -> Result<RunRecord, RunAbort> {
+        if !force_foreground(win.hwnd) {
+            return Err(RunAbort::invalid("无法把测试窗口切到前台"));
+        }
+        clear_received();
+        let mut calls = 0usize;
+        let mut focus_lost = false;
+        let t0 = Instant::now();
+        let out =
+            crate::injector::type_text_with_batch_for_bench(text, batch_units, |buf, units, h| {
+                if !is_foreground(win.hwnd) {
+                    focus_lost = true;
+                    return Err(anyhow::anyhow!("前台窗口已变化，中止后续批次"));
+                }
+                calls += 1;
+                crate::injector::flush_batch_for_bench(buf, units, h)
+            });
+        let api_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let expected_len = expected_units.len();
+        if focus_lost {
+            return Err(RunAbort::invalid(format!(
+                "发送中途焦点丢失（已尝试 {calls} 批，committed={}/{expected_len}）",
+                out.committed
+            )));
+        }
+        if let Some(err) = &out.error {
+            return Err(RunAbort {
+                partial: out.committed < expected_len,
+                failed: true,
+                invalid: false,
+                reason: format!(
+                    "SendInput 失败（committed={}/{expected_len}，calls={calls}）：{err:#}",
+                    out.committed
+                ),
+            });
+        }
+        if out.committed < expected_len {
+            return Err(RunAbort {
+                partial: true,
+                failed: false,
+                invalid: false,
+                reason: format!(
+                    "部分提交：committed={}/{expected_len}（calls={calls}）",
+                    out.committed
+                ),
+            });
+        }
+        if !wait_received(expected_len) {
+            return Err(RunAbort::invalid(format!(
+                "接收端超时：收到 {}/{} 个 UTF-16 单元",
+                received_len(),
+                expected_len
+            )));
+        }
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let received = received_units();
+        if !received_matches(expected_units, &received) {
+            return Err(RunAbort::invalid(format!(
+                "接收内容不一致：期望 {expected_len} 个 UTF-16 单元，实际 {} 个",
+                received.len()
+            )));
+        }
+        Ok(RunRecord {
+            calls,
+            api_ms,
+            total_ms,
+            throughput: units_per_sec(expected_len, total_ms),
+        })
+    }
+
+    /// 16/32/64 批大小真实 SendInput 对比基准。
+    /// 只在用户确认的本地交互桌面环境手动运行；不自动启动。
+    pub fn run_batch_sizes() {
+        let previous = unsafe { GetForegroundWindow() };
+        let _restore = ForegroundRestore(previous);
+        let Some(win) = spawn_window() else {
+            return;
+        };
+        if !force_foreground(win.hwnd) {
+            println!("BENCH sendinput batch_sizes 跳过：无法把测试窗口切到前台");
+            return;
+        }
+        let mut counters = RunCounters::default();
+        for (name, text) in batch_scenarios() {
+            let expected_units: Vec<u16> = text.encode_utf16().collect();
+            if expected_units.len() != crate::injector::typeable_units(&text) {
+                println!("BENCH sendinput batch_sizes 跳过：场景 {name} 含 \\r，无法按内容核对");
+                return;
+            }
+            for round in 0..WARMUP_REPS {
+                for offset in 0..BATCH_SIZES.len() {
+                    let batch_units = BATCH_SIZES[(round + offset) % BATCH_SIZES.len()];
+                    if let Err(abort) = run_single(&win, &text, &expected_units, batch_units) {
+                        counters.record_abort(&abort);
+                        println!(
+                            "BENCH sendinput batch_sizes abort scenario={name} batch={batch_units} warmup_round={round} reason={} partial={} failed={} invalid={}",
+                            abort.reason, counters.partial, counters.failed, counters.invalid
+                        );
+                        return;
+                    }
+                }
+            }
+            let mut runs: Vec<Vec<RunRecord>> = vec![Vec::new(); BATCH_SIZES.len()];
+            for round in 0..MEASURED_REPS {
+                for offset in 0..BATCH_SIZES.len() {
+                    let idx = (round + offset) % BATCH_SIZES.len();
+                    let batch_units = BATCH_SIZES[idx];
+                    match run_single(&win, &text, &expected_units, batch_units) {
+                        Ok(record) => runs[idx].push(record),
+                        Err(abort) => {
+                            counters.record_abort(&abort);
+                            println!(
+                                "BENCH sendinput batch_sizes abort scenario={name} batch={batch_units} round={round} reason={} partial={} failed={} invalid={}",
+                                abort.reason, counters.partial, counters.failed, counters.invalid
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+            for (idx, &batch_units) in BATCH_SIZES.iter().enumerate() {
+                let stats = aggregate_runs(batch_units, &runs[idx], counters);
+                println!(
+                    "BENCH sendinput batch={} scenario={name} units={} warmup={WARMUP_REPS} reps={} calls_avg={:.2} calls_median={:.2} calls_min={:.2} calls_max={:.2} api_ms_avg={:.3} api_ms_median={:.3} api_ms_min={:.3} api_ms_max={:.3} total_ms_avg={:.3} total_ms_median={:.3} total_ms_min={:.3} total_ms_max={:.3} units_per_sec_avg={:.1} units_per_sec_median={:.1} units_per_sec_min={:.1} units_per_sec_max={:.1} partial={} failed={} invalid={}",
+                    stats.batch_units,
+                    expected_units.len(),
+                    stats.reps,
+                    stats.calls.avg,
+                    stats.calls.median,
+                    stats.calls.min,
+                    stats.calls.max,
+                    stats.api_ms.avg,
+                    stats.api_ms.median,
+                    stats.api_ms.min,
+                    stats.api_ms.max,
+                    stats.total_ms.avg,
+                    stats.total_ms.median,
+                    stats.total_ms.min,
+                    stats.total_ms.max,
+                    stats.throughput.avg,
+                    stats.throughput.median,
+                    stats.throughput.min,
+                    stats.throughput.max,
+                    stats.partial,
+                    stats.failed,
+                    stats.invalid
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -599,6 +924,16 @@ mod real_send_input {
 fn bench_real_sendinput() {
     #[cfg(windows)]
     real_send_input::run();
+}
+
+/// 16/32/64 批大小真实 SendInput 对比基准（手动运行，禁止自动执行）。
+/// 会创建自己的测试窗口并真实调用 SendInput；只运行本测试：
+/// `cargo test --release bench_real_sendinput_batch_sizes -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore]
+fn bench_real_sendinput_batch_sizes() {
+    #[cfg(windows)]
+    real_send_input::run_batch_sizes();
 }
 
 // ───────────────────────────── 压力与资源占用 ─────────────────────────────
@@ -740,4 +1075,129 @@ fn bench_long_recording_growth() {
         events.len(),
         (end_mem as i64 - start_mem as i64) / 1024
     );
+}
+
+// ───────────────────────────── 基准统计与安全辅助的普通单元测试 ─────────────────────────────
+// 以下测试完全不调用 SendInput、不创建真实窗口，只验证统计与配置逻辑。
+
+#[test]
+fn bench_stats_summarize_handles_odd_even_and_empty() {
+    let even = summarize(&mut [3.0, 1.0, 4.0, 2.0]);
+    assert_eq!(even.avg, 2.5);
+    assert_eq!(even.median, 2.5);
+    assert_eq!(even.min, 1.0);
+    assert_eq!(even.max, 4.0);
+
+    let odd = summarize(&mut [30.0, 10.0, 20.0]);
+    assert_eq!(odd.avg, 20.0);
+    assert_eq!(odd.median, 20.0);
+    assert_eq!(odd.min, 10.0);
+    assert_eq!(odd.max, 30.0);
+
+    assert_eq!(summarize(&mut []), MetricStats::default());
+}
+
+#[test]
+fn bench_stats_throughput_and_aggregate_runs() {
+    assert!((units_per_sec(1000, 500.0) - 2000.0).abs() < 1e-9);
+    assert_eq!(units_per_sec(100, 0.0), 0.0);
+
+    let runs = vec![
+        RunRecord {
+            calls: 2,
+            api_ms: 10.0,
+            total_ms: 20.0,
+            throughput: 500.0,
+        },
+        RunRecord {
+            calls: 4,
+            api_ms: 30.0,
+            total_ms: 40.0,
+            throughput: 250.0,
+        },
+    ];
+    let stats = aggregate_runs(
+        16,
+        &runs,
+        RunCounters {
+            partial: 1,
+            failed: 2,
+            invalid: 3,
+        },
+    );
+    assert_eq!(stats.batch_units, 16);
+    assert_eq!(stats.reps, 2);
+    assert_eq!(stats.calls.avg, 3.0);
+    assert_eq!(stats.calls.median, 3.0);
+    assert_eq!(stats.calls.min, 2.0);
+    assert_eq!(stats.calls.max, 4.0);
+    assert_eq!(stats.api_ms.avg, 20.0);
+    assert_eq!(stats.api_ms.median, 20.0);
+    assert_eq!(stats.api_ms.min, 10.0);
+    assert_eq!(stats.api_ms.max, 30.0);
+    assert_eq!(stats.total_ms.avg, 30.0);
+    assert_eq!(stats.total_ms.median, 30.0);
+    assert_eq!(stats.total_ms.min, 20.0);
+    assert_eq!(stats.total_ms.max, 40.0);
+    assert_eq!(stats.throughput.avg, 375.0);
+    assert_eq!(stats.throughput.median, 375.0);
+    assert_eq!(stats.throughput.min, 250.0);
+    assert_eq!(stats.throughput.max, 500.0);
+    assert_eq!(
+        (stats.partial, stats.failed, stats.invalid),
+        (1, 2, 3)
+    );
+}
+
+#[test]
+fn bench_counters_track_partial_failed_invalid() {
+    let mut counters = RunCounters::default();
+    counters.record_abort(&RunAbort {
+        partial: true,
+        failed: true,
+        invalid: false,
+        reason: "partial".into(),
+    });
+    counters.record_abort(&RunAbort::invalid("invalid"));
+    assert_eq!(
+        (counters.partial, counters.failed, counters.invalid),
+        (1, 1, 1)
+    );
+}
+
+#[test]
+fn bench_content_validation_detects_mismatch() {
+    let expected: Vec<u16> = "你好🙂𠮷".encode_utf16().collect();
+    assert!(received_matches(&expected, &expected.clone()));
+    let mut missing = expected.clone();
+    missing.pop();
+    assert!(!received_matches(&expected, &missing));
+    let mut swapped = expected.clone();
+    swapped.swap(0, 1);
+    assert!(!received_matches(&expected, &swapped));
+}
+
+#[test]
+fn bench_scenarios_cover_required_types_and_are_multi_batch() {
+    let scenarios = batch_scenarios();
+    assert_eq!(scenarios.len(), 5);
+    let names: Vec<&str> = scenarios.iter().map(|(name, _)| *name).collect();
+    for required in ["en_digits", "chinese", "emoji", "rare", "mixed_long"] {
+        assert!(names.contains(&required), "缺少场景：{required}");
+    }
+    for (name, text) in &scenarios {
+        let units = text.encode_utf16().count();
+        assert_eq!(
+            units,
+            crate::injector::typeable_units(text),
+            "{name} 含 \\r 会导致内容核对口径不一致"
+        );
+        assert!(units > 59 + 64, "{name} 应足够跨多个批次，实际 {units} 单元");
+    }
+}
+
+#[test]
+fn bench_production_default_batch_units_remains_64() {
+    assert_eq!(crate::injector::BATCH_UNITS, 64);
+    assert_eq!(std::hint::black_box(BATCH_SIZES), [16, 32, 64]);
 }
