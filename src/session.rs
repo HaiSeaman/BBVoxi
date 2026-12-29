@@ -783,7 +783,13 @@ async fn run_session(
                     flush_pending_live(&mut typer, shared, &mut pending_live);
                     break;
                 }
-                None => break,
+                None => {
+                    // 命令通道关闭 = 程序正在退出/会话 worker 已停止：立刻按取消收尾，
+                    // 不再继续收音、推流、等最终结果或向正在退出的程序交付文字。
+                    log::log("命令通道已关闭（程序退出），取消本次录音并释放资源");
+                    cancelled = true;
+                    break;
+                }
                 // 取消本次录音：Esc 或悬浮条取消按钮
                 Some(Cmd::Cancel) => {
                     log::log("取消本次录音（不发结束指令、丢弃识别结果）");
@@ -912,8 +918,10 @@ async fn run_session(
     // 为什么是"等标志"而不是睡一个固定时长：蓝牙免提、部分 USB 声卡的回调周期能到
     // 100ms 以上，固定睡 60ms 会在回调到来之前就把流 drop 掉 —— 尾帧再也没机会补发，
     // 主人松手前那几个字就这么丢了（现象就是"最后一个字少一点"）。
-    // 上限 300ms，绝不为了尾巴把收尾卡死。
-    let tail_deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    // 上限 400ms：采集线程最多 50ms 轮询到 stopped，之后它自身再等 TAIL_WAIT_BEFORE_DROP
+    // （300ms）才 drop 流并由 Feed::drop 补发尾帧；多留 50ms 余量避免会话先丢掉接收端
+    // 导致尾帧发不出来，同时仍绝不为了尾巴把收尾卡死。
+    let tail_deadline = tokio::time::Instant::now() + Duration::from_millis(400);
     while !capture.tail_flushed() && tokio::time::Instant::now() < tail_deadline {
         // 这一段（以及下面「收干残留音频」）里钩子仍认「录音中」：主人松手后立刻
         // 按 Esc 取消，指令会在这时到。不收下它就等于把这次取消吞掉，文字照样打出去。
@@ -930,8 +938,12 @@ async fn run_session(
                 }
                 Some(Cmd::Test) => shared.notice("上一次识别还没结束，请稍后再点「测试识别」"),
                 Some(Cmd::StartupFailure(msg)) => shared.report(msg),
-                // 命令通道关闭 = 进程正在退出
-                None => break,
+                // 命令通道关闭 = 进程正在退出：同样按取消处理，不再进入收尾发送
+                None => {
+                    log::log("命令通道已关闭（程序退出），停止等待尾帧并取消本次会话");
+                    cancelled = true;
+                    break;
+                }
             },
         }
     }
@@ -1132,10 +1144,13 @@ async fn run_session(
                     shared.notice("上一次识别还没结束，请稍后再点「测试识别」");
                 }
                 Some(Cmd::StartupFailure(msg)) => shared.report(msg),
-                // 命令通道关闭 = 界面和键盘钩子都没了（进程正在退出）：立刻收尾，
-                // 别占着 tokio 工作线程空转到超时 —— 那种空转会每轮都选中这个
-                // 立刻返回 None 的分支，纯烧 CPU。
-                None => break,
+                // 命令通道关闭 = 界面和键盘钩子都没了（进程正在退出）：立刻按取消收尾，
+                // 别占着 tokio 工作线程空转到超时，也不要在退出过程中继续交付识别文字。
+                None => {
+                    log::log("命令通道已关闭（程序退出），停止等待最终结果并取消本次会话");
+                    cancelled = true;
+                    break;
+                }
             },
             msg = tokio::time::timeout_at(deadline, client.recv()) => match msg {
                 Ok(Some(m)) => {
@@ -1416,17 +1431,26 @@ fn discard_tail_commands(rx: &mut UnboundedReceiver<Cmd>, shared: &Shared) {
 /// 麦克风已释放，开始/停止等按键只能忽略，但取消在阶段切换的缝隙里也不能被吞掉。
 fn drain_pending_commands(rx: &mut UnboundedReceiver<Cmd>, shared: &Shared) -> bool {
     let mut cancelled = false;
-    while let Ok(cmd) = rx.try_recv() {
-        match cmd {
-            Cmd::Cancel => {
-                log::log("取消本次录音（收尾阶段按了 Esc：音频与结果作废）");
+    loop {
+        match rx.try_recv() {
+            Ok(cmd) => match cmd {
+                Cmd::Cancel => {
+                    log::log("取消本次录音（收尾阶段按了 Esc：音频与结果作废）");
+                    cancelled = true;
+                }
+                Cmd::Start(_) | Cmd::StartPersistent | Cmd::Stop => {
+                    log::log("收尾期间的按键已忽略（此时麦克风已释放，录不到内容）");
+                }
+                Cmd::Test => shared.notice("上一次识别还没结束，请稍后再点「测试识别」"),
+                Cmd::StartupFailure(msg) => shared.report(msg),
+            },
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+            // 命令通道关闭 = 程序正在退出：不能再继续收干音频/等待结果/交付文字。
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                log::log("命令通道已关闭（程序退出），按取消收尾并释放资源");
                 cancelled = true;
+                break;
             }
-            Cmd::Start(_) | Cmd::StartPersistent | Cmd::Stop => {
-                log::log("收尾期间的按键已忽略（此时麦克风已释放，录不到内容）");
-            }
-            Cmd::Test => shared.notice("上一次识别还没结束，请稍后再点「测试识别」"),
-            Cmd::StartupFailure(msg) => shared.report(msg),
         }
     }
     cancelled
@@ -1883,10 +1907,11 @@ async fn run_plugin_text_with_cancel(
                 Some(Cmd::Test) => shared.notice("上一次识别还没结束，请稍后再点「测试识别」"),
                 Some(Cmd::StartupFailure(msg)) => shared.report(msg),
                 None => {
-                    // 命令通道关闭 = 进程正在退出：不再等插件，按回退原文尽快收尾
+                    // 命令通道关闭 = 进程正在退出：不再等插件，按取消收尾，不交付原文
                     cancel.store(true, std::sync::atomic::Ordering::Release);
                     finish(shared);
-                    return PluginTextResult::Text(input.clone());
+                    log::log("命令通道已关闭（程序退出）：取消插件处理并放弃本次结果");
+                    return PluginTextResult::Cancelled;
                 }
             },
         }
@@ -2440,6 +2465,20 @@ mod tests {
         worker(cfg, shared.clone(), None, rx).await;
         let msg = shared.snapshot().error.expect("钩子装不上必须写进界面状态");
         assert!(msg.contains("没能装上"), "原因要原样带到界面上：{msg}");
+    }
+
+    /// 命令通道关闭（程序退出）必须按取消处理，不能在退出过程中继续收尾/交付。
+    #[test]
+    fn closed_command_channel_is_treated_as_shutdown_cancel() {
+        let shared = Shared::new(egui::Context::default());
+        let (tx, mut rx) = unbounded_channel::<Cmd>();
+        drop(tx);
+        assert!(
+            drain_pending_commands(&mut rx, &shared),
+            "命令通道关闭必须被视为取消/停止会话"
+        );
+        // 通道已关闭且再次检查仍应返回取消，避免调用方继续收尾
+        assert!(drain_pending_commands(&mut rx, &shared));
     }
 
     /// 收尾阶段队列里已经压着的 Esc 取消必须被收下，不能当普通按键丢掉。
