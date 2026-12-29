@@ -40,12 +40,19 @@ static ICON_WINDOW: &[u8] = include_bytes!("../assets/rgba128_window.bin");
 /// `SettingsApp::reap_capture_if_ui_gone`）。
 const CAPTURE_IDLE_LIMIT: Duration = Duration::from_millis(400);
 
+// —— 圆角令牌 ——
+// 收敛为四档：大容器 12 / 常规控件 8 / 小元素 6 / 胶囊 16（高度一半）。
+const R_CARD: u8 = 12;
+const R_CTRL: u8 = 8;
+const R_INNER: u8 = 6;
+
 // —— 设计令牌 ——
 //
 // 「统一清爽紫调」：全界面只留一个主紫 + 中性灰 + 状态色（成功/警告/危险）。
 // 浅色主题里 accent 与 primary 是同一个紫（#5B21B6）；深色主题里 primary 仍是同色相
 // 的深紫（承载白字），accent 用同色相的亮紫（深底上的文字/焦点才读得清）。
-// 原来那套蓝紫 accent + 青绿/珊瑚装饰 + 三色极光渐变已删除，彩色只留在 Logo 与悬浮条。
+// 彩色只留在 Logo 与悬浮条；状态浅底（ok_bg/warn_bg/danger_bg）与关闭态开关轨道
+// （toggle_off）显式定义，避免冷底混暖色发灰、也保证禁用态/非文本控件对比度达标。
 struct Palette {
     bg: Color32,
     card: Color32,
@@ -58,15 +65,40 @@ struct Palette {
     /// 主色：主按钮与开启态开关轨道（白字底）
     primary: Color32,
     ok: Color32,
+    ok_bg: Color32,
     warn: Color32,
+    warn_bg: Color32,
     danger: Color32,
+    danger_bg: Color32,
+    /// 开关关闭态轨道色（浅色与白圆点 ≥ 3:1，深色不抢开启态主色风头）
+    toggle_off: Color32,
 }
 
 fn palette_ctx_id() -> egui::Id {
     egui::Id::new("bbvoxi_theme_palette_mode")
 }
 
+/// 取当前上下文主题对应的标题栏 `(bg_rgb, text_rgb)`，供 Windows 11 原生标题栏配色。
+pub fn titlebar_colors_for_ctx(ctx: &egui::Context, dark: bool) -> ([u8; 3], [u8; 3]) {
+    let p = Palette::for_ctx(ctx, dark);
+    let [br, bg, bb, _] = p.bg.to_array();
+    let [tr, tg, tb, _] = p.text.to_array();
+    ([br, bg, bb], [tr, tg, tb])
+}
+
 impl Palette {
+    fn semantic_bg(&self, color: Color32) -> Option<Color32> {
+        if color == self.ok {
+            Some(self.ok_bg)
+        } else if color == self.warn {
+            Some(self.warn_bg)
+        } else if color == self.danger {
+            Some(self.danger_bg)
+        } else {
+            None
+        }
+    }
+
     fn of(dark: bool) -> Self {
         Self::for_mode(if dark {
             ThemeMode::Dark
@@ -88,72 +120,92 @@ impl Palette {
         match mode {
             // 经典浅紫（跟随系统在浅色模式下也用这套）
             ThemeMode::System | ThemeMode::Light => Self {
-                bg: Color32::from_rgb(0xF6, 0xF5, 0xFB),
+                bg: Color32::from_rgb(0xF5, 0xF4, 0xFA),
                 card: Color32::WHITE,
-                field: Color32::from_rgb(0xF3, 0xF1, 0xFA),
-                border: Color32::from_rgb(0xD8, 0xD2, 0xEA),
-                text: Color32::from_rgb(0x1B, 0x18, 0x30),
-                muted: Color32::from_rgb(0x6A, 0x66, 0x82),
+                field: Color32::from_rgb(0xEF, 0xED, 0xF7),
+                border: Color32::from_rgb(0xCB, 0xC4, 0xDF),
+                text: Color32::from_rgb(0x19, 0x16, 0x2B),
+                muted: Color32::from_rgb(0x5E, 0x59, 0x75),
                 accent: Color32::from_rgb(0x5B, 0x21, 0xB6),
                 primary: Color32::from_rgb(0x5B, 0x21, 0xB6),
-                ok: Color32::from_rgb(0x08, 0x6B, 0x3F),
-                warn: Color32::from_rgb(0x83, 0x51, 0x00),
-                danger: Color32::from_rgb(0xAC, 0x26, 0x43),
+                ok: Color32::from_rgb(0x0B, 0x6E, 0x41),
+                ok_bg: Color32::from_rgb(0xE4, 0xF5, 0xEC),
+                warn: Color32::from_rgb(0x8F, 0x4A, 0x00),
+                warn_bg: Color32::from_rgb(0xFD, 0xF2, 0xDE),
+                danger: Color32::from_rgb(0xB0, 0x20, 0x3E),
+                danger_bg: Color32::from_rgb(0xFC, 0xEA, 0xEF),
+                toggle_off: Color32::from_rgb(0x92, 0x8C, 0xA8),
             },
             ThemeMode::Dark => Self {
                 bg: Color32::from_rgb(0x11, 0x10, 0x18),
-                card: Color32::from_rgb(0x19, 0x18, 0x22),
-                field: Color32::from_rgb(0x23, 0x21, 0x32),
-                border: Color32::from_rgb(0x45, 0x3F, 0x5C),
-                text: Color32::from_rgb(0xF4, 0xF2, 0xFA),
-                muted: Color32::from_rgb(0xA9, 0xA5, 0xBF),
+                card: Color32::from_rgb(0x1B, 0x19, 0x26),
+                field: Color32::from_rgb(0x25, 0x22, 0x36),
+                border: Color32::from_rgb(0x41, 0x3B, 0x58),
+                text: Color32::from_rgb(0xF3, 0xF1, 0xFA),
+                muted: Color32::from_rgb(0xAB, 0xA6, 0xC2),
                 accent: Color32::from_rgb(0xA7, 0x8B, 0xFA),
-                primary: Color32::from_rgb(0x7A, 0x50, 0xEE),
+                primary: Color32::from_rgb(0x73, 0x4A, 0xE8),
                 ok: Color32::from_rgb(0x4F, 0xE3, 0xA1),
-                warn: Color32::from_rgb(0xFF, 0xC9, 0x78),
+                ok_bg: Color32::from_rgb(0x18, 0x33, 0x28),
+                warn: Color32::from_rgb(0xFF, 0xC4, 0x6B),
+                warn_bg: Color32::from_rgb(0x35, 0x2A, 0x18),
                 danger: Color32::from_rgb(0xFF, 0x8A, 0x94),
+                danger_bg: Color32::from_rgb(0x38, 0x20, 0x26),
+                toggle_off: Color32::from_rgb(0x5A, 0x54, 0x72),
             },
-            // 雾蓝护眼浅色：远峰蓝灰思路（参考 #EDF3F8 / #192736），按钮用沉稳湖蓝
+            // 雾蓝护眼浅色：card > bg > field 保持输入框凹槽层次，禁用文字对比度 ≥ 4.5
             ThemeMode::LightBlue => Self {
-                bg: Color32::from_rgb(0xE0, 0xEC, 0xF6),
-                card: Color32::from_rgb(0xF3, 0xF8, 0xFC),
-                field: Color32::from_rgb(0xE7, 0xF0, 0xF8),
-                border: Color32::from_rgb(0xBD, 0xD2, 0xE3),
-                text: Color32::from_rgb(0x19, 0x2B, 0x3B),
-                muted: Color32::from_rgb(0x4D, 0x64, 0x76),
-                accent: Color32::from_rgb(0x24, 0x5E, 0x87),
-                primary: Color32::from_rgb(0x2F, 0x6B, 0x99),
-                ok: Color32::from_rgb(0x1E, 0x6B, 0x47),
-                warn: Color32::from_rgb(0x7A, 0x50, 0x00),
-                danger: Color32::from_rgb(0xA9, 0x1D, 0x36),
+                bg: Color32::from_rgb(0xED, 0xF3, 0xF9),
+                card: Color32::from_rgb(0xFB, 0xFD, 0xFF),
+                field: Color32::from_rgb(0xE3, 0xED, 0xF6),
+                border: Color32::from_rgb(0xB1, 0xC7, 0xDA),
+                text: Color32::from_rgb(0x10, 0x21, 0x30),
+                muted: Color32::from_rgb(0x49, 0x60, 0x73),
+                accent: Color32::from_rgb(0x1E, 0x5B, 0x88),
+                primary: Color32::from_rgb(0x28, 0x68, 0x96),
+                ok: Color32::from_rgb(0x14, 0x6B, 0x49),
+                ok_bg: Color32::from_rgb(0xE1, 0xF3, 0xEB),
+                warn: Color32::from_rgb(0x8F, 0x4E, 0x00),
+                warn_bg: Color32::from_rgb(0xFB, 0xF0, 0xDC),
+                danger: Color32::from_rgb(0xAD, 0x1E, 0x38),
+                danger_bg: Color32::from_rgb(0xFC, 0xE9, 0xEC),
+                toggle_off: Color32::from_rgb(0x78, 0x94, 0xAA),
             },
-            // 燕麦米白暖色：参考羊皮纸 #F6F1E5 / #2E261D，配低饱和咖啡棕主色
+            // 燕麦米白暖色：主色加深至咖啡棕，与警告琥珀色拉开明显色差（ΔE ≥ 30）
             ThemeMode::Beige => Self {
-                bg: Color32::from_rgb(0xEC, 0xE5, 0xD7),
-                card: Color32::from_rgb(0xFA, 0xF6, 0xEE),
-                field: Color32::from_rgb(0xF2, 0xEC, 0xE1),
-                border: Color32::from_rgb(0xD8, 0xCC, 0xB8),
-                text: Color32::from_rgb(0x2E, 0x26, 0x1D),
-                muted: Color32::from_rgb(0x6A, 0x5E, 0x50),
-                accent: Color32::from_rgb(0x74, 0x4A, 0x26),
-                primary: Color32::from_rgb(0x7D, 0x54, 0x30),
-                ok: Color32::from_rgb(0x2C, 0x5B, 0x39),
-                warn: Color32::from_rgb(0x7A, 0x4F, 0x00),
-                danger: Color32::from_rgb(0x9E, 0x26, 0x20),
+                bg: Color32::from_rgb(0xF3, 0xEF, 0xE7),
+                card: Color32::from_rgb(0xFD, 0xFB, 0xF7),
+                field: Color32::from_rgb(0xEA, 0xE3, 0xD7),
+                border: Color32::from_rgb(0xCB, 0xBC, 0xA5),
+                text: Color32::from_rgb(0x21, 0x19, 0x12),
+                muted: Color32::from_rgb(0x5E, 0x51, 0x43),
+                accent: Color32::from_rgb(0x66, 0x40, 0x28),
+                primary: Color32::from_rgb(0x6E, 0x46, 0x2D),
+                ok: Color32::from_rgb(0x22, 0x66, 0x3D),
+                ok_bg: Color32::from_rgb(0xE4, 0xF2, 0xE8),
+                warn: Color32::from_rgb(0x91, 0x54, 0x00),
+                warn_bg: Color32::from_rgb(0xFC, 0xF1, 0xD9),
+                danger: Color32::from_rgb(0xA6, 0x23, 0x1F),
+                danger_bg: Color32::from_rgb(0xFA, 0xE8, 0xE6),
+                toggle_off: Color32::from_rgb(0x9B, 0x8C, 0x78),
             },
-            // 鼠尾草浅绿护眼：柔豆沙绿思路（参考 #EAF3EC / #1B3323），不采用刺眼的纯绿豆沙
+            // 鼠尾草浅绿护眼：主色改用青松蓝绿，彻底避免与成功绿撞色（ΔE ≥ 44）
             ThemeMode::LightGreen => Self {
-                bg: Color32::from_rgb(0xE0, 0xEE, 0xE5),
-                card: Color32::from_rgb(0xF3, 0xF9, 0xF5),
-                field: Color32::from_rgb(0xE7, 0xF2, 0xEB),
-                border: Color32::from_rgb(0xBF, 0xD6, 0xC9),
-                text: Color32::from_rgb(0x1B, 0x33, 0x23),
-                muted: Color32::from_rgb(0x4E, 0x68, 0x59),
-                accent: Color32::from_rgb(0x23, 0x66, 0x48),
-                primary: Color32::from_rgb(0x2C, 0x76, 0x52),
-                ok: Color32::from_rgb(0x1C, 0x6A, 0x44),
-                warn: Color32::from_rgb(0x78, 0x54, 0x00),
-                danger: Color32::from_rgb(0xB0, 0x23, 0x3D),
+                bg: Color32::from_rgb(0xEC, 0xF4, 0xEF),
+                card: Color32::from_rgb(0xFA, 0xFD, 0xFB),
+                field: Color32::from_rgb(0xE1, 0xEC, 0xE5),
+                border: Color32::from_rgb(0xAD, 0xC7, 0xB7),
+                text: Color32::from_rgb(0x11, 0x26, 0x1A),
+                muted: Color32::from_rgb(0x45, 0x5E, 0x50),
+                accent: Color32::from_rgb(0x1A, 0x5C, 0x6B),
+                primary: Color32::from_rgb(0x1F, 0x6A, 0x78),
+                ok: Color32::from_rgb(0x18, 0x6E, 0x34),
+                ok_bg: Color32::from_rgb(0xE1, 0xF3, 0xE6),
+                warn: Color32::from_rgb(0x8A, 0x52, 0x00),
+                warn_bg: Color32::from_rgb(0xFB, 0xF0, 0xD9),
+                danger: Color32::from_rgb(0xAF, 0x20, 0x3B),
+                danger_bg: Color32::from_rgb(0xFC, 0xE9, 0xEC),
+                toggle_off: Color32::from_rgb(0x7B, 0x9B, 0x8A),
             },
         }
     }
@@ -280,7 +332,7 @@ pub fn setup_style(ctx: &egui::Context) {
             &mut style.visuals.widgets.active,
             &mut style.visuals.widgets.open,
         ] {
-            w.corner_radius = CornerRadius::same(8);
+            w.corner_radius = CornerRadius::same(R_CTRL);
         }
         // 字号统一用整数档位：弹窗标题 19 粗体 / 正文与按钮 13 / 辅助说明 12。
         style.text_styles = [
@@ -1445,7 +1497,7 @@ impl SettingsApp {
         egui::Frame::new()
             .fill(p.field)
             .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(12))
+            .corner_radius(CornerRadius::same(R_CARD))
             .inner_margin(Margin::same(3))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -1465,11 +1517,11 @@ impl SettingsApp {
                         let selected = tab == *item;
                         let response = if selected {
                             ui.add_sized(
-                                [w, 30.0],
+                                [w, 32.0],
                                 egui::Button::new(bold_button(item.label()).color(p.accent))
                                     .fill(p.card)
                                     .stroke(Stroke::new(1.0, blend_over(p.border, p.accent, 0.22)))
-                                    .corner_radius(CornerRadius::same(9)),
+                                    .corner_radius(CornerRadius::same(R_CTRL)),
                             )
                         } else {
                             ui.scope(|ui| {
@@ -1486,19 +1538,19 @@ impl SettingsApp {
                                 v.widgets.active.bg_fill = active;
                                 v.widgets.active.bg_stroke = Stroke::NONE;
                                 ui.add_sized(
-                                    [w, 30.0],
+                                    [w, 32.0],
                                     egui::Button::new(button_text(item.label()).color(p.muted))
-                                        .corner_radius(CornerRadius::same(9)),
+                                        .corner_radius(CornerRadius::same(R_CTRL)),
                                 )
                             })
                             .inner
                         };
                         if selected {
-                            // 选中项底部一小段主紫短线（不再用三色极光渐变，颜色统一到主紫）
+                            // 选中项底部一小段主题色短线，避开中文字底与按钮底边描边，留出清晰呼吸空间
                             let r = response.rect;
                             let line = egui::Rect::from_center_size(
-                                egui::pos2(r.center().x, r.bottom() - 5.0),
-                                egui::vec2(24.0, 2.0),
+                                egui::pos2(r.center().x, r.bottom() - 3.0),
+                                egui::vec2(26.0, 2.0),
                             );
                             ui.painter()
                                 .rect_filled(line, CornerRadius::same(1), p.accent);
@@ -1744,49 +1796,64 @@ impl SettingsApp {
             Cancel,
         }
         let mut choice = None;
-        let modal = egui::Modal::new(egui::Id::new("bbvoxi_import_confirm")).show(ctx, |ui| {
-            ui.set_width(360.0);
-            ui.label(heading("导入配置备份？").color(p.text));
-            ui.add_space(6.0);
-            let keys = if preview.has_any_key() {
-                "含 API Key"
-            } else {
-                "没有填 API Key"
-            };
-            ui.label(
-                body(format!(
-                    "备份时间：{}\n备份来自：v{}\n当前服务商：{}\n个人词典：{} 个词 ｜ 敏感词：{} 个 ｜ {}",
-                    preview.exported_at,
-                    preview.app_version,
-                    preview.config.provider.label(),
-                    preview.hotword_count(),
-                    preview.sensitive_count(),
-                    keys,
-                ))
-                .color(p.text),
-            );
-            ui.add_space(8.0);
-            ui.label(
-                small(
-                    "会覆盖当前全部配置（API Key / 接口地址 / 模型 / 开关 / 快捷键 / 主题 / 悬浮条 / 提示音等）并立即生效；当前配置会先另存为 config.before-import.json。WebDAV 密码不会随备份导出/导入，导入后需要重新填写。",
-                )
-                .color(p.muted),
-            );
-            ui.add_space(4.0);
-            ui.label(
-                small(format!("备份文件：{}（内含明文 API Key，请勿外传）", preview.path.display()))
+        let modal = egui::Modal::new(egui::Id::new("bbvoxi_import_confirm"))
+            .frame(modal_frame(ctx, p))
+            .show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.label(heading("导入配置备份？").color(p.text));
+                ui.add_space(6.0);
+                let keys = if preview.has_any_key() {
+                    "含 API Key"
+                } else {
+                    "没有填 API Key"
+                };
+                egui::Grid::new("import_summary_grid")
+                    .num_columns(2)
+                    .spacing([14.0, 4.0])
+                    .show(ui, |ui| {
+                        let kv = |ui: &mut egui::Ui, k: &str, v: String| {
+                            ui.label(small(k).color(p.muted));
+                            ui.label(body(v).color(p.text));
+                            ui.end_row();
+                        };
+                        kv(ui, "备份时间", preview.exported_at.clone());
+                        kv(ui, "备份来自", format!("v{}", preview.app_version));
+                        kv(ui, "当前服务商", preview.config.provider.label().to_string());
+                        kv(
+                            ui,
+                            "词典与凭据",
+                            format!(
+                                "个人词典 {} 个 ｜ 敏感词 {} 个 ｜ {keys}",
+                                preview.hotword_count(),
+                                preview.sensitive_count()
+                            ),
+                        );
+                    });
+                ui.add_space(8.0);
+                ui.label(
+                    small(
+                        "会覆盖当前全部配置（API Key / 接口地址 / 模型 / 开关 / 快捷键 / 主题 / 悬浮条 / 提示音等）并立即生效；当前配置会先另存为 config.before-import.json。WebDAV 密码不会随备份导出/导入，导入后需要重新填写。",
+                    )
+                    .color(p.muted),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    small(format!(
+                        "备份文件：{}（内含明文 API Key，请勿外传）",
+                        preview.path.display()
+                    ))
                     .color(p.warn),
-            );
-            vspace(ui, 12.0);
-            modal_footer(ui, 72.0 + 8.0 + 112.0, |ui| {
-                if ghost_button(ui, p, "取消").clicked() {
-                    choice = Some(Choice::Cancel);
-                }
-                if primary_button(ui, p, "导入并生效", 112.0, 32.0).clicked() {
-                    choice = Some(Choice::Confirm);
-                }
+                );
+                vspace(ui, 12.0);
+                modal_footer(ui, 72.0 + 8.0 + 112.0, |ui| {
+                    if ghost_button(ui, p, "取消").clicked() {
+                        choice = Some(Choice::Cancel);
+                    }
+                    if primary_button(ui, p, "导入并生效", 112.0, 32.0).clicked() {
+                        choice = Some(Choice::Confirm);
+                    }
+                });
             });
-        });
         if modal.should_close() && choice.is_none() {
             choice = Some(Choice::Cancel);
         }
@@ -1911,8 +1978,9 @@ impl SettingsApp {
             Cancel,
         }
         let mut choice = None;
-        let modal =
-            egui::Modal::new(egui::Id::new("bbvoxi_cloud_restore_confirm")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::new("bbvoxi_cloud_restore_confirm"))
+            .frame(modal_frame(ctx, p))
+            .show(ctx, |ui| {
                 ui.set_width(380.0);
                 ui.label(heading("从云端恢复备份？").color(p.text));
                 ui.add_space(6.0);
@@ -1921,19 +1989,33 @@ impl SettingsApp {
                 } else {
                     "没有填 API Key"
                 };
-                ui.label(
-                    body(format!(
-                        "备份时间：{}\n备份来自：v{}\n当前服务商：{}\n个人词典：{} 个词 ｜ 敏感词：{} 个 ｜ {}\n历史记录：{} 条 ｜ 含性能统计",
-                        preview.exported_at,
-                        preview.app_version,
-                        preview.config.provider.label(),
-                        preview.hotword_count(),
-                        preview.sensitive_count(),
-                        keys,
-                        preview.history_count(),
-                    ))
-                    .color(p.text),
-                );
+                egui::Grid::new("cloud_restore_summary_grid")
+                    .num_columns(2)
+                    .spacing([14.0, 4.0])
+                    .show(ui, |ui| {
+                        let kv = |ui: &mut egui::Ui, k: &str, v: String| {
+                            ui.label(small(k).color(p.muted));
+                            ui.label(body(v).color(p.text));
+                            ui.end_row();
+                        };
+                        kv(ui, "备份时间", preview.exported_at.clone());
+                        kv(ui, "备份来自", format!("v{}", preview.app_version));
+                        kv(ui, "当前服务商", preview.config.provider.label().to_string());
+                        kv(
+                            ui,
+                            "词典与凭据",
+                            format!(
+                                "个人词典 {} 个 ｜ 敏感词 {} 个 ｜ {keys}",
+                                preview.hotword_count(),
+                                preview.sensitive_count()
+                            ),
+                        );
+                        kv(
+                            ui,
+                            "历史记录",
+                            format!("{} 条 ｜ 含性能统计", preview.history_count()),
+                        );
+                    });
                 ui.add_space(8.0);
                 ui.label(
                     small(
@@ -1941,6 +2023,13 @@ impl SettingsApp {
                     )
                     .color(p.muted),
                 );
+                if preview.has_any_key() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        small("云端备份内含明文 API Key，请确认该 WebDAV 备份来源可信且仅本人可访问。")
+                            .color(p.warn),
+                    );
+                }
                 vspace(ui, 12.0);
                 modal_footer(ui, 72.0 + 8.0 + 112.0, |ui| {
                     if ghost_button(ui, p, "取消").clicked() {
@@ -2203,9 +2292,23 @@ impl SettingsApp {
         }
 
         if entries.is_empty() {
-            ui.label(
-                small("还没有历史记录。按住快捷键说一句话，这里会自动记下来。").color(p.muted),
-            );
+            egui::Frame::new()
+                .fill(p.field)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(R_CTRL))
+                .inner_margin(Margin::symmetric(16, 20))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
+                        paint_clock_icon(ui.painter(), icon_rect.center(), 9.0, p.muted);
+                        ui.add_space(4.0);
+                        ui.label(bold_body("还没有历史记录").color(p.text));
+                        ui.add_space(2.0);
+                        ui.label(small("按住快捷键说一句话，这里会自动记下来。").color(p.muted));
+                    });
+                });
             return;
         }
 
@@ -2251,8 +2354,9 @@ impl SettingsApp {
         }
         let count = self.shared.history().entries().len();
         let mut choice = None;
-        let modal =
-            egui::Modal::new(egui::Id::new("bbvoxi_history_clear_confirm")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::new("bbvoxi_history_clear_confirm"))
+            .frame(modal_frame(ctx, p))
+            .show(ctx, |ui| {
                 ui.set_width(300.0);
                 ui.label(heading("清空历史记录？").color(p.text));
                 ui.add_space(6.0);
@@ -2307,21 +2411,23 @@ impl SettingsApp {
             ),
         };
         let mut choice = None;
-        let modal = egui::Modal::new(egui::Id::new("bbvoxi_perf_clear_confirm")).show(ctx, |ui| {
-            ui.set_width(330.0);
-            ui.label(heading(title).color(p.text));
-            ui.add_space(6.0);
-            ui.label(body(desc).color(p.muted));
-            vspace(ui, 12.0);
-            modal_footer(ui, 72.0 + 8.0 + 84.0, |ui| {
-                if ghost_button(ui, p, "取消").clicked() {
-                    choice = Some(Choice::Cancel);
-                }
-                if soft_danger_button(ui, p, "全部清除", 84.0, 32.0, true).clicked() {
-                    choice = Some(Choice::Clear);
-                }
+        let modal = egui::Modal::new(egui::Id::new("bbvoxi_perf_clear_confirm"))
+            .frame(modal_frame(ctx, p))
+            .show(ctx, |ui| {
+                ui.set_width(330.0);
+                ui.label(heading(title).color(p.text));
+                ui.add_space(6.0);
+                ui.label(body(desc).color(p.muted));
+                vspace(ui, 12.0);
+                modal_footer(ui, 72.0 + 8.0 + 84.0, |ui| {
+                    if ghost_button(ui, p, "取消").clicked() {
+                        choice = Some(Choice::Cancel);
+                    }
+                    if soft_danger_button(ui, p, "全部清除", 84.0, 32.0, true).clicked() {
+                        choice = Some(Choice::Clear);
+                    }
+                });
             });
-        });
         // 点背后空白 / 按 Esc = 取消
         if modal.should_close() && choice.is_none() {
             choice = Some(Choice::Cancel);
@@ -2941,7 +3047,7 @@ impl SettingsApp {
                     egui::Frame::new()
                         .fill(blend_over(p.card, p.accent, 0.08))
                         .stroke(Stroke::new(1.0, blend_over(p.border, p.accent, 0.35)))
-                        .corner_radius(CornerRadius::same(8))
+                        .corner_radius(CornerRadius::same(R_CTRL))
                         .inner_margin(Margin::symmetric(10, 7))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -2979,7 +3085,7 @@ impl SettingsApp {
                             egui::Frame::new()
                                 .fill(p.field)
                                 .stroke(Stroke::new(1.0, p.border))
-                                .corner_radius(CornerRadius::same(10))
+                                .corner_radius(CornerRadius::same(R_CTRL))
                                 .inner_margin(Margin::symmetric(12, 10))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
@@ -3288,7 +3394,9 @@ impl SettingsApp {
                 Cancel,
             }
             let mut choice = None;
-            let modal = egui::Modal::new(egui::Id::new("bbvoxi_plugin_enable_confirm")).show(ctx, |ui| {
+            let modal = egui::Modal::new(egui::Id::new("bbvoxi_plugin_enable_confirm"))
+                .frame(modal_frame(ctx, p))
+                .show(ctx, |ui| {
                 ui.set_width(360.0);
                 ui.label(heading("启用插件？").color(p.text));
                 ui.add_space(6.0);
@@ -3298,7 +3406,9 @@ impl SettingsApp {
                 let perm_text = if perms.is_empty() {
                     "该插件未申请任何权限。".to_string()
                 } else {
-                    format!("该插件申请以下权限：\n• {}", perms.join("\n• "))
+                    let labels: Vec<&str> =
+                        perms.iter().map(|code| plugin_permission_label(code)).collect();
+                    format!("该插件申请以下权限：\n• {}", labels.join("\n• "))
                 };
                 ui.label(body(perm_text).color(p.text));
                 ui.add_space(6.0);
@@ -3364,9 +3474,9 @@ impl SettingsApp {
                 .get(&id)
                 .map(|i| i.name)
                 .unwrap_or_else(|| id.clone());
-            let modal = egui::Modal::new(egui::Id::new("bbvoxi_plugin_uninstall_confirm")).show(
-                ctx,
-                |ui| {
+            let modal = egui::Modal::new(egui::Id::new("bbvoxi_plugin_uninstall_confirm"))
+                .frame(modal_frame(ctx, p))
+                .show(ctx, |ui| {
                     ui.set_width(360.0);
                     ui.label(heading("卸载插件？").color(p.text));
                     ui.add_space(6.0);
@@ -3387,8 +3497,7 @@ impl SettingsApp {
                             choice = Some(Choice::Confirm);
                         }
                     });
-                },
-            );
+                });
             if modal.should_close() && choice.is_none() {
                 choice = Some(Choice::Cancel);
             }
@@ -3437,7 +3546,9 @@ impl SettingsApp {
                 Cancel,
             }
             let mut choice = None;
-            let modal = egui::Modal::new(egui::Id::new("bbvoxi_plugin_install_confirm")).show(ctx, |ui| {
+            let modal = egui::Modal::new(egui::Id::new("bbvoxi_plugin_install_confirm"))
+                .frame(modal_frame(ctx, p))
+                .show(ctx, |ui| {
                 ui.set_width(380.0);
                 ui.label(heading("安装本地插件？").color(p.text));
                 ui.add_space(6.0);
@@ -3450,8 +3561,26 @@ impl SettingsApp {
                             wrap_label(ui, small(&m.description).color(p.muted));
                         }
                         ui.add_space(4.0);
-                        ui.label(body(format!("能力：{}", if m.capabilities.is_empty() { "无".into() } else { m.capabilities.join("、") })).color(p.text));
-                        ui.label(body(format!("权限：{}", if m.permissions.is_empty() { "无".into() } else { m.permissions.join("、") })).color(p.text));
+                        let cap_text = if m.capabilities.is_empty() {
+                            "无".to_string()
+                        } else {
+                            m.capabilities
+                                .iter()
+                                .map(|c| plugin_capability_label(c))
+                                .collect::<Vec<_>>()
+                                .join("、")
+                        };
+                        let perm_text = if m.permissions.is_empty() {
+                            "无".to_string()
+                        } else {
+                            m.permissions
+                                .iter()
+                                .map(|perm| plugin_permission_label(perm))
+                                .collect::<Vec<_>>()
+                                .join("、")
+                        };
+                        ui.label(body(format!("能力：{cap_text}")).color(p.text));
+                        ui.label(body(format!("权限：{perm_text}")).color(p.text));
                         ui.add_space(4.0);
                         ui.label(
                             small("安装只复制程序文件到 plugins\\<插件ID>\\：不会启动进程、不会覆盖用户配置；同 ID 旧插件会先停止并备份，新版本验证失败自动回退。")
@@ -3754,7 +3883,7 @@ impl SettingsApp {
                             egui::Frame::new()
                                 .fill(p.field)
                                 .stroke(Stroke::new(1.0, p.border))
-                                .corner_radius(CornerRadius::same(10))
+                                .corner_radius(CornerRadius::same(R_CTRL))
                                 .inner_margin(Margin::symmetric(10, 6))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
@@ -4865,7 +4994,7 @@ impl SettingsApp {
                 egui::Frame::new()
                     .fill(tint_over(p.card, p.accent))
                     .stroke(Stroke::new(1.0, blend_over(p.border, p.accent, 0.6)))
-                    .corner_radius(CornerRadius::same(9))
+                    .corner_radius(CornerRadius::same(R_CTRL))
                     .inner_margin(Margin::symmetric(10, 4))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -5008,7 +5137,7 @@ impl SettingsApp {
             egui::Frame::new()
                 .fill(tint_over(p.card, p.accent))
                 .stroke(Stroke::new(1.0, blend_over(p.border, p.accent, 0.6)))
-                .corner_radius(CornerRadius::same(9))
+                .corner_radius(CornerRadius::same(R_CTRL))
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -5165,7 +5294,7 @@ impl SettingsApp {
                 egui::Frame::new()
                     .fill(tint_over(p.card, p.accent))
                     .stroke(Stroke::new(1.0, blend_over(p.border, p.accent, 0.6)))
-                    .corner_radius(CornerRadius::same(9))
+                    .corner_radius(CornerRadius::same(R_CTRL))
                     .inner_margin(Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -5286,7 +5415,7 @@ impl SettingsApp {
             egui::Frame::new()
                 .fill(p.field)
                 .stroke(Stroke::new(1.0, p.border))
-                .corner_radius(CornerRadius::same(9))
+                .corner_radius(CornerRadius::same(R_CTRL))
                 .inner_margin(Margin::symmetric(10, 4))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -5517,8 +5646,9 @@ impl SettingsApp {
         match self.update.clone() {
             UpdateState::Found(rel) => {
                 let mut choice: Option<bool> = None; // Some(true)=现在更新
-                let modal =
-                    egui::Modal::new(egui::Id::new("bbvoxi_update_found")).show(ctx, |ui| {
+                let modal = egui::Modal::new(egui::Id::new("bbvoxi_update_found"))
+                    .frame(modal_frame(ctx, p))
+                    .show(ctx, |ui| {
                         ui.set_width(360.0);
                         ui.label(heading(format!("发现新版本 v{}", rel.version)).color(p.text));
                         ui.add_space(6.0);
@@ -5568,41 +5698,46 @@ impl SettingsApp {
                 let unsaved = self.has_unsaved_changes();
                 let (installed_heading, installed_body, later_hint) =
                     update_installed_texts(self.release_kind, &version);
-                let modal = egui::Modal::new(egui::Id::new("bbvoxi_update_done")).show(ctx, |ui| {
-                    ui.set_width(320.0);
-                    ui.label(heading(installed_heading).color(p.text));
-                    ui.add_space(6.0);
-                    ui.label(body(installed_body).color(p.text));
-                    ui.add_space(4.0);
-                    ui.label(small(later_hint).color(p.muted));
-                    // 点过「立刻重启」但被拦下（正在录音 / 有未保存改动）时，原因写在弹窗里
-                    // —— 底部状态条被遮罩盖着，主人看不到会以为按钮坏了
-                    if let Some(why) = &self.restart_block {
+                let modal = egui::Modal::new(egui::Id::new("bbvoxi_update_done"))
+                    .frame(modal_frame(ctx, p))
+                    .show(ctx, |ui| {
+                        ui.set_width(320.0);
+                        ui.label(heading(installed_heading).color(p.text));
                         ui.add_space(6.0);
-                        ui.label(small(why).color(p.danger));
-                    }
-                    vspace(ui, 12.0);
-                    let group_w = if unsaved {
-                        72.0 + 116.0 + 104.0 + 16.0
-                    } else {
-                        72.0 + 104.0 + 8.0
-                    };
-                    modal_footer(ui, group_w, |ui| {
-                        if ghost_button(ui, p, "稍后").clicked() {
-                            choice = Some(false);
+                        ui.label(body(installed_body).color(p.text));
+                        ui.add_space(4.0);
+                        ui.label(small(later_hint).color(p.muted));
+                        // 点过「立刻重启」但被拦下（正在录音 / 有未保存改动）时，原因写在弹窗里
+                        // —— 底部状态条被遮罩盖着，主人看不到会以为按钮坏了
+                        if let Some(why) = &self.restart_block {
+                            ui.add_space(6.0);
+                            ui.label(small(why).color(p.danger));
                         }
-                        // 弹窗挡住背景的保存按钮：有未保存改动时在弹窗里直接给「保存并重启」，
-                        // 需要主人明确点它才会保存（绝不擅自自动保存半截 API Key）。
-                        if unsaved && primary_button(ui, p, "保存并重启", 116.0, 32.0).clicked()
-                        {
-                            choice = Some(true);
-                            save_and_restart = true;
-                        }
-                        if primary_button(ui, p, "立刻重启", 104.0, 32.0).clicked() {
-                            choice = Some(true);
-                        }
+                        vspace(ui, 12.0);
+                        let group_w = if unsaved {
+                            72.0 + 116.0 + 104.0 + 16.0
+                        } else {
+                            72.0 + 104.0 + 8.0
+                        };
+                        modal_footer(ui, group_w, |ui| {
+                            if ghost_button(ui, p, "稍后").clicked() {
+                                choice = Some(false);
+                            }
+                            // 弹窗挡住背景的保存按钮：有未保存改动时在弹窗里直接给「保存并重启」，
+                            // 此时它是唯一主按钮，「立刻重启」降为次按钮，避免并排两个实心主按钮。
+                            if unsaved {
+                                if primary_button(ui, p, "保存并重启", 116.0, 32.0).clicked() {
+                                    choice = Some(true);
+                                    save_and_restart = true;
+                                }
+                                if secondary_button(ui, p, "立刻重启", 104.0, 32.0).clicked() {
+                                    choice = Some(true);
+                                }
+                            } else if primary_button(ui, p, "立刻重启", 104.0, 32.0).clicked() {
+                                choice = Some(true);
+                            }
+                        });
                     });
-                });
                 // 点窗外空白 / 按 Esc = 「稍后」（与关窗确认同一套规矩）。
                 // 少了这一句，主人按 Esc 想"晚点再说"，弹窗纹丝不动 —— 而且这个状态
                 // 会一直留着，下次打开设置窗又弹一遍。
@@ -5656,32 +5791,34 @@ impl SettingsApp {
             Cancel,
         }
         let mut choice = None;
-        let modal = egui::Modal::new(egui::Id::new("bbvoxi_close_confirm")).show(ctx, |ui| {
-            ui.set_width(300.0);
-            ui.label(heading("有改动还没保存").color(p.text));
-            ui.add_space(6.0);
-            ui.label(body("直接关掉的话，这次改的内容就没了。").color(p.muted));
-            // 「保存并关闭」失败过（比如快捷键格式不对）就把原因显示在对话框里：
-            // 对话框是前景层，会把底部的状态条盖住，主人否则看不到"为什么没关掉"
-            if let Some(status) = &self.status {
-                if !status.ok {
-                    ui.add_space(6.0);
-                    ui.label(body(&status.text).color(p.danger));
+        let modal = egui::Modal::new(egui::Id::new("bbvoxi_close_confirm"))
+            .frame(modal_frame(ctx, p))
+            .show(ctx, |ui| {
+                ui.set_width(300.0);
+                ui.label(heading("有改动还没保存").color(p.text));
+                ui.add_space(6.0);
+                ui.label(body("直接关掉的话，这次改的内容就没了。").color(p.muted));
+                // 「保存并关闭」失败过（比如快捷键格式不对）就把原因显示在对话框里：
+                // 对话框是前景层，会把底部的状态条盖住，主人否则看不到"为什么没关掉"
+                if let Some(status) = &self.status {
+                    if !status.ok {
+                        ui.add_space(6.0);
+                        ui.label(body(&status.text).color(p.danger));
+                    }
                 }
-            }
-            vspace(ui, 12.0);
-            modal_footer(ui, 72.0 * 2.0 + 8.0 * 2.0 + 104.0, |ui| {
-                if ghost_button(ui, p, "取消").clicked() {
-                    choice = Some(Choice::Cancel);
-                }
-                if ghost_button(ui, p, "不保存").clicked() {
-                    choice = Some(Choice::Discard);
-                }
-                if primary_button(ui, p, "保存并关闭", 104.0, 32.0).clicked() {
-                    choice = Some(Choice::Save);
-                }
+                vspace(ui, 12.0);
+                modal_footer(ui, 72.0 * 2.0 + 8.0 * 2.0 + 104.0, |ui| {
+                    if ghost_button(ui, p, "取消").clicked() {
+                        choice = Some(Choice::Cancel);
+                    }
+                    if soft_danger_button(ui, p, "不保存", 72.0, 32.0, true).clicked() {
+                        choice = Some(Choice::Discard);
+                    }
+                    if primary_button(ui, p, "保存并关闭", 104.0, 32.0).clicked() {
+                        choice = Some(Choice::Save);
+                    }
+                });
             });
-        });
         // 点背后空白 / 按 Esc = 取消（绝不等于"悄悄把改动丢掉"）
         if modal.should_close() && choice.is_none() {
             choice = Some(Choice::Cancel);
@@ -5845,12 +5982,19 @@ impl SettingsApp {
         Some((text, color))
     }
 
-    /// 画底部那条极窄状态行：单行小字 + 左侧 3px 状态竖条，悬停可看全文。
+    /// 画底部那条极窄状态行：单行小字 + 左侧 3px 状态竖条 + 语义浅底，悬停可看全文。
     fn status_line(&self, ui: &mut egui::Ui, p: &Palette, text: &str, color: Color32) {
+        let semantic_bg = p.semantic_bg(color);
+        let fill = semantic_bg.unwrap_or(p.field);
+        let border = if semantic_bg.is_some() {
+            blend_over(p.border, color, 0.35)
+        } else {
+            p.border
+        };
         let out = egui::Frame::new()
-            .fill(p.field)
-            .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(8))
+            .fill(fill)
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(CornerRadius::same(R_CTRL))
             // 左边多留 4px 给状态竖条，文字不贴边
             .inner_margin(Margin::symmetric(12, 4))
             .show(ui, |ui| {
@@ -6426,13 +6570,34 @@ fn card<R>(p: &Palette, ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui, &Pale
             spread: 0,
             color: shadow,
         })
-        .corner_radius(CornerRadius::same(16))
+        .corner_radius(CornerRadius::same(R_CARD))
         .inner_margin(Margin::symmetric(18, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui, p)
         })
         .inner
+}
+
+/// 弹窗外框：用浮起的卡片底色（而非窗底 `p.bg`）与柔和深阴影拉开前后层级。
+fn modal_frame(ctx: &egui::Context, p: &Palette) -> egui::Frame {
+    let shadow = if ctx.global_style().visuals.dark_mode {
+        Color32::from_black_alpha(92)
+    } else {
+        let [r, g, b, _] = p.text.to_array();
+        Color32::from_rgba_unmultiplied(r, g, b, 30)
+    };
+    egui::Frame::new()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0, p.border))
+        .shadow(egui::Shadow {
+            offset: [0, 8],
+            blur: 28,
+            spread: 0,
+            color: shadow,
+        })
+        .corner_radius(CornerRadius::same(R_CARD))
+        .inner_margin(Margin::symmetric(20, 18))
 }
 
 /// 两张卡片之间的竖向净间距
@@ -6879,11 +7044,15 @@ fn secret_form_row(
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         let painter = ui.painter();
         if btn.is_pointer_button_down_on() {
-            painter.rect_filled(btn_rect, CornerRadius::same(6), tint_over(p.card, p.accent));
+            painter.rect_filled(
+                btn_rect,
+                CornerRadius::same(R_INNER),
+                tint_over(p.card, p.accent),
+            );
         } else if btn.hovered() {
             painter.rect_filled(
                 btn_rect,
-                CornerRadius::same(6),
+                CornerRadius::same(R_INNER),
                 blend_over(p.card, p.accent, 0.10),
             );
         }
@@ -7012,20 +7181,23 @@ fn status_pill_width(ui: &egui::Ui, text: &str) -> f32 {
         + STATUS_PAD_X * 2.0
 }
 
-/// 右上角的状态胶囊（底色 = 状态色 × `PILL_ALPHA` 叠在页面底色上）；返回响应以便挂悬停说明
+/// 右上角的状态胶囊（语义状态使用显式浅底，避免冷底混暖色发灰）；返回响应以便挂悬停说明
 fn status_pill(ui: &mut egui::Ui, p: &Palette, color: Color32, text: &str) -> egui::Response {
     let painter = ui.painter().clone();
     let w = status_pill_width(ui, text);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, PILL_H), egui::Sense::hover());
-    painter.rect_filled(
-        rect,
-        CornerRadius::same(PILL_RADIUS),
-        tint_over(p.bg, color),
-    );
+    let fill = p.semantic_bg(color).unwrap_or_else(|| {
+        if color == p.muted {
+            p.field
+        } else {
+            tint_over(p.bg, color)
+        }
+    });
+    painter.rect_filled(rect, CornerRadius::same(PILL_RADIUS), fill);
     painter.rect_stroke(
         rect,
         CornerRadius::same(PILL_RADIUS),
-        Stroke::new(1.0, blend_over(p.bg, color, 0.30)),
+        Stroke::new(1.0, blend_over(p.bg, color, 0.28)),
         egui::StrokeKind::Inside,
     );
     let cy = rect.center().y;
@@ -7071,13 +7243,13 @@ fn hotkey_caps(ui: &mut egui::Ui, p: &Palette, display: &str) -> egui::Response 
         let shadow = Color32::from_black_alpha(if dark { 80 } else { 26 });
         painter.rect_filled(
             cap.translate(egui::vec2(0.0, 1.0)),
-            CornerRadius::same(6),
+            CornerRadius::same(R_INNER),
             shadow,
         );
-        painter.rect_filled(cap, CornerRadius::same(6), p.field);
+        painter.rect_filled(cap, CornerRadius::same(R_INNER), p.field);
         painter.rect_stroke(
             cap,
-            CornerRadius::same(6),
+            CornerRadius::same(R_INNER),
             Stroke::new(1.0, p.border),
             egui::StrokeKind::Inside,
         );
@@ -7278,20 +7450,16 @@ fn plugin_permission_chip(
         .x;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(text_w + 14.0, 20.0), egui::Sense::hover());
     let (fill, border, color) = if granted {
-        (
-            blend_over(p.card, p.ok, 0.10),
-            blend_over(p.border, p.ok, 0.45),
-            p.ok,
-        )
+        (p.ok_bg, blend_over(p.border, p.ok, 0.40), p.ok)
     } else {
         (p.card, p.border, p.muted)
     };
     {
         let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(6), fill);
+        painter.rect_filled(rect, CornerRadius::same(R_INNER), fill);
         painter.rect_stroke(
             rect,
-            CornerRadius::same(6),
+            CornerRadius::same(R_INNER),
             Stroke::new(1.0, border),
             egui::StrokeKind::Inside,
         );
@@ -7494,7 +7662,7 @@ fn setting_row_impl(
         // 可点的整行如果没悬停反馈，主人根本不知道能点。
         let bg_idx = ui.painter().add(egui::Shape::Noop);
         let inner = egui::Frame::new()
-            .corner_radius(CornerRadius::same(9))
+            .corner_radius(CornerRadius::same(R_CTRL))
             // 上下 5：行距预算紧（Options 页 5+ 行开关 + 语言行），每行省 2px；
             // 左右不再额外缩进 8px，行内容与分隔线、其它表单行共用同一条左右边界
             .inner_margin(Margin::symmetric(0, 5))
@@ -7525,7 +7693,7 @@ fn setting_row_impl(
                     bg_idx,
                     egui::Shape::rect_filled(
                         rect,
-                        CornerRadius::same(9),
+                        CornerRadius::same(R_CTRL),
                         blend_over(p.card, p.accent, alpha),
                     ),
                 );
@@ -7552,22 +7720,20 @@ fn toggle_glyph(ui: &mut egui::Ui, p: &Palette, on: bool, enabled: bool) {
     let v = ui
         .ctx()
         .animate_bool_with_time(ui.id().with("knob"), on, 0.12);
-    // 开启状态用深紫色实心轨道，关闭状态保持浅灰轨道
-    if enabled && on {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(11), p.primary);
+    // 开启态用主色实心轨道；关闭态用显式 `toggle_off` 轨道（浅色圆点 ≥ 3:1，深色不抢开启态）。
+    let (track, border) = if !enabled {
+        (p.field, p.border)
+    } else if on {
+        (p.primary, p.primary)
     } else {
-        // 关闭态轨道比输入框底略深一点，白色圆点才浮得出来（不再是几乎看不清的白压白）
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(11),
-            blend_over(p.field, p.text, 0.06),
-        );
-    }
+        (p.toggle_off, p.toggle_off)
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(11), track);
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(11),
-        Stroke::new(1.0, p.border),
+        Stroke::new(1.0, border),
         egui::StrokeKind::Middle,
     );
     let d = 16.0;
@@ -7581,9 +7747,9 @@ fn toggle_glyph(ui: &mut egui::Ui, p: &Palette, on: bool, enabled: bool) {
     } else if on {
         Color32::WHITE
     } else if ui.visuals().dark_mode {
-        p.text
+        Color32::from_rgb(0xE4, 0xE1, 0xF0)
     } else {
-        p.card
+        Color32::WHITE
     };
     // 圆点下面压一点很淡的影子，让开关有「浮起来」的立体感
     ui.painter().circle_filled(
@@ -7627,8 +7793,7 @@ fn field_edit(ui: &mut egui::Ui, value: &mut String, password: bool, width: f32)
 }
 
 /// 次要按钮：浅灰底 + 细边框，悬停/按下有 accent 叠加反馈。
-/// 显式写进 scope 的 visuals（而不是依赖外层 apply_widget_style）：
-/// 弹窗里的按钮走的是另一套 Ui 视觉，不显式设置会退回 egui 默认灰。
+/// 文字由 painter 直接按矩形中心绘制，确保在 `top_down(Align::Min)` 等任意父布局下都严格居中。
 fn secondary_button(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -7636,15 +7801,29 @@ fn secondary_button(
     min_w: f32,
     height: f32,
 ) -> egui::Response {
-    ui.scope(|ui| {
-        apply_soft_visuals(ui.visuals_mut(), p, p.field, p.border, p.text);
-        ui.add(
-            egui::Button::new(button_text(text).color(p.text))
-                .min_size(egui::vec2(min_w, height))
-                .corner_radius(CornerRadius::same(9)),
-        )
-    })
-    .inner
+    let enabled = ui.is_enabled();
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let text_w = measure_font(ui.painter(), text, &font);
+    let w = min_w.max(text_w + 20.0);
+    let response = ui
+        .scope(|ui| {
+            apply_soft_visuals(ui.visuals_mut(), p, p.field, p.border, p.text);
+            ui.add(
+                egui::Button::new("")
+                    .min_size(egui::vec2(w, height))
+                    .corner_radius(CornerRadius::same(R_CTRL)),
+            )
+        })
+        .inner;
+    ui.painter().text(
+        response.rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        font,
+        p.text,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, text));
+    response
 }
 
 /// 主按钮：开启时深紫底 + 纯白真粗体字，禁用时浅灰底 + 深色字；文字只画一次不发虚。
@@ -7676,7 +7855,7 @@ fn primary_button(
             ui.add(
                 egui::Button::new("")
                     .min_size(egui::vec2(w, height))
-                    .corner_radius(CornerRadius::same(9)),
+                    .corner_radius(CornerRadius::same(R_CTRL)),
             )
         })
         .inner;
@@ -7693,23 +7872,27 @@ fn primary_button(
         bg_idx,
         egui::Shape::rect_filled(
             rect,
-            CornerRadius::same(9),
+            CornerRadius::same(R_CTRL),
             if enabled { p.primary } else { p.field },
         ),
     );
     if enabled && response.is_pointer_button_down_on() {
-        painter.rect_filled(rect, CornerRadius::same(9), Color32::from_black_alpha(26));
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(R_CTRL),
+            Color32::from_black_alpha(26),
+        );
     } else if enabled && response.hovered() {
         painter.rect_filled(
             rect,
-            CornerRadius::same(9),
+            CornerRadius::same(R_CTRL),
             Color32::from_rgba_unmultiplied(255, 255, 255, 28),
         );
     }
     if enabled && response.has_focus() {
         painter.rect_stroke(
             rect,
-            CornerRadius::same(9),
+            CornerRadius::same(R_CTRL),
             Stroke::new(1.0, blend_over(p.primary, Color32::WHITE, 0.6)),
             egui::StrokeKind::Inside,
         );
@@ -7717,7 +7900,7 @@ fn primary_button(
     if !enabled {
         painter.rect_stroke(
             rect,
-            CornerRadius::same(9),
+            CornerRadius::same(R_CTRL),
             Stroke::new(1.0, p.border),
             egui::StrokeKind::Inside,
         );
@@ -7752,7 +7935,7 @@ fn ghost_button(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
         ui.add(
             egui::Button::new(button_text(text))
                 .min_size(egui::vec2(72.0, 32.0))
-                .corner_radius(CornerRadius::same(9)),
+                .corner_radius(CornerRadius::same(R_CTRL)),
         )
     })
     .inner
@@ -7793,7 +7976,8 @@ fn paint_clock_icon(painter: &egui::Painter, center: egui::Pos2, radius: f32, co
     painter.line_segment([center, center + egui::vec2(radius * 0.42, 0.0)], stroke);
 }
 
-/// 危险操作按钮（「清空」）：淡红底 + 红字，悬停/按下加深；无历史时灰掉不可点
+/// 危险操作按钮（「清空」「不保存」）：开启态显式淡红底+红字，禁用态中性灰底+灰字；
+/// 文字直接按矩形中心绘制，确保在任意父布局下严格居中且禁用态对比度 ≥ 4.5。
 fn soft_danger_button(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -7802,31 +7986,62 @@ fn soft_danger_button(
     height: f32,
     enabled: bool,
 ) -> egui::Response {
-    ui.scope(|ui| {
-        ui.spacing_mut().interact_size.y = height;
-        let v = ui.visuals_mut();
-        let idle_fill = tint_over(p.card, p.danger);
-        let idle_border = blend_over(p.border, p.danger, 0.35);
-        v.widgets.inactive.weak_bg_fill = idle_fill;
-        v.widgets.inactive.bg_fill = idle_fill;
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0, idle_border);
-        v.widgets.inactive.fg_stroke = Stroke::new(1.0, p.danger);
-        v.widgets.hovered.weak_bg_fill = blend_over(p.card, p.danger, 0.16);
-        v.widgets.hovered.bg_fill = blend_over(p.card, p.danger, 0.16);
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.danger);
-        v.widgets.hovered.fg_stroke = Stroke::new(1.0, p.danger);
-        v.widgets.active.weak_bg_fill = blend_over(p.card, p.danger, 0.24);
-        v.widgets.active.bg_fill = blend_over(p.card, p.danger, 0.24);
-        v.widgets.active.bg_stroke = Stroke::new(1.0, p.danger);
-        v.widgets.active.fg_stroke = Stroke::new(1.0, p.danger);
-        ui.add_enabled(
-            enabled,
-            egui::Button::new(RichText::new(text).font(bold_font(13.0)).color(p.danger))
-                .min_size(egui::vec2(min_w, height))
-                .corner_radius(CornerRadius::same(8)),
-        )
-    })
-    .inner
+    let font = bold_font(13.0);
+    let text_w = measure_font(ui.painter(), text, &font);
+    let w = min_w.max(text_w + 20.0);
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let response = ui
+        .scope(|ui| {
+            ui.spacing_mut().interact_size.y = height;
+            let v = ui.visuals_mut();
+            for state in [
+                &mut v.widgets.inactive,
+                &mut v.widgets.hovered,
+                &mut v.widgets.active,
+            ] {
+                state.weak_bg_fill = Color32::TRANSPARENT;
+                state.bg_fill = Color32::TRANSPARENT;
+                state.bg_stroke = Stroke::NONE;
+                state.fg_stroke = Stroke::new(1.0, p.danger);
+            }
+            ui.add_enabled(
+                enabled,
+                egui::Button::new("")
+                    .min_size(egui::vec2(w, height))
+                    .corner_radius(CornerRadius::same(R_CTRL)),
+            )
+        })
+        .inner;
+    let rect = response.rect;
+    let painter = {
+        let mut pnt = ui.painter().clone();
+        if !enabled {
+            pnt.set_opacity(1.0);
+        }
+        pnt
+    };
+    let (fill, border, fg) = if !enabled {
+        (p.field, p.border, p.muted)
+    } else if response.is_pointer_button_down_on() {
+        (blend_over(p.danger_bg, p.danger, 0.14), p.danger, p.danger)
+    } else if response.hovered() {
+        (blend_over(p.danger_bg, p.danger, 0.08), p.danger, p.danger)
+    } else {
+        (p.danger_bg, blend_over(p.border, p.danger, 0.35), p.danger)
+    };
+    painter.set(
+        bg_idx,
+        egui::Shape::rect_filled(rect, CornerRadius::same(R_CTRL), fill),
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(R_CTRL),
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, text, font, fg);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, text));
+    response
 }
 
 /// 每条历史记录的「复制」小按钮：白底细边，固定尺寸保证每条记录右边对齐
@@ -7838,7 +8053,7 @@ fn history_copy_button(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
         ui.add(
             egui::Button::new(small("复制").color(p.text))
                 .min_size(egui::vec2(COPY_BTN_W, 22.0))
-                .corner_radius(CornerRadius::same(6)),
+                .corner_radius(CornerRadius::same(R_INNER)),
         )
     })
     .inner
@@ -7854,7 +8069,7 @@ fn history_entry(ui: &mut egui::Ui, p: &Palette, entry: &history::Entry, today: 
     egui::Frame::new()
         .fill(p.field)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(R_CTRL))
         .inner_margin(Margin::symmetric(10, 5))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -8382,7 +8597,7 @@ fn theme_picker(ui: &mut egui::Ui, p: &Palette, current: &mut ThemeMode) -> Opti
                     ui.add(
                         egui::Button::new("")
                             .min_size(rect.size())
-                            .corner_radius(CornerRadius::same(9)),
+                            .corner_radius(CornerRadius::same(R_CTRL)),
                     )
                 })
                 .inner;
@@ -8483,7 +8698,7 @@ fn segmented<T: Copy + PartialEq>(
                         // `palette_contrast_meets_wcag` 逐个校验过的。
                         .fill(tint_over(base, p.accent))
                         .stroke(Stroke::new(1.0, blend_over(p.border, p.accent, 0.35)))
-                        .corner_radius(CornerRadius::same(9)),
+                        .corner_radius(CornerRadius::same(R_CTRL)),
                 )
             } else {
                 // 未选中项用状态化视觉：悬停 / 按下有淡 accent 底，文字色随状态微调
@@ -8492,7 +8707,7 @@ fn segmented<T: Copy + PartialEq>(
                     ui.add_sized(
                         [w, FORM_CTRL_H],
                         egui::Button::new(button_text(label_of(*item)))
-                            .corner_radius(CornerRadius::same(9)),
+                            .corner_radius(CornerRadius::same(R_CTRL)),
                     )
                 })
                 .inner
@@ -8646,10 +8861,10 @@ fn perf_info_grid(
             let x = row_rect.left() + c as f32 * (w + gap);
             let rect =
                 egui::Rect::from_min_size(egui::pos2(x, row_rect.top()), egui::vec2(w, cell_h));
-            painter.rect_filled(rect, CornerRadius::same(10), p.field);
+            painter.rect_filled(rect, CornerRadius::same(R_CTRL), p.field);
             painter.rect_stroke(
                 rect,
-                CornerRadius::same(10),
+                CornerRadius::same(R_CTRL),
                 Stroke::new(1.0, p.border),
                 egui::StrokeKind::Inside,
             );
@@ -11229,7 +11444,8 @@ mod layout {
             );
         }
         assert!(
-            snap.texts.iter().any(|t| t.s.contains("历史记录：1 条")),
+            snap.texts.iter().any(|t| t.s == "历史记录")
+                && snap.texts.iter().any(|t| t.s.contains("1 条")),
             "确认框要展示备份里的历史记录条数"
         );
         assert!(
@@ -11989,13 +12205,13 @@ mod layout {
                 !snap.texts.iter().any(|t| t.s == "就绪" && t.y < 60.0),
                 "{w} 宽：有改动时不应还显示「就绪」"
             );
-            // 胶囊底色 = 警告黄 × PILL_ALPHA 叠在页面底色上
-            let amber = tint_over(p.bg, p.warn).to_array();
+            // 胶囊底色使用显式警告浅底（avoid 冷底混暖色发灰）
+            let amber = p.warn_bg.to_array();
             assert!(
                 snap.rects
                     .iter()
                     .any(|r| r.fill == amber && r.y < 70.0 && (r.h - PILL_H).abs() < 0.6),
-                "{w} 宽：未保存胶囊应为警告黄"
+                "{w} 宽：未保存胶囊应为警告浅底"
             );
             // 胶囊变宽后头部所有文字仍要完整留在窗口内
             for t in &snap.texts {
@@ -16912,14 +17128,14 @@ mod layout {
                 vec![
                     ("稍后", 0, 72.0),
                     ("保存并重启", 1, 116.0),
-                    ("立刻重启", 1, 104.0),
+                    ("立刻重启", 3, 104.0),
                 ],
                 72.0 + 116.0 + 104.0 + 16.0,
             ),
             (
                 vec![
                     ("取消", 0, 72.0),
-                    ("不保存", 0, 72.0),
+                    ("不保存", 2, 72.0),
                     ("保存并关闭", 1, 104.0),
                 ],
                 72.0 * 2.0 + 8.0 * 2.0 + 104.0,
@@ -16953,6 +17169,7 @@ mod layout {
                             let r = match kind {
                                 0 => ghost_button(ui, &p, label),
                                 1 => primary_button(ui, &p, label, *w, 32.0),
+                                3 => secondary_button(ui, &p, label, *w, 32.0),
                                 _ => soft_danger_button(ui, &p, label, *w, 32.0, true),
                             };
                             measured.push((r.rect, *w));
@@ -16994,25 +17211,60 @@ mod layout {
         )
     }
 
+    fn rgb_to_lab_cie76(c: Color32) -> (f64, f64, f64) {
+        let [r, g, b, _] = c.to_array();
+        let (r, g, b) = (linearize(r), linearize(g), linearize(b));
+        let x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047;
+        let y = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 1.00000;
+        let z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883;
+        let f = |t: f64| {
+            if t > 0.008856 {
+                t.cbrt()
+            } else {
+                7.787 * t + 16.0 / 116.0
+            }
+        };
+        let (fx, fy, fz) = (f(x), f(y), f(z));
+        (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
+    }
+
+    fn delta_e_cie76(a: Color32, b: Color32) -> f64 {
+        let (l1, a1, b1) = rgb_to_lab_cie76(a);
+        let (l2, a2, b2) = rgb_to_lab_cie76(b);
+        ((l1 - l2).powi(2) + (a1 - a2).powi(2) + (b1 - b2).powi(2)).sqrt()
+    }
+
     #[test]
     fn soft_theme_palettes_match_spec_and_wcag_contrast() {
         let specs = [
             (
+                ThemeMode::Light,
+                (
+                    "#F5F4FA", "#FFFFFF", "#EFEDF7", "#CBC4DF", "#5B21B6", "#19162B",
+                ),
+            ),
+            (
+                ThemeMode::Dark,
+                (
+                    "#111018", "#1B1926", "#252236", "#413B58", "#734AE8", "#F3F1FA",
+                ),
+            ),
+            (
                 ThemeMode::LightBlue,
                 (
-                    "#E0ECF6", "#F3F8FC", "#E7F0F8", "#BDD2E3", "#2F6B99", "#192B3B",
+                    "#EDF3F9", "#FBFDFF", "#E3EDF6", "#B1C7DA", "#286896", "#102130",
                 ),
             ),
             (
                 ThemeMode::Beige,
                 (
-                    "#ECE5D7", "#FAF6EE", "#F2ECE1", "#D8CCB8", "#7D5430", "#2E261D",
+                    "#F3EFE7", "#FDFBF7", "#EAE3D7", "#CBBCA5", "#6E462D", "#211912",
                 ),
             ),
             (
                 ThemeMode::LightGreen,
                 (
-                    "#E0EEE5", "#F3F9F5", "#E7F2EB", "#BFD6C9", "#2C7652", "#1B3323",
+                    "#ECF4EF", "#FAFDFB", "#E1ECE5", "#ADC7B7", "#1F6A78", "#11261A",
                 ),
             ),
         ];
@@ -17034,6 +17286,24 @@ mod layout {
             ThemeMode::LightGreen,
         ] {
             let p = Palette::for_mode(mode);
+            let is_dark = mode == ThemeMode::Dark;
+            let (l_bg, l_card, l_field) = (
+                relative_luminance(p.bg),
+                relative_luminance(p.card),
+                relative_luminance(p.field),
+            );
+            if is_dark {
+                assert!(
+                    l_field > l_card && l_card > l_bg,
+                    "{mode:?} 深色表面层次应满足 field > card > bg，实测 {l_field:.3}/{l_card:.3}/{l_bg:.3}"
+                );
+            } else {
+                assert!(
+                    l_card > l_bg && l_bg > l_field,
+                    "{mode:?} 浅色表面层次应满足 card > bg > field（输入框凹槽），实测 {l_card:.3}/{l_bg:.3}/{l_field:.3}"
+                );
+            }
+
             let mut bad = Vec::new();
             let mut ck = |what: &str, fg: Color32, surf: Color32| {
                 let r = contrast_ratio(fg, surf);
@@ -17045,19 +17315,62 @@ mod layout {
                 ck(&format!("text/{sn}"), p.text, s);
                 ck(&format!("muted/{sn}"), p.muted, s);
             }
-            for (sn, s) in [("card", p.card), ("bg", p.bg)] {
+            for (sn, s) in [("card", p.card), ("bg", p.bg), ("field", p.field)] {
                 for (n, c) in [("ok", p.ok), ("warn", p.warn), ("danger", p.danger)] {
                     ck(&format!("{n}/{sn}"), c, s);
-                    ck(&format!("{n}/pill_{sn}"), c, tint_over(s, c));
                 }
             }
+            ck("ok/ok_bg", p.ok, p.ok_bg);
+            ck("warn/warn_bg", p.warn, p.warn_bg);
+            ck("danger/danger_bg", p.danger, p.danger_bg);
             ck("white/primary", Color32::WHITE, p.primary);
             ck("accent/card", p.accent, p.card);
+            ck("accent/field", p.accent, p.field);
             ck("accent/tint", p.accent, tint_over(p.card, p.accent));
-            // 禁用主按钮按不透明 p.field 底 + p.muted 字直接绘制（不走外层透明度）
+            // 禁用主按钮 / 禁用危险按钮按不透明 p.field 底 + p.muted 字绘制
             ck("disabled_primary_text", p.muted, p.field);
+            // 其他走 DISABLED_ALPHA 的禁用控件（含输入框内禁用文字）也必须 ≥ 4.5
+            ck(
+                "disabled_text_card",
+                blend_over(p.card, p.text, DISABLED_ALPHA),
+                p.card,
+            );
+            ck(
+                "disabled_text_field",
+                blend_over(p.field, p.text, DISABLED_ALPHA),
+                p.field,
+            );
             assert!(bad.is_empty(), "{mode:?} 对比度不达标：{bad:?}");
-            assert!(contrast_ratio(p.border, p.card) >= 1.4, "{mode:?} 边框太浅");
+            assert!(
+                contrast_ratio(p.border, p.card) >= 1.45,
+                "{mode:?} 卡片边框太浅"
+            );
+            assert!(
+                contrast_ratio(p.border, p.field) >= 1.45,
+                "{mode:?} 输入框边框太浅"
+            );
+            let off_knob = if is_dark {
+                Color32::from_rgb(0xE4, 0xE1, 0xF0)
+            } else {
+                Color32::WHITE
+            };
+            assert!(
+                contrast_ratio(off_knob, p.toggle_off) >= 3.0,
+                "{mode:?} 开关关闭态圆点与轨道对比度不足：{:.2}",
+                contrast_ratio(off_knob, p.toggle_off)
+            );
+            for (name, c) in [("ok", p.ok), ("warn", p.warn), ("danger", p.danger)] {
+                let de = delta_e_cie76(p.accent, c);
+                assert!(
+                    de >= 30.0,
+                    "{mode:?} accent 与 {name} 色差过小：ΔE={de:.1}（需 ≥ 30）"
+                );
+            }
+            let de_pri_ok = delta_e_cie76(p.primary, p.ok);
+            assert!(
+                de_pri_ok >= 30.0,
+                "{mode:?} primary 与 ok 色差过小：ΔE={de_pri_ok:.1}（需 ≥ 30）"
+            );
             assert_eq!(p.muted.to_array()[3], 255, "{mode:?} muted 必须不透明");
         }
     }
@@ -17093,10 +17406,10 @@ mod layout {
     fn soft_apply_theme_renders_matching_palette_and_egui_mode() {
         let cases = [
             (ThemeMode::Light, "#FFFFFF", "#5B21B6", false),
-            (ThemeMode::Dark, "#191822", "#7A50EE", true),
-            (ThemeMode::LightBlue, "#F3F8FC", "#2F6B99", false),
-            (ThemeMode::Beige, "#FAF6EE", "#7D5430", false),
-            (ThemeMode::LightGreen, "#F3F9F5", "#2C7652", false),
+            (ThemeMode::Dark, "#1B1926", "#734AE8", true),
+            (ThemeMode::LightBlue, "#FBFDFF", "#286896", false),
+            (ThemeMode::Beige, "#FDFBF7", "#6E462D", false),
+            (ThemeMode::LightGreen, "#FAFDFB", "#1F6A78", false),
         ];
         for (mode, card_hex, primary_hex, want_dark) in cases {
             let (snap, dark_mode) = soft_probe_render(mode);
@@ -17346,5 +17659,255 @@ mod layout {
             "开启插件语音时若与持久手势冲突也不能直接落盘"
         );
         hotkey::set_persistent(true, hotkey::Gesture::parse("double:ctrl").ok(), None, 450);
+    }
+
+    #[test]
+    fn action_buttons_center_text_in_top_down_min_layout() {
+        let ctx = egui::Context::default();
+        crate::setup_cjk_font(&ctx);
+        setup_style(&ctx);
+        let p = Palette::of(false);
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                apply_widget_style(ui, &p);
+                let mut c1 = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(Rect::from_min_size(
+                            Pos2::new(20.0, 20.0),
+                            Vec2::new(64.0, 30.0),
+                        ))
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                let _ = soft_danger_button(&mut c1, &p, "清空", 64.0, 30.0, true);
+                let mut c2 = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(Rect::from_min_size(
+                            Pos2::new(20.0, 80.0),
+                            Vec2::new(68.0, 30.0),
+                        ))
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                let _ = secondary_button(&mut c2, &p, "刷新", 68.0, 30.0);
+            },
+        );
+        let mut snap = Snapshot {
+            w: 400.0,
+            h: 200.0,
+            texts: Vec::new(),
+            rects: Vec::new(),
+        };
+        for cs in &out.shapes {
+            walk(&cs.shape, &mut snap);
+        }
+        for (label, bx, bw) in [("清空", 20.0_f32, 64.0_f32), ("刷新", 20.0, 68.0)] {
+            let t = skin_text(&snap, label);
+            let left_pad = t.x - bx;
+            let right_pad = (bx + bw) - (t.x + t.w);
+            assert!(
+                (left_pad - right_pad).abs() <= 1.5,
+                "「{label}」按钮文字必须居中：left={left_pad:.1} right={right_pad:.1}"
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_soft_danger_button_uses_neutral_field_and_muted_text() {
+        let ctx = egui::Context::default();
+        crate::setup_cjk_font(&ctx);
+        setup_style(&ctx);
+        let p = Palette::of(false);
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 120.0))),
+                ..Default::default()
+            },
+            |ui| {
+                apply_widget_style(ui, &p);
+                let _ = soft_danger_button(ui, &p, "清空", 64.0, 30.0, false);
+            },
+        );
+        let mut snap = Snapshot {
+            w: 300.0,
+            h: 120.0,
+            texts: Vec::new(),
+            rects: Vec::new(),
+        };
+        for cs in &out.shapes {
+            walk(&cs.shape, &mut snap);
+        }
+        assert!(
+            snap.rects
+                .iter()
+                .any(|r| r.fill == p.field.to_array() && (r.w - 64.0).abs() < 1.0),
+            "禁用的危险按钮底色应为不透明中性 p.field"
+        );
+        assert!(
+            !snap
+                .rects
+                .iter()
+                .any(|r| r.fill == p.danger_bg.to_array() && (r.w - 64.0).abs() < 1.0),
+            "禁用的危险按钮不应保留淡红底"
+        );
+    }
+
+    #[test]
+    fn plugin_install_confirm_renders_chinese_capability_and_permission_labels() {
+        let root =
+            std::env::temp_dir().join(format!("bbvoxi_ui_perm_test_{}", uuid::Uuid::new_v4()));
+        let tmp = root.join("demo-ui-test");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let manifest = r#"{
+            "id": "demo-ui-test",
+            "name": "演示插件",
+            "version": "1.0.0",
+            "description": "测试中文映射",
+            "author": "Test",
+            "entry": "plugin.exe",
+            "api_version": 1,
+            "capabilities": ["text_transform"],
+            "events": [],
+            "permissions": ["read_input_text", "return_text", "own_config"],
+            "run_mode": "on_demand",
+            "enabled_by_default": false,
+            "config_file": "config.json",
+            "idle_timeout_secs": 60
+        }"#;
+        std::fs::write(tmp.join("plugin.json"), manifest).unwrap();
+        std::fs::write(tmp.join("plugin.exe"), b"").unwrap();
+        let ctx = egui::Context::default();
+        crate::setup_cjk_font(&ctx);
+        setup_style(&ctx);
+        let p = Palette::of(false);
+        let mut app = test_util::app(Config::default(), |_| {});
+        app.plugin_install_confirm = Some(tmp.clone());
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 600.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input(), |ui| app.plugin_dialogs(ui.ctx(), &p));
+        let out = ctx.run_ui(input(), |ui| app.plugin_dialogs(ui.ctx(), &p));
+        let mut snap = Snapshot {
+            w: 640.0,
+            h: 600.0,
+            texts: Vec::new(),
+            rects: Vec::new(),
+        };
+        for cs in &out.shapes {
+            walk(&cs.shape, &mut snap);
+        }
+        let all: String = snap.texts.iter().map(|t| t.s.as_str()).collect();
+        assert!(all.contains("文本处理"), "安装弹窗应显示中文能力名：{all}");
+        assert!(
+            all.contains("读取输入文本")
+                && all.contains("返回处理文本")
+                && all.contains("读写自身配置"),
+            "安装弹窗应显示中文权限名：{all}"
+        );
+        assert!(
+            !all.contains("read_input_text") && !all.contains("text_transform"),
+            "安装弹窗不应露出英文内部代码：{all}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cloud_restore_dialog_warns_about_plaintext_api_key() {
+        let mut cfg = Config::default();
+        cfg.qwen.api_key = "sk-demo".into();
+        let mut app = test_util::app(Config::default(), |_| {});
+        app.cloud_restore_preview = Some(backup::FullBackupPreview {
+            config: cfg,
+            exported_at: "2026-12-30 04:00:00".into(),
+            app_version: "1.10.5".into(),
+            history: vec![],
+            perf: serde_json::json!({}),
+        });
+        let ctx = egui::Context::default();
+        crate::setup_cjk_font(&ctx);
+        setup_style(&ctx);
+        let p = Palette::of(false);
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 600.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input(), |ui| app.cloud_restore_dialog(ui.ctx(), &p));
+        let out = ctx.run_ui(input(), |ui| app.cloud_restore_dialog(ui.ctx(), &p));
+        let mut snap = Snapshot {
+            w: 640.0,
+            h: 600.0,
+            texts: Vec::new(),
+            rects: Vec::new(),
+        };
+        for cs in &out.shapes {
+            walk(&cs.shape, &mut snap);
+        }
+        assert!(
+            snap.texts.iter().any(|t| t.s.contains("明文 API Key")),
+            "云端恢复弹窗含密钥时必须提示明文 API Key 风险"
+        );
+    }
+
+    #[test]
+    fn update_installed_dialog_with_unsaved_uses_single_primary_button() {
+        let mut app = test_util::app(full_cfg(), |_| {});
+        app.edit.options.smooth = !app.edit.options.smooth;
+        app.update = UpdateState::Installed {
+            version: "1.11.0".into(),
+        };
+        let ctx = egui::Context::default();
+        crate::setup_cjk_font(&ctx);
+        setup_style(&ctx);
+        let p = Palette::of(false);
+        let input = |t: f64| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 600.0))),
+            time: Some(t),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input(0.0), |ui| app.update_dialogs(ui.ctx(), &p));
+        let out = ctx.run_ui(input(1.0), |ui| app.update_dialogs(ui.ctx(), &p));
+        let mut snap = Snapshot {
+            w: 640.0,
+            h: 600.0,
+            texts: Vec::new(),
+            rects: Vec::new(),
+        };
+        for cs in &out.shapes {
+            walk(&cs.shape, &mut snap);
+        }
+        let primary_count = snap
+            .rects
+            .iter()
+            .filter(|r| r.fill == p.primary.to_array() && (r.h - 32.0).abs() < 1.0)
+            .count();
+        assert_eq!(
+            primary_count, 1,
+            "有未保存改动时更新完成弹窗应只有 1 个实心主按钮（保存并重启），实测 {primary_count}"
+        );
+        assert!(
+            snap.rects.iter().any(|r| r.fill == p.field.to_array()
+                && (r.w - 104.0).abs() < 1.0
+                && (r.h - 32.0).abs() < 1.0),
+            "有未保存改动时「立刻重启」应降为次要按钮（p.field）"
+        );
+    }
+
+    #[test]
+    fn history_empty_state_renders_recessed_card() {
+        let snap = probe_tab(full_cfg(), 640.0, 900.0, |_| {}, Tab::Service);
+        let empty_title = skin_text(&snap, "还没有历史记录");
+        let p = Palette::of(false);
+        assert!(
+            snap.rects.iter().any(|r| {
+                r.fill == p.field.to_array()
+                    && r.w > 400.0
+                    && empty_title.y >= r.y
+                    && empty_title.y <= r.y + r.h
+            }),
+            "历史记录为空时应渲染 p.field 凹槽引导卡"
+        );
     }
 }

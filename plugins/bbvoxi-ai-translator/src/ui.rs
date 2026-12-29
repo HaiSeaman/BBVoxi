@@ -206,7 +206,7 @@ pub fn setup_cjk_font(ctx: &egui::Context) {
     fonts
         .families
         .insert(egui::FontFamily::Proportional, proportional);
-    // 粗体字族
+    // 粗体字族（末尾挂回 Proportional 作为生僻字/符号/emoji 兜底，避免粗体文字缺字成方块）
     let mut bold = Vec::new();
     if latin_bold_ok {
         bold.push("latin_bold".to_owned());
@@ -214,12 +214,8 @@ pub fn setup_cjk_font(ctx: &egui::Context) {
     if cjk_bold_ok {
         bold.push("cjk_bold".to_owned());
     }
-    if bold.is_empty() {
-        bold = fonts
-            .families
-            .get(&egui::FontFamily::Proportional)
-            .cloned()
-            .unwrap_or_default();
+    if let Some(regular) = fonts.families.get(&egui::FontFamily::Proportional) {
+        bold.extend(regular.iter().cloned());
     }
     fonts
         .families
@@ -343,7 +339,7 @@ fn apply_visuals(ui: &mut egui::Ui, p: &Palette) {
     v.selection.bg_fill = mix(p.card, p.accent, 0.30);
     v.selection.stroke = Stroke::new(1.0, p.accent);
     v.hyperlink_color = p.accent;
-    v.warn_fg_color = p.danger;
+    v.warn_fg_color = p.warn;
     v.error_fg_color = p.danger;
 }
 
@@ -364,44 +360,53 @@ fn field_block(
     ui.add_space(6.0);
 }
 
-/// 开关行：左侧标题+说明，右侧拨动开关，整行可点。
+/// 开关行：左侧标题+说明，右侧拨动开关，整行可点（点击统一在整行处理，避免重复切换）。
 fn toggle_row(ui: &mut egui::Ui, p: &Palette, title: &str, desc: &str, value: &mut bool) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
-        let sw_w = 48.0;
-        let text_w = (ui.available_width() - sw_w - 12.0).max(80.0);
-        ui.allocate_ui_with_layout(
-            egui::vec2(text_w, 0.0),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_max_width(text_w);
-                wrap_label(ui, body(title).color(p.text));
-                if !desc.is_empty() {
-                    wrap_label(ui, small(desc).color(p.muted));
-                }
-            },
-        );
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(48.0, 26.0), egui::Sense::click());
+    ui.push_id(title, |ui| {
+        let inner = ui.horizontal(|ui| {
+            let sw_w = 48.0;
+            let text_w = (ui.available_width() - sw_w - 12.0).max(80.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(text_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(text_w);
+                    wrap_label(ui, body(title).color(p.text));
+                    if !desc.is_empty() {
+                        wrap_label(ui, small(desc).color(p.muted));
+                    }
+                },
+            );
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(48.0, 26.0), egui::Sense::hover());
+            let on = *value;
+            let track = if on {
+                p.primary
+            } else {
+                mix(p.card, p.muted, 0.35)
+            };
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(13), track);
+            let r = 10.0;
+            let cx = if on {
+                rect.right() - r - 3.0
+            } else {
+                rect.left() + r + 3.0
+            };
+            ui.painter()
+                .circle_filled(egui::pos2(cx, rect.center().y), r, Color32::WHITE);
+        });
+        let resp = ui
+            .interact(
+                inner.response.rect,
+                ui.id().with("row"),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         if resp.clicked() {
             *value = !*value;
             changed = true;
         }
-        let on = *value;
-        let track = if on {
-            p.primary
-        } else {
-            mix(p.card, p.muted, 0.35)
-        };
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(13), track);
-        let r = 10.0;
-        let cx = if on {
-            rect.right() - r - 3.0
-        } else {
-            rect.left() + r + 3.0
-        };
-        ui.painter()
-            .circle_filled(egui::pos2(cx, rect.center().y), r, Color32::WHITE);
     });
     changed
 }
@@ -1444,9 +1449,10 @@ impl SettingsApp {
                 }
             },
             Some(Choice::Discard) => self.confirm_close(ctx),
-            _ => {
+            Some(Choice::Cancel) => {
                 self.close_confirm = false;
             }
+            None => {}
         }
     }
 
@@ -1489,7 +1495,8 @@ impl SettingsApp {
                 self.reset_confirm = false;
                 self.reset_translation_settings();
             }
-            _ => self.reset_confirm = false,
+            Some(Choice::Cancel) => self.reset_confirm = false,
+            None => {}
         }
     }
 }
@@ -2190,5 +2197,97 @@ mod tests {
             s
         };
         assert_eq!(got, text);
+    }
+
+    #[test]
+    fn confirm_modals_stay_open_when_user_has_not_clicked() {
+        let path = temp_config("modal_open");
+        let mut app = SettingsApp::new(path.clone());
+        let p = Palette::of(false);
+        let ctx = egui::Context::default();
+        setup_cjk_font(&ctx);
+        setup_style(&ctx);
+
+        app.close_confirm = true;
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 480.0),
+                )),
+                ..Default::default()
+            },
+            |ui| app.close_confirm_modal(ui.ctx(), &p),
+        );
+        assert!(
+            app.close_confirm,
+            "未点击任何按钮时关闭确认弹窗必须保持打开"
+        );
+
+        app.reset_confirm = true;
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 480.0),
+                )),
+                ..Default::default()
+            },
+            |ui| app.reset_confirm_modal(ui.ctx(), &p),
+        );
+        assert!(
+            app.reset_confirm,
+            "未点击任何按钮时恢复默认弹窗必须保持打开"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn toggle_row_clicks_on_left_text_area() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let p = Palette::of(false);
+        let mut value = false;
+        let click_pos = egui::pos2(40.0, 20.0);
+        let run = |events: Vec<egui::Event>, t: f64, val: &mut bool| {
+            let mut changed = false;
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(420.0, 120.0),
+                    )),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    apply_visuals(ui, &p);
+                    changed = toggle_row(ui, &p, "启用翻译", "整行可点击切换", val);
+                },
+            );
+            changed
+        };
+        let _ = run(vec![], 0.0, &mut value);
+        let changed = run(
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            0.1,
+            &mut value,
+        );
+        assert!(changed && value, "点击左侧标题说明区域也应切换开关");
     }
 }

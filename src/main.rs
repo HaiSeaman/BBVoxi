@@ -478,21 +478,44 @@ fn setup_cjk_font(ctx: &egui::Context) {
     ui::mark_bold_family_installed(ctx);
 }
 
-/// 让 Windows 原生标题栏跟随应用主题（深色主题不再留一条白边）。
-///
-/// `DWMWA_USE_IMMERSIVE_DARK_MODE`（属性 20）在 Win10 20H1+ 与 Win11 都有效；
-/// 系统不支持时调用会失败，直接忽略即可——最多标题栏颜色不跟，不影响任何功能。
+/// 把 `[r, g, b]` 编码成 Windows `COLORREF`（`0x00BBGGRR`，低字节为红）。
+#[cfg(any(windows, test))]
+fn rgb_to_colorref(rgb: [u8; 3]) -> u32 {
+    u32::from(rgb[0]) | (u32::from(rgb[1]) << 8) | (u32::from(rgb[2]) << 16)
+}
+
+/// 让 Windows 原生标题栏跟随应用主题：
+/// - `DWMWA_USE_IMMERSIVE_DARK_MODE`（属性 20）：Win10 20H1+ 与 Win11 有效；
+/// - `DWMWA_CAPTION_COLOR` / `DWMWA_TEXT_COLOR`（属性 35/36）：Win11（Build 22000+）有效，
+///   让浅蓝/米白/浅绿等护眼主题不再在顶部留一条纯白断层；Win10 不支持时忽略返回码即可。
 #[cfg(windows)]
-fn set_titlebar_dark(hwnd: isize, dark: bool) {
+fn set_titlebar_style(hwnd: isize, dark: bool, bg_rgb: [u8; 3], text_rgb: [u8; 3]) {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
-    let value: i32 = if dark { 1 } else { 0 };
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    };
+    let dark_val: i32 = if dark { 1 } else { 0 };
+    let caption_col: u32 = rgb_to_colorref(bg_rgb);
+    let text_col: u32 = rgb_to_colorref(text_rgb);
+    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
     unsafe {
         let _ = DwmSetWindowAttribute(
-            HWND(hwnd as *mut core::ffi::c_void),
+            hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&value as *const i32).cast(),
+            (&dark_val as *const i32).cast(),
             std::mem::size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&caption_col as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            (&text_col as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
         );
     }
 }
@@ -557,8 +580,9 @@ struct App {
     wake_pending: Arc<AtomicBool>,
     /// 首次真正跑进事件循环后再清更新备份：配置读取/界面初始化失败时备份仍留着可回滚
     startup_cleanup_pending: bool,
-    /// 上一次设置给 Windows 标题栏的深浅（只在变化时调一次系统接口）
-    titlebar_dark: Option<bool>,
+    /// 上一次设置给 Windows 标题栏的 `(深浅, 背景RGB, 文字RGB)`；只在任意一项变化时调一次系统接口，
+    /// 确保四款同为 `dark_mode == false` 的浅色主题互切时标题栏颜色也会同步更新。
+    titlebar_state: Option<(bool, [u8; 3], [u8; 3])>,
     open_item: MenuItem,
     record_item: MenuItem,
     lock_item: MenuItem,
@@ -727,7 +751,7 @@ impl App {
             wake,
             wake_pending,
             startup_cleanup_pending: true,
-            titlebar_dark: None,
+            titlebar_state: None,
             open_item: MenuItem::new("打开设置", true, None),
             record_item: MenuItem::new("开始录音", true, None),
             lock_item: MenuItem::new(
@@ -966,14 +990,16 @@ fn apply_persistent_from_config(
 }
 
 impl App {
-    /// 让 Windows 原生标题栏跟着界面深浅走（跟随系统、强制浅色/深色都按当前实际 visuals 判断）。
-    /// 只在深浅变化时调一次系统接口；拿不到窗口句柄（如测试环境）就安静跳过。
+    /// 让 Windows 原生标题栏跟着当前主题走（浅紫/浅蓝/米白/浅绿/深色各用对应底色与字色）。
+    /// 只在深浅或配色变化时调一次系统接口；拿不到窗口句柄（如测试环境）就安静跳过。
     fn sync_titlebar(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         #[cfg(windows)]
         {
             use raw_window_handle::HasWindowHandle as _;
             let dark = ctx.global_style().visuals.dark_mode;
-            if self.titlebar_dark == Some(dark) {
+            let (bg_rgb, text_rgb) = ui::titlebar_colors_for_ctx(ctx, dark);
+            let next = (dark, bg_rgb, text_rgb);
+            if self.titlebar_state == Some(next) {
                 return;
             }
             let hwnd = frame.window_handle().ok().and_then(|h| match h.as_raw() {
@@ -981,8 +1007,8 @@ impl App {
                 _ => None,
             });
             if let Some(hwnd) = hwnd {
-                set_titlebar_dark(hwnd, dark);
-                self.titlebar_dark = Some(dark);
+                set_titlebar_style(hwnd, dark, bg_rgb, text_rgb);
+                self.titlebar_state = Some(next);
             }
         }
         #[cfg(not(windows))]
@@ -1430,6 +1456,13 @@ mod tests {
     /// 唤醒机制的内核对象语义（不启 UI、不开窗口）：
     /// 同名事件是同一个内核对象；置位后 poll 能看到一次，且自动复位
     /// （一次唤醒只弹一次窗）。测试事件名与正式版隔离，正式软件开着也不影响本测试。
+    #[test]
+    fn rgb_to_colorref_uses_bbggrr_order() {
+        // Windows COLORREF 低字节为红、中字节为绿、高字节为蓝
+        assert_eq!(rgb_to_colorref([0xED, 0xF3, 0xF9]), 0x00F9_F3ED);
+        assert_eq!(rgb_to_colorref([0x11, 0x22, 0x33]), 0x0033_2211);
+    }
+
     #[test]
     fn wake_event_test_name_is_isolated_from_production() {
         assert_ne!(

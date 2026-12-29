@@ -3,7 +3,7 @@
 > 目标：把三家语音识别服务**官方真实支持**的可调功能，做成软件里看得见、拨得动、拨了真生效的开关；
 > 同时把现在那些「拨了也不接线」的假开关修掉。
 >
-> 核对时间：2026-12-15；最新增补：2026-12-30（v1.10.5 见 §三十三；v1.10.4 见 §三十二；v1.10.3 见 §三十一；v1.10.2 见 §三十；v1.10.1 见 §二十九；v1.10.0 修订见 §二十八；v1.10.0 见 §二十七；v1.9.2 见 §二十六；v1.9.1 见 §二十五；v1.9.0 见 §二十四；v1.8.2 见 §二十三；v1.8.1 见 §二十二；v1.8.0 见 §二十一）。官方文档随时会变，所有结论都标了来源链接（见文末）。
+> 核对时间：2026-12-15；最新增补：2026-12-30（v1.10.6 见 §三十四；v1.10.5 见 §三十三；v1.10.4 见 §三十二；v1.10.3 见 §三十一；v1.10.2 见 §三十；v1.10.1 见 §二十九；v1.10.0 修订见 §二十八；v1.10.0 见 §二十七；v1.9.2 见 §二十六；v1.9.1 见 §二十五；v1.9.0 见 §二十四；v1.8.2 见 §二十三；v1.8.1 见 §二十二；v1.8.0 见 §二十一）。官方文档随时会变，所有结论都标了来源链接（见文末）。
 >
 > **状态：已实施，随 v1.5.0（2026-12-15）发布。** 实施结果与偏差记录见 §5.4 与 §7 的说明；
 > 实际测试为 258 条通过 / 0 失败 / 8 条标 `ignore` 的手动用例。
@@ -1344,3 +1344,13 @@ HMAC-SHA1 签名；而 **腾讯云 TokenHub 大模型服务平台**的语音识�
 - **安装版更新（`installer/BBVoxi.iss`、`src/main.rs`、`src/ui.rs`）**：下载到 `%TEMP%\BBVoxi\BBVoxi-Setup-<版本>.exe` 校验后，UI 只记录重启请求；main 二次确认无录音/识别/未保存改动后同步启动静默安装程序（`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /UPDATEMODE=1 /RESTARTAPP=1 /OLDPID=<pid>`），启动失败留在旧版并中文报错；成功后 main 落盘、关闭 P2P/WebDAV/插件、析构托盘并退出；安装程序等待旧进程对象退出与单实例互斥量释放（超时安全中止）、`PrepareToInstall` 探测 EXE 可写（重试 15 秒）并原子备份 `BBVoxi.exe.rollback`（失败中止）、成功清理备份/失败仅在恢复成功时删除备份、`[Run]` 安装完成后拉起新版；安装版绝不调用 `self_replace`；默认安装到 `%LOCALAPPDATA%\Programs\BBVoxi`，无需管理员权限，升级保留自定义安装目录与 `{app}\plugins`，卸载只清理程序文件/标记/快捷方式/程序插件目录/匹配的启动项，绝不删除 `%APPDATA%\BBVoxi` 用户数据（API Key/WebDAV/P2P/历史/性能/插件配置均保留）。启动清理 `%TEMP%\BBVoxi\BBVoxi-Setup-*.exe`。
 - **CI/文档/验证（v1.10.5）**：`.github/workflows/release-windows.yml` 固定 Rust 1.92.0，同一构建同时产出 `BBVoxi.exe` 与 Inno Setup 安装包 `BBVoxi-Setup.exe` 并在同一 Release 上传（GitHub 为两个资产分别生成 SHA-256 digest）；`src/clipboard_sync/shared_echo.rs` 仅抽出 `echo_matches` 纯函数修复并行测试污染，生产回调逻辑不变。`cargo test --locked` **786 passed / 0 failed / 21 ignored**、`cargo clippy --all-targets --locked -- -D warnings` 零警告、修改 Rust 文件 `rustfmt --check` 通过、`cargo build --release --locked` 成功、Inno Setup 6.7.3 本地编译 `/DAppVersion=1.10.5` 成功；本地产物 `dist\BBVoxi.exe` 11,659,776 字节 SHA-256 `82D117BC7FB27E16AE63E41A8986B2BC16D3D6FE4088DCDC491383A8017AC0E8`，`dist\BBVoxi-Setup.exe` 6,038,576 字节 SHA-256 `A6CFBD7FB3D07443A04181A9DF2599A9D0178A0A56C61AB4DE130E610A583FE8`。
 - **未实测项与兼容**：未执行真实 GUI/安装/覆盖安装/卸载/桌面交互/真实麦克风/真实 SendInput/前台窗口文字输入测试；Inno Setup 的 Win32 外部调用仅编译与静态检查验证，需真实桌面环境最终验收；≤1.10.2 老客户端面对双 EXE Release 需手动升级（1.10.3/1.10.4 仍精确匹配 `BBVoxi.exe`）；安装版静默内部失败可能不弹窗（旧 EXE 保留/备份可恢复），断电/强杀无自动恢复标记，临时安装包在安装程序未退出时可能留到下次启动清理。
+
+---
+
+## 三十四、v1.10.6 补充：UI P0+P1 精修与插件 UI Bug 修复（2026-12-30，当前实现）
+
+> 本节是 v1.10.6 的现行状态说明。本版**不改动任何语音识别协议、模型、参数、开关字段、端点或请求构造**：`src/asr/`、`src/audio.rs`、`src/session.rs`、`src/hotkey.rs`、`src/config.rs`、`src/overlay.rs`、`src/plugins/manager.rs` 等源码零改动；§十九～§三十三 中的模型开关映射与双版本更新结论继续有效。配置版本仍为 3，`perf.json` 仍为 4，`history.json` 格式不变，直接依赖仍 24 个无增删，AI 翻译插件版本仍 1.0.1（源码修复 4 处 UI Bug，未重打插件 zip）。完整记录见 [RELEASE_v1.10.6.md](./RELEASE_v1.10.6.md)、[版本简介](./v1.10.6-版本简介.md)、[实现报告](./UI精修与插件Bug修复实现报告-v1.10.6.md) 与 [版本历史](./版本历史.md)。
+
+- **UI 精修（`src/ui.rs`）**：五套主题升级 v2 色板并新增 `ok_bg`/`warn_bg`/`danger_bg`/`toggle_off`；修复浅绿/米白撞色、浅色护眼主题表面明度反转及浅紫警告胶囊混色发灰；`R_CARD=12`/`R_CTRL=8`/`R_INNER=6` 四档圆角收敛；`secondary_button`/`soft_danger_button` 居中绘字、禁用危险按钮不透明中性灰；`toggle_glyph` 关闭态采用 `toggle_off`；`tabs_bar` 高 `30→32px` 并下移短线；10 处弹窗应用 `modal_frame`、调整更新完成/关窗按钮层级、插件弹窗补回中文能力/权限映射、导入/云端恢复改两列摘要网格并给云端恢复补充明文密钥提醒；历史空态改凹槽引导卡。左上角 Logo、6 页签结构与卡片归属、KPI 15px/`cell_h=72`/「累计」文案完全不变。
+- **标题栏与插件 Bug 修复**：`src/main.rs` 新增 Win11 `DWMWA_CAPTION_COLOR`/`DWMWA_TEXT_COLOR`（属性 35/36）与 `titlebar_state` 三元组缓存；`plugins/bbvoxi-ai-translator/src/ui.rs` 修复双弹窗首帧关闭、`toggle_row` 整行点击、`warn_fg_color = p.warn` 与粗体字族兜底。
+- **验证**：`rustfmt --check`（改动 Rust 文件）通过，主程序与插件 `clippy -D warnings` 零警告；主程序 `cargo test --locked` **793 passed / 0 failed / 21 ignored**，插件 **87 passed / 0 failed / 1 ignored**；本地产物 `dist\BBVoxi.exe` 11,679,232 字节 SHA-256 `7D5A47959E2EED895ACB01CF5B1B13F96F6B1F6309271ABFE53EBBFDAF556182`，`dist\BBVoxi-Setup.exe` 6,043,452 字节 SHA-256 `3E3D06B4ED23C409D7D41F6C10C4D91C05751486110D74CDFFD8AF1F222ABE12`（PE `1.10.6`）。未执行真实 GUI/安装/卸载/麦克风/SendInput 测试。
