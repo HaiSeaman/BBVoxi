@@ -6,9 +6,9 @@
 
 BBVoxi 是一个 Windows 桌面语音输入工具：**按住快捷键说话，松开后识别结果自动输入到当前光标处**，像正常打字一样，不需要额外窗口。
 
-> **当前版本**：v1.10.4（2026-12-29）　|　**运行平台**：Windows 10 1809+ / Windows 11（x86_64）　|　**许可**：GPL-3.0-or-later（内置计时字体为 SIL OFL 1.1）
+> **当前版本**：v1.10.5（2026-12-30）　|　**运行平台**：Windows 10 1809+ / Windows 11（x86_64）　|　**许可**：GPL-3.0-or-later（内置计时字体为 SIL OFL 1.1）
 >
-> **v1.10.4 更新**：**实时输入/会话收尾优化**（连续中间结果合并后一次上屏、控制指令 `biased` 优先；历史与性能统计改为后台写盘重试+并发保护，Close 帧收尾移出交付关键路径；SendInput 批大小定型 64 UTF-16 单元、文本 diff/截断与缓冲复用、新增测试专用基准套件 `src/bench.rs`）+ **ASR 核心优化与稳定性**（豆包 50ms 分帧、千问 WebSocket 串行复用与 TLS 配置/TCP_NODELAY、千问 Close 禁止复用与 `task-finished` 实际时间起算 45 秒空闲；WebSocket Close 回执取消竞态修复、程序退出按取消立即收尾、尾帧等待 400ms）+ **安全与 Bug 修复**（插件空文本/纯空白不再吞掉识别原文；自动更新强制有效 64 位 SHA-256 才允许安装；后台写盘失败保留 dirty 并重试与并发清空/恢复一致性）。详见 [版本简介](./docs/v1.10.4-版本简介.md)｜[发布说明](./docs/RELEASE_v1.10.4.md)｜[实现报告](./docs/ASR性能优化与稳定性修复实现报告-v1.10.4.md)。
+> **v1.10.5 更新**：**双版本发布与自动更新系统**——同一份源码/版本号/GitHub Release 同时提供便携版 `BBVoxi.exe` 与 Windows 安装版 `BBVoxi-Setup.exe`（Inno Setup）。程序通过安装目录标记文件 `BBVoxi.install` 自动识别发行类型（不靠路径猜、不需要管理员权限、不改用户数据目录）：便携版保持原目录内 `self_replace` 更新；安装版只下载 `BBVoxi-Setup.exe` 到临时目录并强制校验 SHA-256，由 main 在最终退出前启动静默安装程序覆盖升级（等待旧进程退出、EXE 可写重试、旧 EXE 原子备份与失败回滚），完成后自动拉起新版并清理临时安装包。修复三轮审查发现的安装备份/回滚、进程退出/EXE 占用与安装程序启动时序问题；用户数据仍统一保存在 `%APPDATA%\BBVoxi`，安装/升级/卸载均不删除。详见 [版本简介](./docs/v1.10.5-版本简介.md)｜[发布说明](./docs/RELEASE_v1.10.5.md)｜[实现与审查报告](./docs/双版本更新系统实现与审查报告-v1.10.5.md)。
 
 ---
 
@@ -108,18 +108,24 @@ BBVoxi 是一个 Windows 桌面语音输入工具：**按住快捷键说话，�
 - **第一个正式业务插件 AI 翻译（`bbvoxi-ai-translator` 1.0.1）**：把语音识别结果通过第三方大模型 API（OpenAI Chat Completions 兼容接口）翻译为目标语言后再输入；支持 12 种内置语言 + 自定义语言、固定目标/智能双向/智能语言识别 3 种模式、5 种翻译风格 + 自定义提示词、术语表、测试连接与独立翻译测试；**API 地址公网必须 `https://`，本机/局域网支持 `http://`（如 `http://192.168.1.8:17864/v1`，支持私有网段、IPv6 内网、`.local`/`.lan` 与单段主机名；http 仅限可信内网、密钥明文传输）**；**「强制关闭 AI 思考」默认开启**（设置窗口模型名称下方可关：按 API 地址自动发送服务商关闭参数，400/422 拒绝时自动换兼容参数并缓存成功风格，全被拒兜底普通请求，响应 `<think>` 块自动剥离，测试连接检测到仍返回思考内容时黄色提醒）；API 密钥用 Windows DPAPI 加密保存（不写日志/错误/备份），独立设置窗口 `settings.exe` 由插件管理页「插件设置」拉起；翻译失败/超时/取消一律保留原文；不随主程序 exe 打包，放在 `dist/plugins/bbvoxi-ai-translator/`（压缩包 `dist/bbvoxi-ai-translator-1.0.1.zip`），在插件管理页选择本地目录安装。
 - **开发文档**：[插件系统开发文档](./docs/插件系统开发文档.md)｜[性能测试报告](./docs/插件系统性能测试报告.md)｜[开发测试报告](./docs/插件系统开发测试报告.md)｜[插件语音输入与自定义快捷键实现报告](./docs/插件语音输入与自定义快捷键实现报告.md)｜AI 翻译插件文档见 `plugins/bbvoxi-ai-translator/README.md` 与 `plugins/bbvoxi-ai-translator/docs/`；最小测试插件/模板位于 `examples/plugin-template.rs`（不随主程序发布、默认不安装）。
 
-### 自动更新
-- 设置窗底部「检查更新」：查询 GitHub 最新发布 → 确认 → 下载 → 校验 SHA-256 → 备份旧版本 → 替换自身 → 重启。
-- 优先使用系统代理，失败可手动下载；下载/安装/重启期间不允许托盘退出，避免程序文件停在半成品状态。
-- 更新前旧版本备份采用临时文件完整写入后改名；新版本正常启动后自动清理备份。
-- 更新资产匹配（v1.10.3 起）：发布与打包的 exe 统一固定命名为 **`BBVoxi.exe`**（不带版本号后缀；版本号只显示在软件界面里）。`parse_release` 依次优先匹配 `BBVoxi.exe` → 旧命名 `BBVoxi-<版本>.exe` → 单 exe 兜底；1.10.2 及更早客户端靠原有单 exe 兜底可直接升级到本版的 `BBVoxi.exe`。
-- 手动发布：改 `Cargo.toml` 版本号（同时更新 `Cargo.lock`）→ `cargo test --locked` / `cargo clippy --all-targets --locked -- -D warnings` → `cargo build --release --locked` → 将 `target\release\bbvoxi.exe` 复制为 `dist\BBVoxi.exe` → 推送版本 Tag `1.10.4`（不带 v）触发 `release-windows.yml` 在云端自动构建并创建 / 更新 GitHub Release 并上传 `BBVoxi.exe`。
+### 双版本发行与自动更新
+- 设置窗底部「检查更新」：查询 GitHub 最新发布 → 按发行类型选择资产 → 确认 → 下载 → 强制校验 SHA-256 → 安装 → 重启。
+- **双版本共用同一份 Rust 主程序、版本号、GitHub Release 与更新说明**：
+  - **便携版**：发布资产固定为 **`BBVoxi.exe`**（不带版本号后缀，版本号只显示在软件界面里）；下载到 EXE 同目录、校验 SHA-256、原子备份 `BBVoxi.bak.exe` 后由 `self-replace` 替换自身，`--updated --settings` 拉起新版并做 500ms 存活检查与失败回滚。
+  - **Windows 安装版**：发布资产固定为 **`BBVoxi-Setup.exe`**（Inno Setup，默认按用户安装到 `%LOCALAPPDATA%\Programs\BBVoxi`，不需要管理员权限）；程序只认同目录的标记文件 `BBVoxi.install` 判断为安装版，只下载 `BBVoxi-Setup.exe` 到 `%TEMP%\BBVoxi\`，校验 SHA-256 后在最终退出前启动静默安装程序覆盖升级，**绝不调用 `self-replace`**；安装包缺失时明确报错，绝不回退下载便携版。
+  - 安装版升级时序：UI 只记录重启请求 → main 二次确认无录音/识别/未保存改动 → 同步启动安装程序（`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /UPDATEMODE=1 /RESTARTAPP=1 /OLDPID=<pid>`）→ main 落盘并关闭插件/同步服务、析构托盘后退出 → 安装程序等待旧进程对象退出与单实例互斥量释放 → 安装前探测 EXE 可写（重试 15 秒）并原子备份 `BBVoxi.exe.rollback` → 覆盖 `BBVoxi.exe` 与 `BBVoxi.install` → 成功后清理备份并由 `[Run]` 以 `--updated --settings` 拉起新版；失败在 `DeinitializeSetup` 恢复旧 EXE（恢复失败保留唯一备份）。
+- 更新资产匹配：便携版优先 `BBVoxi.exe` → 旧命名 `BBVoxi-<版本>.exe` → 排除安装包后的单 exe 兜底；安装版只认 `BBVoxi-Setup.exe`。SHA-256 缺失、非 sha256、格式非法或不一致一律删文件拒绝安装并提示手动下载；优先使用系统代理，失败退回直连；下载/安装/重启期间不允许托盘退出。
+- **用户数据与安装目录分离**：便携版与安装版共用 `%APPDATA%\BBVoxi\`（配置/API Key、WebDAV、历史、性能统计、P2P 身份与配对、插件用户配置、日志）；安装版程序目录默认 `%LOCALAPPDATA%\Programs\BBVoxi`，升级保留用户自定义安装目录与 `{app}\plugins` 程序插件目录；卸载删除程序文件、安装标记、快捷方式、程序插件目录和指向本安装目录的开机自启项，**绝不删除 `%APPDATA%\BBVoxi\`**。
+- 手动发布：改 `Cargo.toml` 版本号（同时更新 `Cargo.lock`）并同步文档 → `cargo test --locked` / `cargo clippy --all-targets --locked -- -D warnings` → `cargo build --release --locked` → 复制为 `dist\BBVoxi.exe` → 用 Inno Setup 编译 `installer\BBVoxi.iss`（`/DAppVersion=<版本号>`）生成 `dist\BBVoxi-Setup.exe` → 推送版本 Tag `1.10.5`（不带 v）触发 `release-windows.yml` 在云端构建并创建 / 更新 GitHub Release，同时上传 `BBVoxi.exe` 与 `BBVoxi-Setup.exe`。
 
 ---
 
 ## 快速开始
 
-1. 从 GitHub Releases 下载 **`BBVoxi.exe`**（附件固定叫这个名字，看 Release 标题 `BBVoxi 1.10.4` 确认版本；版本号只写在软件界面里），放到可写目录（不要放在只读的 `Program Files` 下，否则更新/配置备份可能失败）后双击运行；托盘出现图标，首次运行会弹出设置窗，右下角应显示 `v1.10.4`。手动替换旧版前请先从托盘右键退出旧版（否则单实例机制只会唤醒旧窗口）。
+1. 从 GitHub Releases 选择一种版本（看 Release 标题 `BBVoxi 1.10.5` 确认版本）：
+   - **安装版**：下载 **`BBVoxi-Setup.exe`** 运行，默认安装到 `%LOCALAPPDATA%\Programs\BBVoxi`（当前用户安装，不需要管理员权限；可保留自定义安装目录，后续通过安装包覆盖升级）；首次运行会弹出设置窗，右下角应显示 `v1.10.5`。
+   - **便携版**：下载 **`BBVoxi.exe`**（附件固定叫这个名字，版本号只写在软件界面里），放到可写目录（不要放在只读的 `Program Files` 下，否则更新/配置备份可能失败）后双击运行；托盘出现图标，首次运行会弹出设置窗，右下角应显示 `v1.10.5`。手动替换旧版前请先从托盘右键退出旧版（否则单实例机制只会唤醒旧窗口）。
+   两种版本共用 `%APPDATA%\BBVoxi\` 用户数据目录，可无缝切换/保留原有配置。
 2. 打开「语音服务」页，选择服务商并填写凭据：千问/豆包填对应 API Key；混元 (腾讯云) 实时接口填 AppID、SecretID、SecretKey（旧 TokenHub API Key 不能用于实时接口）。豆包可在「识别选项」页的「延迟档位」选择 low / medium / high（默认 high）。
 3. 点「测试识别（5 秒）」并说话，确认结果只显示在设置窗底部状态行（不会向外打字）。
 4. 在「识别选项 / 系统设置」按习惯调整开关、快捷键、麦克风、提示音、主题和悬浮条显示（悬浮条设置在「系统设置」页「录音悬浮条」卡片），点右下角「保存」。
@@ -133,7 +139,7 @@ BBVoxi 是一个 Windows 桌面语音输入工具：**按住快捷键说话，�
 
 ## 数据与配置
 
-BBVoxi 将数据保存在当前用户的 `%APPDATA%\BBVoxi\` 目录，配置备份文件与 exe 同目录：
+BBVoxi 将数据保存在当前用户的 `%APPDATA%\BBVoxi\` 目录，便携版与 Windows 安装版共用同一数据目录；配置备份文件与 exe 同目录（安装版即程序目录，默认 `%LOCALAPPDATA%\Programs\BBVoxi`）：
 
 | 文件 | 位置 | 说明 |
 |---|---|---|
@@ -148,8 +154,10 @@ BBVoxi 将数据保存在当前用户的 `%APPDATA%\BBVoxi\` 目录，配置备�
 | 已配对设备表 | `%APPDATA%\BBVoxi\p2p\peers.json` | 已配对设备的公钥、did、名称与最近连接信息；文件损坏时拒绝覆盖 |
 | 配置中的插件语音字段 | `%APPDATA%\BBVoxi\config.json` 的 `plugin_voice` | v1.10.0 新增：`enabled`（默认 true）与 `hotkey`（默认 `win+alt`）；老配置缺少该字段自动用默认值，不清空任何原有设置 |
 | 配置中的持久输入字段 | `%APPDATA%\BBVoxi\config.json` 的 `persistent` | v1.10.1 新增：`enabled`（默认 true）、`start`（默认 `double:ctrl`）、`stop`（默认 `null` = 跟随开始键；可填 `double:alt` / `tap:ctrl` / `tap:win` / `combo:win+shift` 等）、`double_tap_speed`（`fast` / `normal` 默认 / `slow`）；老配置缺少该字段自动用默认值，不清空任何原有设置 |
-| 插件程序目录 | `<BBVoxi.exe 所在目录>\plugins\<插件ID>\` | v1.10.0 新增：每个本地插件一个子目录（`plugin.json` + 入口 exe + 说明）；不默认安装任何插件；AI 翻译插件的可分发文件在工作区 `dist\plugins\bbvoxi-ai-translator\` |
+| 插件程序目录 | `<BBVoxi.exe 所在目录>\plugins\<插件ID>\` | v1.10.0 新增：每个本地插件一个子目录（`plugin.json` + 入口 exe + 说明）；不默认安装任何插件；AI 翻译插件的可分发文件在工作区 `dist\plugins\bbvoxi-ai-translator\`；v1.10.5 安装版覆盖升级保留 `{app}\plugins`，卸载仅删除程序目录下的插件程序（不删 AppData 插件配置） |
 | 插件用户配置 | `%APPDATA%\BBVoxi\plugins\<插件ID>\`（及 `state.json`） | 插件自身配置与启用/授权/选定的活动文本处理插件（`active_text_plugin`）；与程序目录分离，更新不覆盖、卸载默认保留；不进入主配置备份与云端完整备份 |
+| 安装版程序目录 | `%LOCALAPPDATA%\Programs\BBVoxi`（默认） | v1.10.5 新增：Inno Setup 安装版程序文件（`BBVoxi.exe` + 安装标记 `BBVoxi.install`）；`PrivilegesRequired=lowest` 当前用户安装，保留自定义安装目录；升级/卸载均不触碰 `%APPDATA%\BBVoxi` 用户数据 |
+| 安装版临时安装包 | `%TEMP%\BBVoxi\BBVoxi-Setup-<版本>.exe` | v1.10.5 新增：自动更新下载的安装包，强制 SHA-256 校验后由安装程序使用，安装完成/取消后清理（失败下次启动再清） |
 
 > 旧版 `%APPDATA%\BBVoxi\stats.json` 已在 v1.9.1 停用（模块删除，不再读写也不再清除），文件留在磁盘不影响任何显示；如想清理可手动删除。
 
@@ -257,14 +265,17 @@ cargo test --bin bbvoxi -- --ignored ai_translator --nocapture   # 宿主 + 真�
 cargo test --bin bbvoxi glass_backdrop_attaches_in_hidden_window -- --ignored --nocapture
 ```
 
-发布打包（自 v1.10.3 起本地打包与正式 Release 资产统一叫 `BBVoxi.exe`，不带版本号后缀）：
+发布打包（自 v1.10.3 起便携版本地产物固定叫 `BBVoxi.exe`；自 v1.10.5 起同时生成 Windows 安装版 `BBVoxi-Setup.exe`）：
 
 ```powershell
 cargo build --release --locked
 Copy-Item target\release\bbvoxi.exe dist\BBVoxi.exe -Force
+# Windows 安装版（Inno Setup 6）：脚本在 installer\BBVoxi.iss，默认输出到 dist\BBVoxi-Setup.exe
+& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=1.10.5 installer\BBVoxi.iss
+Get-FileHash dist\BBVoxi.exe, dist\BBVoxi-Setup.exe -Algorithm SHA256
 ```
 
-同时在 GitHub 同步 Release：标题 `BBVoxi 1.10.4`，Tag 使用 `1.10.4`（不带 v：推送后会触发 `.github/workflows/release-windows.yml` 在 Windows runner 上用 Rust 1.92.0 自动构建、把附件复制为 `dist/BBVoxi.exe` 并创建 / 更新 Release；用 `v1.10.4` 不会触发该工作流）。正式 Release 的主 exe 附件名固定为 **`BBVoxi.exe`**：自动更新要求 GitHub 资产公布有效的 64 位 SHA-256 指纹，`parse_release` 依次精确匹配 `BBVoxi.exe`（忽略大小写）→ 旧命名 `BBVoxi-<版本>.exe` → 单 exe 兜底。发布说明与版本简介可直接使用 `docs/RELEASE_v1.10.4.md`、`docs/v1.10.4-版本简介.md`，GitHub 发布正文可用 `docs/GITHUB发布文案-v1.10.4.md` / `docs/GITHUB_RELEASE_v1.10.4_EN.md`。AI 翻译插件产物（仍 1.0.1）另放 `dist\plugins\bbvoxi-ai-translator\`，分发包 `dist\bbvoxi-ai-translator-1.0.1.zip` 可按需附在 Release 上（`.zip` 不影响主程序挑 `.exe`），主程序自动更新只匹配主 exe。提交说明规范：第一行只写版本号（如 `1.10.4`），详细说明放正文，详见 `docs/版本历史.md` §4；`main`、Tag `1.10.4` 与 GitHub Release `1.10.4` 同步指向同一提交。
+同时在 GitHub 同步 Release：标题 `BBVoxi 1.10.5`，Tag 使用 `1.10.5`（不带 v：推送后会触发 `.github/workflows/release-windows.yml` 在 Windows runner 上用 Rust 1.92.0 自动构建 `dist/BBVoxi.exe` 并用 Inno Setup 生成 `dist/BBVoxi-Setup.exe`，同一 Release 同时上传两个资产；用 `v1.10.5` 不会触发该工作流）。正式 Release 主程序资产固定为 **`BBVoxi.exe`**（便携版）与 **`BBVoxi-Setup.exe`**（安装版）：自动更新要求 GitHub 资产公布有效的 64 位 SHA-256 指纹；便携版 `parse_release` 依次精确匹配 `BBVoxi.exe`（忽略大小写）→ 旧命名 `BBVoxi-<版本>.exe` → 非安装包单 exe 兜底；安装版只认 `BBVoxi-Setup.exe`；程序按安装目录的 `BBVoxi.install` 标记自动识别发行类型。发布说明与版本简介可直接使用 `docs/RELEASE_v1.10.5.md`、`docs/v1.10.5-版本简介.md`，GitHub 发布正文可用 `docs/GITHUB发布文案-v1.10.5.md` / `docs/GITHUB_RELEASE_v1.10.5_EN.md`。AI 翻译插件产物（仍 1.0.1）另放 `dist\plugins\bbvoxi-ai-translator\`，分发包 `dist\bbvoxi-ai-translator-1.0.1.zip` 可按需附在 Release 上（`.zip` 不影响主程序挑选 `.exe`），主程序自动更新只匹配主 exe/安装包（注意：1.10.3/1.10.4 客户端仍会精确选 `BBVoxi.exe`；≤1.10.2 老客户端面对双 EXE Release 需手动升级到 1.10.5 或更高版本）。提交说明规范：第一行只写版本号（如 `1.10.5`），详细说明放正文，详见 `docs/版本历史.md` §4；`main`、Tag `1.10.5` 与 GitHub Release `1.10.5` 同步指向同一提交。
 
 ---
 
@@ -290,7 +301,7 @@ src/            程序源码（含 v1.8.1 新增 webdav/ 子模块、v1.8.2 新�
   config.rs     配置模型、迁移、读写（含 WebdavConfig 与 DPAPI 密文、服务商展示名「混元 (腾讯云) / 混元 Hunyuan」；v1.10.0 新增 plugin_voice；v1.10.1 新增 PersistentInputConfig 与 DoubleTapSpeed 三档双击速度；v1.10.3 ThemeMode 新增 light_blue/beige/light_green 三款护眼浅色（版本仍 3、light 仍浅紫），salvage_local_config 逐 JSON 叶子试装抢救替代旧 salvage_keys，单字段损坏不再丢其余设置或误清本机 password_enc）
   history.rs    识别历史（v1.9.2 新增 replace_all 整份恢复并写盘失败回滚；v1.10.4 新增后台通知写盘 record_queued/flush_dirty，失败保留 dirty 重试，清空/恢复与写盘并发安全）
   backup.rs     配置导入导出；v1.9.2 新增云端完整备份格式 bbvoxi-full-backup（build_full_backup/parse_full_backup/FullBackupPreview：配置+历史+性能统计，不含 WebDAV 密码与 P2P 配对）
-  update.rs     自动更新（v1.10.3 parse_release 资产匹配改为优先 BBVoxi.exe → 兼容旧名 BBVoxi-<版本>.exe → 单 exe 兜底，配合发布资产固定命名 BBVoxi.exe；v1.10.4 强制要求有效 64 位 SHA-256 指纹，缺失/格式错误/不一致一律删除下载文件并拒绝自动安装，新增 download_and_install）
+  update.rs     自动更新（v1.10.3 parse_release 资产匹配改为优先 BBVoxi.exe → 兼容旧名 BBVoxi-<版本>.exe → 单 exe 兜底；v1.10.4 强制有效 64 位 SHA-256 指纹与 download_and_install；v1.10.5 双版本：ReleaseKind 按 BBVoxi.install 标记识别便携版/安装版，便携版只选 BBVoxi.exe 并保留 self_replace/备份回滚，安装版只选 BBVoxi-Setup.exe 下载到 %TEMP%\BBVoxi 并校验后由 main 退出前启动静默安装程序（/UPDATEMODE=1 /RESTARTAPP=1 /OLDPID），绝不调用 self_replace；新增 install_verified 分流、cleanup_stale_temp_installers 与双版本资产/识别/重启测试）
   autostart.rs  开机自启
   sound.rs      提示音合成与播放
   ui.rs         设置界面（清爽紫调 / 真粗体 / 卡片分组标题 / 可见滚动条 / WebDAV 两行等宽按钮（测试连接·立即同步；立即备份·恢复备份·保存配置）与图片上限·拉取间隔同行对称 / v1.9.2 云端立即备份·恢复备份确认弹窗与 apply_cloud_restore、事件驱动调度辅助（update_polling_needed/status_remaining/needs_live_refresh/needs_immediate_logic_tick）、历史列表虚拟滚动（HISTORY_ROW_H=42/ROW_GAP=5）/ 性能统计页四张卡片、日周月全部时间范围与两张卡片各自「全部清除」 / 系统设置页签 / 设备互联两列对齐与配对·已配对设备紧凑排版 / v1.10.0 插件管理页「详情」与通用「插件语音输入」卡片：启用开关、当前快捷键键帽与默认徽章、修改快捷键录制→确认→保存、恢复默认、文本处理插件下拉框、冲突校验与写盘失败回滚、录制时钩子暂停、状态胶囊「插件处理中」；v1.10.0 修订插件管理页两卡排版精修：按钮等宽分组两行、统计摘要右对齐、浅紫提示条、元信息两列键值网格、中文能力/事件/权限与绿灰权限小标签 / v1.10.1 系统设置→快捷键与设备新增「持久输入」设置区：总开关、开始/暂停手势并排两列（当前手势 + 重新录制 + 恢复跟随）、双击速度三档分段选择、录制提示与候选确认、错误提示；手势录制状态机 gesture_capture_event 支持开始双击/组合键与暂停单击修饰键含 Win / v1.10.2 修复每小时价格输入框重开显示「未设置」（perf_model_table 首帧按 price_per_hour 回填、saved_price_text、commit_perf_price 写盘失败/非法输入回退输入框旧值），新增 selectable_galley 把性能统计/设备互联/状态胶囊/键帽/插件权限标签/音量百分比等手绘文字改为可拖选复制（悬停响应只感应悬停不挡拖选），新增 4 项回归测试 / v1.10.3 第一批皮肤：vspace 精确净间距、push_to_end 右缘精确贴合、LABEL_W=76 表单列、三选一等宽 104px、五档整数正文字号、card_header_impl 统一卡片头、modal_footer 10 处弹窗按钮、禁用主按钮不透明灰底深字；新增浅蓝/米白/浅绿三款护眼浅色与 Palette::for_mode/for_ctx（palette_ctx_id 存 ThemeMode）及 2×3 theme_picker 色板（六主题）；修复 discard_changes 恢复持久钩子与插件快捷键/总开关持久手势冲突校验（persistent_allows_plugin））
@@ -299,6 +310,7 @@ src/            程序源码（含 v1.8.1 新增 webdav/ 子模块、v1.8.2 新�
   plugins/      v1.10.0 新增：通用插件系统（protocol 协议/清单 manifest/有界帧 transport/进程与 Job Object process/配置隔离 config/运行时 runtime/管理器 manager；perf_probe 与 test_support 仅测试；ai_translator_e2e 为宿主+真实插件端到端手动测试）
 examples/plugin-template.rs  最小测试插件 / 新插件开发模板（不默认安装、不随主程序发布）
 plugins/bbvoxi-ai-translator/  第一个正式业务插件 AI 翻译（1.0.1，独立 Cargo 工程：src/api.rs 兼容 OpenAI Chat Completions 与强制关闭思考参数/降级/缓存、config.rs 配置与归一化及局域网地址校验、secret.rs DPAPI 密钥、lang.rs 语言识别、prompt.rs 风格/术语表、translate.rs 翻译/校验/回退、protocol.rs 宿主 NDJSON 运行时 plugin.exe、ui.rs 独立设置窗口 settings.exe 含「强制关闭 AI 思考」开关；tests/ 模拟 API 与真实协议端到端；docs/ 插件文档）
+installer/      v1.10.5 新增：Inno Setup 安装版脚本 BBVoxi.iss 与安装版标记文件 BBVoxi.install（默认 %LOCALAPPDATA%\Programs\BBVoxi、无需管理员权限、原子备份/失败回滚、卸载清理程序文件与启动项且不触碰 AppData 用户数据）
 assets/         图标、字体子集与许可
 scripts/        图标生成脚本
 docs/           发布说明、实现报告与历史版本文档
@@ -311,9 +323,11 @@ THIRD_PARTY_LICENSES/   内嵌第三方字体的许可证原文
 
 ## 文档索引
 
-- [v1.10.4 发布说明](./docs/RELEASE_v1.10.4.md)｜[v1.10.4 版本简介](./docs/v1.10.4-版本简介.md)｜[ASR 性能优化与稳定性修复实现报告](./docs/ASR性能优化与稳定性修复实现报告-v1.10.4.md)
+- [v1.10.5 发布说明](./docs/RELEASE_v1.10.5.md)｜[v1.10.5 版本简介](./docs/v1.10.5-版本简介.md)｜[双版本更新系统实现与审查报告](./docs/双版本更新系统实现与审查报告-v1.10.5.md)
+- [GitHub 发布文案 v1.10.5](./docs/GITHUB发布文案-v1.10.5.md)｜[English release copy](./docs/GITHUB_RELEASE_v1.10.5_EN.md)
+- [上一版 v1.10.4 发布说明](./docs/RELEASE_v1.10.4.md)｜[v1.10.4 版本简介](./docs/v1.10.4-版本简介.md)｜[ASR 性能优化与稳定性修复实现报告](./docs/ASR性能优化与稳定性修复实现报告-v1.10.4.md)
 - [GitHub 发布文案 v1.10.4](./docs/GITHUB发布文案-v1.10.4.md)｜[English release copy](./docs/GITHUB_RELEASE_v1.10.4_EN.md)
-- [上一版 v1.10.3 发布说明](./docs/RELEASE_v1.10.3.md)｜[v1.10.3 版本简介](./docs/v1.10.3-版本简介.md)｜[护眼主题与排版皮肤及稳定性优化实现报告](./docs/护眼主题与排版皮肤及稳定性优化实现报告-v1.10.3.md)
+- [旧版 v1.10.3 发布说明](./docs/RELEASE_v1.10.3.md)｜[v1.10.3 版本简介](./docs/v1.10.3-版本简介.md)｜[护眼主题与排版皮肤及稳定性优化实现报告](./docs/护眼主题与排版皮肤及稳定性优化实现报告-v1.10.3.md)
 - [GitHub 发布文案 v1.10.3](./docs/GITHUB发布文案-v1.10.3.md)｜[English release copy](./docs/GITHUB_RELEASE_v1.10.3_EN.md)
 - [旧版 v1.10.2 发布说明](./docs/RELEASE_v1.10.2.md)｜[v1.10.2 版本简介](./docs/v1.10.2-版本简介.md)｜[性能统计单价显示与界面文字可选中修复报告](./docs/性能统计单价显示与界面文字可选中修复报告-v1.10.2.md)
 - [GitHub 发布文案 v1.10.2](./docs/GITHUB发布文案-v1.10.2.md)｜[English release copy](./docs/GITHUB_RELEASE_v1.10.2_EN.md)

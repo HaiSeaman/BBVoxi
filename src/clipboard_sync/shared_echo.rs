@@ -58,9 +58,14 @@ pub fn is_engine_echo(hash: &str, seq: u32, now: Instant) -> bool {
     if hash.is_empty() {
         return false;
     }
-    let hash = hash.to_ascii_lowercase();
     let mut list = entries().lock().unwrap_or_else(|e| e.into_inner());
-    prune(&mut list, now);
+    echo_matches(&mut list, hash, seq, now)
+}
+
+/// 纯逻辑：在给定登记表里按 hash/序号/时间窗口判断是否为回声（抽出来便于单测不污染全局表）。
+fn echo_matches(list: &mut Vec<Entry>, hash: &str, seq: u32, now: Instant) -> bool {
+    let hash = hash.to_ascii_lowercase();
+    prune(list, now);
     list.iter().any(|e| {
         e.hash == hash
             && (e.seq == seq || now.saturating_duration_since(e.at) < ENGINE_ECHO_SEQ_SLACK)
@@ -94,10 +99,15 @@ mod tests {
     #[test]
     fn 窗口过期后同内容再次复制不再判成回声() {
         let h = unique_hash();
-        note_engine_write(&h, 55);
+        // 用独立登记表验证过期逻辑，避免用未来时间裁剪全局表干扰并行测试
+        let mut list = vec![Entry {
+            hash: h.clone(),
+            seq: 55,
+            at: Instant::now(),
+        }];
         let future = Instant::now() + ENGINE_ECHO_TTL + Duration::from_millis(1);
         assert!(
-            !is_engine_echo(&h, 56, future),
+            !echo_matches(&mut list, &h, 56, future),
             "过期后必须放行用户的新复制"
         );
     }

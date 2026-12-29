@@ -3,7 +3,7 @@
 > 目标：把三家语音识别服务**官方真实支持**的可调功能，做成软件里看得见、拨得动、拨了真生效的开关；
 > 同时把现在那些「拨了也不接线」的假开关修掉。
 >
-> 核对时间：2026-12-15；最新增补：2026-12-29（v1.10.4 见 §三十二；v1.10.3 见 §三十一；v1.10.2 见 §三十；v1.10.1 见 §二十九；v1.10.0 修订见 §二十八；v1.10.0 见 §二十七；v1.9.2 见 §二十六；v1.9.1 见 §二十五；v1.9.0 见 §二十四；v1.8.2 见 §二十三；v1.8.1 见 §二十二；v1.8.0 见 §二十一）。官方文档随时会变，所有结论都标了来源链接（见文末）。
+> 核对时间：2026-12-15；最新增补：2026-12-30（v1.10.5 见 §三十三；v1.10.4 见 §三十二；v1.10.3 见 §三十一；v1.10.2 见 §三十；v1.10.1 见 §二十九；v1.10.0 修订见 §二十八；v1.10.0 见 §二十七；v1.9.2 见 §二十六；v1.9.1 见 §二十五；v1.9.0 见 §二十四；v1.8.2 见 §二十三；v1.8.1 见 §二十二；v1.8.0 见 §二十一）。官方文档随时会变，所有结论都标了来源链接（见文末）。
 >
 > **状态：已实施，随 v1.5.0（2026-12-15）发布。** 实施结果与偏差记录见 §5.4 与 §7 的说明；
 > 实际测试为 258 条通过 / 0 失败 / 8 条标 `ignore` 的手动用例。
@@ -1332,3 +1332,15 @@ HMAC-SHA1 签名；而 **腾讯云 TokenHub 大模型服务平台**的语音识�
 - **实时输入/会话与后台持久化（`src/session.rs`、`src/history.rs`、`src/perf.rs`）**：连续中间结果先入 `pending_live` 合并、等已排队识别消息处理完仅同步一次屏幕，主循环 `biased` 优先响应 Stop/Cancel；历史与性能统计通知常驻后台写盘线程、dirty 失败保留重试、临时文件原子替换、清空/恢复替换与写盘共用 `write_lock`；Close 帧发送与写盘移出文字交付关键路径。`src/injector.rs` 生产 SendInput 批大小定型 `BATCH_UNITS = 64` UTF-16 单元（首批 59/后续 64，退格同口径），`src/typer.rs` 增加无 `\r` 快速路径、`diff_ignoring_cr`、`truncate_sent_by_units` 与缓冲复用，`Transcript::display_text` 双指针归并；新增测试专用 `src/bench.rs`（含 ignored 真实 SendInput 16/32/64 对比基准）。
 - **Bug/安全修复与验证（v1.10.4）**：插件文本处理返回空串/纯空白/非法结构按失败回退原文（不再吞识别原文）；自动更新强制有效 64 位十六进制 SHA-256（缺失/非 sha256/格式非法/不一致均删包拒绝安装并提示手动下载）。`cargo test --all-targets` / `cargo test --locked` **769 passed / 0 failed / 21 ignored**（v1.10.3 为 704/14，净增 65 项；ignored 增加为新增真实桌面基准/探针，默认不运行）；`cargo clippy --all-targets -- -D warnings` 零警告；`cargo test --release --no-run` 通过；本地产物 `dist\BBVoxi.exe`（固定名称）11,643,904 字节，SHA-256 `0F132AC5F6487330988A473087DBD7EFE7E5A27B612A58A1A44289BF6AA366D6`；AI 翻译插件未改动，沿用 **85 passed / 0 failed / 1 ignored**。
 - **未实测项与降级**：未运行 ignored 的真实桌面 SendInput 基准、真实麦克风/联网探针；未做真实 ASR 服务端长时间压测与真机 GUI 验收；千问连接复用/45 秒过期/Close 禁止复用均由本地 `127.0.0.1` Mock WebSocket 与纯逻辑测试验证。本版未新增配置枚举或存储格式，可正常退回 1.10.3；仓库 `cargo fmt --check` 存在历史遗留差异（非本版引入，本版新增/修改代码已按 rustfmt 格式化）。
+
+---
+
+## 三十三、v1.10.5 补充：双版本发布与自动更新系统（2026-12-30，当前实现）
+
+> 本节是 v1.10.5 的现行状态说明。本版**不改动任何语音识别协议、模型、参数、开关字段、端点或请求构造**：`src/asr/`、`src/audio.rs`、`src/session.rs`、`src/hotkey.rs`、`src/config.rs` 等 ASR 相关源码零改动；§十九～§三十二 中的模型开关映射与参数结论继续有效。主程序配置版本仍为 3（`CURRENT_VERSION = 3`），`perf.json` 仍为 4，`history.json` 格式不变；直接依赖仍 24 个无增删；AI 翻译插件仍为 1.0.1（协议 `api_version = 1` 不变）。完整记录见 [RELEASE_v1.10.5.md](./RELEASE_v1.10.5.md)、[版本简介](./v1.10.5-版本简介.md)、[双版本更新系统实现与审查报告-v1.10.5.md](./双版本更新系统实现与审查报告-v1.10.5.md) 与 [版本历史](./版本历史.md)。
+
+- **发行类型与双资产（`src/update.rs`、`src/ui.rs`）**：新增 `ReleaseKind::{Portable, Installed}`，按 exe 同目录 `BBVoxi.install` 标记识别（不靠路径猜、无需管理员、不改 `%APPDATA%\BBVoxi`）；便携版只下载 `BBVoxi.exe`（兼容旧命名与单 exe 兜底），安装版只下载 `BBVoxi-Setup.exe`（缺失明确报错不回退便携版）；两版共享强制 SHA-256 校验与同一版本号/Release/更新说明。UI 更新弹窗与底栏按类型显示流程说明/已就绪/状态文案，用户无需手动选择版本。
+- **便携版更新保持原样**：下载到 exe 同目录 `BBVoxi-<版本>.new.exe`、`precheck_dir`、强制 SHA-256、原子备份 `BBVoxi.bak.exe`、`self-replace`、`--updated --settings` 重启与 500ms 存活检查/失败回滚全部不变。
+- **安装版更新（`installer/BBVoxi.iss`、`src/main.rs`、`src/ui.rs`）**：下载到 `%TEMP%\BBVoxi\BBVoxi-Setup-<版本>.exe` 校验后，UI 只记录重启请求；main 二次确认无录音/识别/未保存改动后同步启动静默安装程序（`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /UPDATEMODE=1 /RESTARTAPP=1 /OLDPID=<pid>`），启动失败留在旧版并中文报错；成功后 main 落盘、关闭 P2P/WebDAV/插件、析构托盘并退出；安装程序等待旧进程对象退出与单实例互斥量释放（超时安全中止）、`PrepareToInstall` 探测 EXE 可写（重试 15 秒）并原子备份 `BBVoxi.exe.rollback`（失败中止）、成功清理备份/失败仅在恢复成功时删除备份、`[Run]` 安装完成后拉起新版；安装版绝不调用 `self_replace`；默认安装到 `%LOCALAPPDATA%\Programs\BBVoxi`，无需管理员权限，升级保留自定义安装目录与 `{app}\plugins`，卸载只清理程序文件/标记/快捷方式/程序插件目录/匹配的启动项，绝不删除 `%APPDATA%\BBVoxi` 用户数据（API Key/WebDAV/P2P/历史/性能/插件配置均保留）。启动清理 `%TEMP%\BBVoxi\BBVoxi-Setup-*.exe`。
+- **CI/文档/验证（v1.10.5）**：`.github/workflows/release-windows.yml` 固定 Rust 1.92.0，同一构建同时产出 `BBVoxi.exe` 与 Inno Setup 安装包 `BBVoxi-Setup.exe` 并在同一 Release 上传（GitHub 为两个资产分别生成 SHA-256 digest）；`src/clipboard_sync/shared_echo.rs` 仅抽出 `echo_matches` 纯函数修复并行测试污染，生产回调逻辑不变。`cargo test --locked` **786 passed / 0 failed / 21 ignored**、`cargo clippy --all-targets --locked -- -D warnings` 零警告、修改 Rust 文件 `rustfmt --check` 通过、`cargo build --release --locked` 成功、Inno Setup 6.7.3 本地编译 `/DAppVersion=1.10.5` 成功；本地产物 `dist\BBVoxi.exe` 11,659,776 字节 SHA-256 `82D117BC7FB27E16AE63E41A8986B2BC16D3D6FE4088DCDC491383A8017AC0E8`，`dist\BBVoxi-Setup.exe` 6,038,576 字节 SHA-256 `A6CFBD7FB3D07443A04181A9DF2599A9D0178A0A56C61AB4DE130E610A583FE8`。
+- **未实测项与兼容**：未执行真实 GUI/安装/覆盖安装/卸载/桌面交互/真实麦克风/真实 SendInput/前台窗口文字输入测试；Inno Setup 的 Win32 外部调用仅编译与静态检查验证，需真实桌面环境最终验收；≤1.10.2 老客户端面对双 EXE Release 需手动升级（1.10.3/1.10.4 仍精确匹配 `BBVoxi.exe`）；安装版静默内部失败可能不弹窗（旧 EXE 保留/备份可恢复），断电/强杀无自动恢复标记，临时安装包在安装程序未退出时可能留到下次启动清理。

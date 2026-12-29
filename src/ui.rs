@@ -402,7 +402,7 @@ enum UpdateMsg {
     UpToDate(String),
     Progress(u64, u64),
     Installed(String),
-    /// 新版本进程已经起来了，可以退出本进程了
+    /// 新版本进程已经起来了，可以退出本进程了（便携版后台线程回传）
     RestartOk,
     Failed(String),
 }
@@ -641,6 +641,8 @@ pub struct SettingsApp {
     mics_error: Option<String>,
     /// 自动更新走到哪一步了（见 `UpdateState`）
     update: UpdateState,
+    /// 当前程序是便携版还是安装版（启动时按安装目录的 `BBVoxi.install` 标记识别一次）
+    release_kind: update::ReleaseKind,
     /// 后台线程回消息的通道（查版本/下载都在后台跑，界面不卡）
     update_rx: Option<std::sync::mpsc::Receiver<UpdateMsg>>,
     /// 主人点了「立刻重启」：交给 `main` 统一执行退出（先收托盘再退，见 main 的退出路径）
@@ -749,6 +751,7 @@ impl SettingsApp {
             mics: Vec::new(),
             mics_error: None,
             update: UpdateState::Idle,
+            release_kind: update::ReleaseKind::current(),
             update_rx: None,
             restart_requested: false,
             restart_block: None,
@@ -823,10 +826,11 @@ impl SettingsApp {
         self.update = UpdateState::Checking;
         // `cargo` 在编译时把版本号烧进二进制：这正是界面上显示的那个 v1.4.0
         let current = env!("CARGO_PKG_VERSION").to_string();
+        let kind = self.release_kind;
         std::thread::Builder::new()
             .name("bbvoxi-update-check".into())
             .spawn(move || {
-                let msg = match update::latest() {
+                let msg = match update::latest(kind) {
                     Ok(rel) if update::is_newer(&current, &rel.version) => {
                         UpdateMsg::Found(Box::new(rel))
                     }
@@ -934,13 +938,23 @@ impl SettingsApp {
                     version: version.clone(),
                 };
                 self.update_rx = None;
-                crate::log::log(format!("更新已装好（v{version}），等待重启"));
+                let log_line = match self.release_kind {
+                    update::ReleaseKind::Portable => format!("更新已装好（v{version}），等待重启"),
+                    update::ReleaseKind::Installed => {
+                        format!("更新安装包已下载并通过校验（v{version}），等待重启安装")
+                    }
+                };
+                crate::log::log(log_line);
             }
             // 新版本进程已经起来了：`main` 收到这个请求后会先收托盘再退出。
             // 必须同时把状态收回 Idle 并放掉接收端：线程发完这条就结束，
             // 不改状态的话紧接着的“通道断开”会被当成更新线程意外退出 → 报更新失败。
             UpdateMsg::RestartOk => {
-                crate::log::log("新版本进程已启动，本进程准备退出");
+                let log_line = match self.release_kind {
+                    update::ReleaseKind::Portable => "新版本进程已启动，本进程准备退出",
+                    update::ReleaseKind::Installed => "更新安装程序已启动，本进程准备退出",
+                };
+                crate::log::log(log_line);
                 let version = match &self.update {
                     UpdateState::Restarting { version } => version.clone(),
                     _ => String::new(),
@@ -1003,19 +1017,62 @@ impl SettingsApp {
             _ => String::new(),
         };
         self.restart_block = None;
+        if self.release_kind.is_installed() {
+            // 安装版：这里只记下重启请求交给 main；main 在再次确认没录音/没未保存改动、
+            // 真正准备退出之前才同步启动安装程序。避免「安装程序已启动但旧进程又被拦下」
+            // 留下后台等待的安装程序（Inno Setup 为启动器+Setup 子进程，不能靠杀单个 PID 取消）。
+            self.update_rx = None;
+            self.update = UpdateState::Restarting { version };
+            self.restart_requested = true;
+            return;
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         self.update_rx = Some(rx);
+        let restart_version = version.clone();
         self.update = UpdateState::Restarting { version };
         std::thread::Builder::new()
             .name("bbvoxi-update-restart".into())
             .spawn(move || {
-                let msg = match update::restart() {
+                let msg = match update::restart(&restart_version) {
                     Ok(()) => UpdateMsg::RestartOk,
                     Err(e) => UpdateMsg::Failed(format!("{e:#}")),
                 };
                 let _ = tx.send(msg);
             })
             .ok();
+    }
+
+    /// 当前运行的是否为 Windows 安装版（main 据此决定在退出前同步启动安装程序）。
+    pub fn is_installed_release(&self) -> bool {
+        self.release_kind.is_installed()
+    }
+
+    /// 正在等待重启的版本号（安装版启动安装程序时使用）。
+    pub fn restart_target_version(&self) -> String {
+        match &self.update {
+            UpdateState::Restarting { version } | UpdateState::Installed { version } => {
+                version.clone()
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// main 在退出前同步启动安装程序失败时调用：界面恢复失败状态并显示中文原因，
+    /// 旧程序继续可用，不让重启请求卡在「重启中」。
+    pub fn fail_restart_attempt(&mut self, why: String) {
+        self.update = UpdateState::Failed(why.clone());
+        self.update_rx = None;
+        self.restart_block = Some(why.clone());
+        self.set_status(false, format!("更新失败：{why}"));
+    }
+
+    /// 重启请求被 main 拦下（恢复状态到「更新已就绪」弹窗，保留重试入口）
+    fn restore_installed_after_blocked_restart(&mut self) {
+        if let UpdateState::Restarting { version } = &self.update {
+            self.update = UpdateState::Installed {
+                version: version.clone(),
+            };
+        }
     }
 
     /// 界面上是否刚做了必须由主程序下一帧立刻处理的动作（收起窗口、重启退出、
@@ -1107,6 +1164,7 @@ impl SettingsApp {
 
     /// 更新重启在等待确认期间主人又开始了录音：本次不退出，说明稍后再点一次重启
     pub fn warn_restart_busy(&mut self) {
+        self.restore_installed_after_blocked_restart();
         let why = "正在录音或识别：本次先不退出，等这句话说完再点一次「立刻重启」";
         self.restart_block = Some(why.to_string());
         self.set_status(false, why);
@@ -1114,6 +1172,7 @@ impl SettingsApp {
 
     /// 更新重启在等待确认期间主人又改出了未保存内容：本次不退出，避免静默丢改动
     pub fn warn_restart_unsaved(&mut self) {
+        self.restore_installed_after_blocked_restart();
         let why = "有改动还没保存：可以点弹窗里的「保存并重启」，或选「稍后」保存后再退出重启，否则改动会丢";
         self.restart_block = Some(why.to_string());
         self.set_status(false, why);
@@ -5475,12 +5534,7 @@ impl SettingsApp {
                             ui.label(body(notes).color(p.text));
                             ui.add_space(8.0);
                         }
-                        ui.label(
-                            small(
-                                "更新包会从 GitHub 下载，下载完自动核对指纹，装好后需要重启一次。",
-                            )
-                            .color(p.muted),
-                        );
+                        ui.label(small(update_found_hint(self.release_kind)).color(p.muted));
                         vspace(ui, 12.0);
                         modal_footer(ui, 72.0 + 8.0 + 104.0, |ui| {
                             if ghost_button(ui, p, "取消").clicked() {
@@ -5512,17 +5566,15 @@ impl SettingsApp {
                 let mut choice: Option<bool> = None;
                 let mut save_and_restart = false;
                 let unsaved = self.has_unsaved_changes();
+                let (installed_heading, installed_body, later_hint) =
+                    update_installed_texts(self.release_kind, &version);
                 let modal = egui::Modal::new(egui::Id::new("bbvoxi_update_done")).show(ctx, |ui| {
                     ui.set_width(320.0);
-                    ui.label(heading("更新已装好").color(p.text));
+                    ui.label(heading(installed_heading).color(p.text));
                     ui.add_space(6.0);
-                    ui.label(
-                        body(format!("新版本 v{version} 已经就位，重启后开始使用。")).color(p.text),
-                    );
+                    ui.label(body(installed_body).color(p.text));
                     ui.add_space(4.0);
-                    ui.label(
-                        small("选「稍后」的话，你下次打开 BBVoxi 就是新版本了。").color(p.muted),
-                    );
+                    ui.label(small(later_hint).color(p.muted));
                     // 点过「立刻重启」但被拦下（正在录音 / 有未保存改动）时，原因写在弹窗里
                     // —— 底部状态条被遮罩盖着，主人看不到会以为按钮坏了
                     if let Some(why) = &self.restart_block {
@@ -5570,7 +5622,17 @@ impl SettingsApp {
                     Some(false) => {
                         self.update = UpdateState::Idle;
                         self.restart_block = None;
-                        self.set_status(true, format!("v{version} 已装好，下次启动生效"));
+                        let done_msg = match self.release_kind {
+                            update::ReleaseKind::Portable => {
+                                format!("v{version} 已装好，下次启动生效")
+                            }
+                            update::ReleaseKind::Installed => {
+                                // 安装包还没运行：删掉临时安装包，下次点「检查更新」重新下载
+                                update::cleanup_stale_temp_installers();
+                                format!("v{version} 更新已取消，安装包已清理")
+                            }
+                        };
+                        self.set_status(true, done_msg);
                     }
                     None => {}
                 }
@@ -5724,9 +5786,21 @@ impl SettingsApp {
                 p.text,
             )),
             UpdateState::Installed { version } => {
-                Some((format!("v{version} 已装好，重启后生效"), p.ok))
+                let text = match self.release_kind {
+                    update::ReleaseKind::Portable => format!("v{version} 已装好，重启后生效"),
+                    update::ReleaseKind::Installed => {
+                        format!("v{version} 更新已就绪，重启后开始安装")
+                    }
+                };
+                Some((text, p.ok))
             }
-            UpdateState::Restarting { .. } => Some(("正在启动新版本…".to_string(), p.text)),
+            UpdateState::Restarting { .. } => {
+                let text = match self.release_kind {
+                    update::ReleaseKind::Portable => "正在启动新版本…",
+                    update::ReleaseKind::Installed => "正在启动更新安装程序…",
+                };
+                Some((text.to_string(), p.text))
+            }
             // 失败**不在这里显示**：它已经作为一条状态消息说出去了（那条会自然退场），
             // 留在这里会把之后所有状态消息（保存成功、麦克风刷新…）永久压住。
             UpdateState::Failed(_) => None,
@@ -6827,6 +6901,39 @@ fn secret_form_row(
         toggled = btn.clicked();
     });
     toggled
+}
+
+/// 「发现新版本」弹窗里的更新流程说明（按发行类型自动区分，用户无需自己选）。
+fn update_found_hint(kind: update::ReleaseKind) -> &'static str {
+    match kind {
+        update::ReleaseKind::Portable => {
+            "更新包会从 GitHub 下载，下载完自动核对指纹，装好后需要重启一次。"
+        }
+        update::ReleaseKind::Installed => {
+            "安装包会下载到临时目录并自动核对指纹，重启后启动安装程序完成升级；你的配置、历史记录和性能统计不会被删除。"
+        }
+    }
+}
+
+/// 「更新已装好 / 更新已就绪」弹窗的标题、正文与「稍后」说明（按发行类型区分）。
+fn update_installed_texts(
+    kind: update::ReleaseKind,
+    version: &str,
+) -> (&'static str, String, &'static str) {
+    match kind {
+        update::ReleaseKind::Portable => (
+            "更新已装好",
+            format!("新版本 v{version} 已经就位，重启后开始使用。"),
+            "选「稍后」的话，你下次打开 BBVoxi 就是新版本了。",
+        ),
+        update::ReleaseKind::Installed => (
+            "更新已就绪",
+            format!(
+                "新版本 v{version} 的安装包已经下载并通过指纹校验，重启后会启动安装程序完成升级。"
+            ),
+            "选「稍后」将暂不安装；需要更新时请再次点击「检查更新」。",
+        ),
+    }
 }
 
 /// 下载进度的人话：知道总大小时给"42%（3.5/8.0 MB）"，不知道就给已下多少。
@@ -9337,6 +9444,53 @@ mod tests {
         );
     }
 
+    /// 双版本更新文案：便携版保持原提示；安装版明确说明安装包下载/覆盖升级且不删除用户数据。
+    #[test]
+    fn update_dialog_texts_distinguish_portable_and_installed() {
+        let portable_hint = update_found_hint(update::ReleaseKind::Portable);
+        assert!(portable_hint.contains("装好后需要重启"), "{portable_hint}");
+        let installed_hint = update_found_hint(update::ReleaseKind::Installed);
+        assert!(
+            installed_hint.contains("安装包") && installed_hint.contains("临时目录"),
+            "{installed_hint}"
+        );
+        assert!(
+            installed_hint.contains("不会被删除"),
+            "安装版要说明保留用户数据：{installed_hint}"
+        );
+
+        let (ph, pb, pl) = update_installed_texts(update::ReleaseKind::Portable, "1.11.0");
+        assert_eq!(ph, "更新已装好");
+        assert!(pb.contains("1.11.0"));
+        assert!(pl.contains("下次打开"));
+
+        let (ih, ib, il) = update_installed_texts(update::ReleaseKind::Installed, "1.11.0");
+        assert_eq!(ih, "更新已就绪");
+        assert!(ib.contains("安装程序") && ib.contains("1.11.0"), "{ib}");
+        assert!(
+            il.contains("暂不安装"),
+            "安装版「稍后」文案必须如实说明：{il}"
+        );
+    }
+
+    /// 安装版下底部更新状态行文案：下载完提示重启后开始安装、重启时提示启动安装程序。
+    #[test]
+    fn installed_kind_update_line_mentions_installer() {
+        let p = Palette::of(false);
+        let mut app = test_util::app(Config::default(), |_| {});
+        app.release_kind = update::ReleaseKind::Installed;
+        app.update = UpdateState::Installed {
+            version: "1.11.0".into(),
+        };
+        let (line, _) = app.update_line(&p).expect("安装版就绪应有提示");
+        assert!(line.contains("重启") && line.contains("安装"), "{line}");
+        app.update = UpdateState::Restarting {
+            version: "1.11.0".into(),
+        };
+        let (line, _) = app.update_line(&p).expect("重启中应有提示");
+        assert!(line.contains("安装程序"), "{line}");
+    }
+
     /// 回归：旧的识别错误不能把正在进行的更新进度/新的界面反馈压得看不见。
     #[test]
     fn active_update_progress_and_fresh_status_beat_stale_recognition_error() {
@@ -9459,6 +9613,36 @@ mod tests {
             matches!(&app.update, UpdateState::Installed { version } if version == "1.5.0"),
             "确认退出前要保留「已装好」弹窗，被忙/未保存拦下时还能再点重启：{:?}",
             app.update
+        );
+    }
+
+    /// 安装版不在这里启动安装程序，只把重启请求交给 main；main 再次确认不忙/无未保存改动后
+    /// 才同步启动安装程序；若 main 拦下则恢复「更新已就绪」弹窗，不会卡在「重启中」。
+    #[test]
+    fn installed_restart_defers_installer_launch_to_main_and_restores_dialog_when_blocked() {
+        let mut app = test_util::app(Config::default(), |_| {});
+        app.release_kind = update::ReleaseKind::Installed;
+        app.update = UpdateState::Installed {
+            version: "1.11.0".into(),
+        };
+        app.restart_into_new_version();
+        assert!(app.take_restart_request(), "安装版应把重启请求交给 main");
+        assert!(
+            app.update_rx.is_none(),
+            "安装版不应在 UI 线程启动后台线程/安装程序"
+        );
+        assert_eq!(app.restart_target_version(), "1.11.0");
+        app.warn_restart_busy();
+        assert!(
+            matches!(&app.update, UpdateState::Installed { version } if version == "1.11.0"),
+            "被 main 拦下后要恢复「更新已就绪」弹窗供重试：{:?}",
+            app.update
+        );
+        app.fail_restart_attempt("启动更新安装程序失败".into());
+        assert!(matches!(&app.update, UpdateState::Failed(why) if why.contains("安装程序")));
+        assert!(
+            app.status.as_ref().is_some_and(|s| !s.ok),
+            "安装程序启动失败必须显示中文错误"
         );
     }
 

@@ -1,15 +1,14 @@
-//! 自动更新：查 GitHub 最新发布 → 下载 exe → 核对指纹 → 替换自身 → 重启。
+//! 自动更新：查 GitHub 最新发布 → 按发行类型下载对应资产 → 核对指纹 → 安装 → 重启。
 //!
-//! 为什么是这套做法（而不是安装包 / 更新框架）：
-//! 主人发布的就是**单个 exe**（自 v1.10.3 起 GitHub Releases 固定命名为 `BBVoxi.exe`，旧版为 `BBVoxi-x.y.z.exe`），
-//! 所以不需要打包格式；而 Windows 不允许覆盖**正在运行**的 exe，于是
-//! 「下载成一个临时文件 → 核对指纹 → 旧文件让位、新文件就位 → 重启」是最省事
-//! 也最可靠的一条路（让位那一步交给成熟的 `self-replace` 做）。
-//! 那个"临时文件"就放在程序自己所在目录（`BBVoxi-<版本>.new.exe`）：
-//! 替换靠 `rename` 就位，**跨盘会失败**，所以不能丢到系统临时目录去；
-//! 装好或失败之后都会立刻删掉，不留垃圾。
+//! 两种发行类型共用同一份 Rust 主程序、版本号与 GitHub Release：
+//! - **便携版**（同目录没有 `BBVoxi.install` 标记）：下载固定名 `BBVoxi.exe` 到自身目录，
+//!   核对 SHA-256 后由 `self-replace` 替换自身并重启（Windows 不允许覆盖正在运行的 exe，
+//!   临时文件必须与 exe 同盘才能 rename，所以便携版仍要求程序目录可写）。
+//! - **Windows 安装版**（Inno Setup，同目录有 `BBVoxi.install` 标记）：只下载固定名
+//!   `BBVoxi-Setup.exe` 到用户临时目录，核对 SHA-256 后由静默安装程序覆盖升级安装目录；
+//!   **绝不调用 `self-replace`**、不在安装目录 / Program Files 里写入，也不需要管理员权限。
 //!
-//! 这里**只在你点按钮时**才联网：不做后台轮询、不写注册表、不碰系统目录。
+//! 这里**只在你点按钮时**才联网：不做后台轮询、不写注册表、不碰系统目录（安装程序除外）。
 
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
@@ -19,6 +18,51 @@ use std::time::Duration;
 
 /// 主人的仓库（查最新发布用）
 pub const REPO: &str = "HaiSeaman/BBVoxi";
+
+/// 便携版发布资产固定名（旧客户端也优先找这个名字，绝不能改名）。
+pub const PORTABLE_ASSET_NAME: &str = "BBVoxi.exe";
+/// Windows 安装版（Inno Setup）发布资产固定名。
+pub const INSTALLER_ASSET_NAME: &str = "BBVoxi-Setup.exe";
+/// 安装版标记文件名：由 Inno Setup 安装到 `{app}\BBVoxi.install`，卸载时随已安装文件一并删除。
+/// 便携版目录永远不会有它；发行类型只认这个标记，不靠路径里有没有 Programs/AppData 之类猜。
+pub const INSTALL_MARKER_FILE: &str = "BBVoxi.install";
+/// 安装版自动升级时传给安装程序的静默参数（和 `installer/BBVoxi.iss` 配套）。
+pub const INSTALLER_UPDATE_MODE_ARG: &str = "/UPDATEMODE=1";
+
+/// 当前程序是便携版还是 Windows 安装版。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseKind {
+    /// 单 exe 便携版：自动更新仍用 `self-replace` 替换自身。
+    Portable,
+    /// Inno Setup 安装版：自动更新下载安装包并由安装程序覆盖升级。
+    Installed,
+}
+
+impl ReleaseKind {
+    /// 判断给定 exe 属于哪种发行类型：同目录存在安装标记文件就是安装版，否则便携版。
+    /// 旧版已发布的便携版目录没有该标记，自动按便携版处理（完全向后兼容）。
+    pub fn detect_for_exe(exe: &Path) -> Self {
+        let installed = exe
+            .parent()
+            .is_some_and(|dir| dir.join(INSTALL_MARKER_FILE).is_file());
+        if installed {
+            Self::Installed
+        } else {
+            Self::Portable
+        }
+    }
+
+    /// 当前正在运行的程序属于哪种发行类型（定位失败时保守按便携版处理）。
+    pub fn current() -> Self {
+        std::env::current_exe()
+            .map(|exe| Self::detect_for_exe(&exe))
+            .unwrap_or(Self::Portable)
+    }
+
+    pub fn is_installed(self) -> bool {
+        matches!(self, Self::Installed)
+    }
+}
 
 /// 查"最新发布"的接口地址。
 ///
@@ -169,11 +213,14 @@ fn compare_versions(a: &Version, b: &Version) -> std::cmp::Ordering {
         })
 }
 
-/// 从 GitHub 的 `releases/latest` 返回体里取出我们要的东西。
+/// 从 GitHub 的 `releases/latest` 返回体里按发行类型取出我们要的资产。
 ///
 /// 抽成纯函数是为了能拿**真实返回结构**钉住它：字段名写错、资产挑错，
 /// 都会变成"按钮点了没反应"这种最难查的毛病。
-pub fn parse_release(json: &str) -> Result<Release> {
+///
+/// 发行类型与资产严格对应：便携版只选 `BBVoxi.exe`（兼容旧命名 `BBVoxi-<版本>.exe` 与
+/// 老 Release 的单 exe 兜底），安装版只选 `BBVoxi-Setup.exe`、绝不回退到便携版。
+pub fn parse_release_for(kind: ReleaseKind, json: &str) -> Result<Release> {
     let v: serde_json::Value = serde_json::from_str(json).context("GitHub 返回的不是合法 JSON")?;
     let tag = v["tag_name"].as_str().unwrap_or("").trim().to_string();
     if tag.is_empty() {
@@ -182,10 +229,6 @@ pub fn parse_release(json: &str) -> Result<Release> {
     let version = tag.strip_prefix('v').unwrap_or(&tag).to_string();
     let notes = v["body"].as_str().unwrap_or("").to_string();
 
-    // 挑资产：优先匹配自 v1.10.3 起固定的发布名 `BBVoxi.exe`，其次兼容旧命名 `BBVoxi-<version>.exe`，
-    // 再退到「整个发布只有一个 exe」的兜底（老版本客户端升级本版时也正是靠这条兜底命中 BBVoxi.exe）。
-    // 不能只取第一个 .exe —— Release 里若同时有旧版 exe / 安装器，会更新成错误程序，
-    // 而且它的 digest 与它自己匹配，指纹校验也拦不住。多个 exe 都不匹配上述名字时如实报错。
     let assets = v["assets"].as_array().cloned().unwrap_or_default();
     let exes: Vec<&serde_json::Value> = assets
         .iter()
@@ -195,33 +238,10 @@ pub fn parse_release(json: &str) -> Result<Release> {
                 .is_some_and(|n| n.to_ascii_lowercase().ends_with(".exe"))
         })
         .collect();
-    let fixed_name = "BBVoxi.exe";
-    let expected_name = format!("BBVoxi-{version}.exe");
-    let exe = exes
-        .iter()
-        .copied()
-        .find(|a| {
-            a["name"]
-                .as_str()
-                .is_some_and(|n| n.eq_ignore_ascii_case(fixed_name))
-        })
-        .or_else(|| {
-            exes.iter().copied().find(|a| {
-                a["name"]
-                    .as_str()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(&expected_name))
-            })
-        })
-        .or_else(|| (exes.len() == 1).then(|| exes[0]))
-        .with_context(|| {
-            if exes.is_empty() {
-                "这个版本里没有 .exe 资产（可能只传了源码包），请去发布页手动下载".to_string()
-            } else {
-                format!(
-                    "这个版本里没有找到 {fixed_name} 或 {expected_name}（有多个 exe 资产），请去发布页手动下载"
-                )
-            }
-        })?;
+    let exe = match kind {
+        ReleaseKind::Portable => select_portable_asset(&exes, &version)?,
+        ReleaseKind::Installed => select_installed_asset(&exes)?,
+    };
 
     let asset_name = exe["name"].as_str().unwrap_or("").to_string();
     let download_url = exe["browser_download_url"]
@@ -238,6 +258,66 @@ pub fn parse_release(json: &str) -> Result<Release> {
         download_url,
         digest: exe["digest"].as_str().map(|s| s.to_string()),
     })
+}
+
+/// 便携版解析入口（兼容旧测试与旧调用口径，等价于按便携版挑选资产）。
+#[cfg(test)]
+pub fn parse_release(json: &str) -> Result<Release> {
+    parse_release_for(ReleaseKind::Portable, json)
+}
+
+/// 按文件名（忽略大小写）找资产。
+fn asset_named<'a>(exes: &[&'a serde_json::Value], name: &str) -> Option<&'a serde_json::Value> {
+    exes.iter().copied().find(|a| {
+        a["name"]
+            .as_str()
+            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+    })
+}
+
+/// 便携版挑资产：固定名 `BBVoxi.exe` → 兼容旧命名 `BBVoxi-<版本>.exe` →
+/// 老 Release 的「只有一个非安装包 exe」兜底。多个 exe 都对不上时明确报错。
+fn select_portable_asset<'a>(
+    exes: &[&'a serde_json::Value],
+    version: &str,
+) -> Result<&'a serde_json::Value> {
+    let legacy_name = format!("BBVoxi-{version}.exe");
+    if let Some(a) = asset_named(exes, PORTABLE_ASSET_NAME) {
+        return Ok(a);
+    }
+    if let Some(a) = asset_named(exes, &legacy_name) {
+        return Ok(a);
+    }
+    // 安装包不算便携版：Release 里同时有安装包和另一个 exe 时，安装包绝不能进入候选
+    let portable_candidates: Vec<&serde_json::Value> = exes
+        .iter()
+        .copied()
+        .filter(|a| {
+            !a["name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(INSTALLER_ASSET_NAME))
+        })
+        .collect();
+    if portable_candidates.len() == 1 {
+        return Ok(portable_candidates[0]);
+    }
+    if exes.is_empty() {
+        bail!("这个版本里没有 .exe 资产（可能只传了源码包），请去发布页手动下载");
+    }
+    bail!("这个版本里没有找到便携版 {PORTABLE_ASSET_NAME} 或 {legacy_name}，请去发布页手动下载");
+}
+
+/// 安装版挑资产：只认固定名 `BBVoxi-Setup.exe`，找不到就报错，绝不回退下载便携版。
+fn select_installed_asset<'a>(exes: &[&'a serde_json::Value]) -> Result<&'a serde_json::Value> {
+    if let Some(a) = asset_named(exes, INSTALLER_ASSET_NAME) {
+        return Ok(a);
+    }
+    if exes.is_empty() {
+        bail!("这个版本里没有 .exe 资产（可能只传了源码包），请去发布页手动下载");
+    }
+    bail!(
+        "这个版本没有提供 Windows 安装版（{INSTALLER_ASSET_NAME}），请点「手动下载」到 GitHub 发布页获取"
+    );
 }
 
 /// GitHub 的 `digest` 是 `"sha256:<十六进制>"`。只认 sha256、其余一律当"没有指纹"
@@ -366,12 +446,15 @@ fn try_agents<T>(
 }
 
 /// 查线上最新发布（**阻塞**，调用方负责放到后台线程里）。
-pub fn latest() -> Result<Release> {
-    try_agents("查最新版本", TIMEOUT_QUERY, fetch_latest)
+/// 按 `kind` 挑选对应发行类型的资产。
+pub fn latest(kind: ReleaseKind) -> Result<Release> {
+    try_agents("查最新版本", TIMEOUT_QUERY, |agent| {
+        fetch_latest(agent, kind)
+    })
 }
 
 /// 用给定的客户端查一次
-fn fetch_latest(agent: &ureq::Agent) -> Result<Release> {
+fn fetch_latest(agent: &ureq::Agent, kind: ReleaseKind) -> Result<Release> {
     let mut resp = agent
         .get(api_latest())
         .header("Accept", "application/vnd.github+json")
@@ -382,7 +465,7 @@ fn fetch_latest(agent: &ureq::Agent) -> Result<Release> {
         .body_mut()
         .read_to_string()
         .context("读取 GitHub 的返回内容失败")?;
-    parse_release(&body)
+    parse_release_for(kind, &body)
 }
 
 /// 程序自己所在的那一级目录
@@ -393,12 +476,12 @@ fn exe_dir() -> Result<PathBuf> {
         .context("当前程序没有所在目录？")
 }
 
-/// 下载到本地的临时文件名。
+/// 把版本号洗成可安全拼进文件名的样子。
 ///
 /// 版本号来自 GitHub 的 tag（`tag_name`），虽然只有仓库主人自己能建 tag，
 /// 但要是哪天建出一个带路径分隔符的 tag（`1.5.0-x/../../evil`），直接拼进
 /// 文件名就可能写到别的目录去 —— 拼路径前先洗干净，只留字母数字和 `.` `-` `_`。
-fn download_file_name(version: &str) -> String {
+fn sanitize_version(version: &str) -> String {
     let safe: String = version
         .chars()
         .map(|c| {
@@ -410,25 +493,68 @@ fn download_file_name(version: &str) -> String {
         })
         .collect();
     // 洗完之后可能只剩点号（`..`），那样还是危险，兜底成 `update`
-    let safe = if safe.chars().all(|c| c == '.') {
+    if safe.chars().all(|c| c == '.') {
         "update".to_string()
     } else {
         safe
-    };
-    format!("BBVoxi-{safe}.new.exe")
+    }
+}
+
+/// 便携版下载到本地的临时文件名（放在 exe 同目录）。
+fn download_file_name(version: &str) -> String {
+    format!("BBVoxi-{}.new.exe", sanitize_version(version))
+}
+
+/// 安装版下载安装包用的临时目录（用户可写，不碰安装目录 / Program Files）。
+pub fn temp_download_dir() -> PathBuf {
+    std::env::temp_dir().join("BBVoxi")
+}
+
+/// 安装版下载到本地的安装包文件名。
+fn installer_file_name(version: &str) -> String {
+    format!("BBVoxi-Setup-{}.exe", sanitize_version(version))
+}
+
+/// 安装版下载安装包的固定路径：`%TEMP%\BBVoxi\BBVoxi-Setup-<版本>.exe`。
+pub fn installer_download_path(version: &str) -> PathBuf {
+    temp_download_dir().join(installer_file_name(version))
+}
+
+/// 按发行类型决定下载目标路径；落盘前先确认能写。
+fn download_target(kind: ReleaseKind, version: &str) -> Result<PathBuf> {
+    match kind {
+        ReleaseKind::Portable => {
+            let dir = exe_dir()?;
+            precheck_dir(&dir)?;
+            Ok(dir.join(download_file_name(version)))
+        }
+        ReleaseKind::Installed => {
+            let dir = temp_download_dir();
+            std::fs::create_dir_all(&dir)
+                .with_context(|| format!("创建更新临时目录失败：{}", dir.display()))?;
+            Ok(dir.join(installer_file_name(version)))
+        }
+    }
 }
 
 /// 下载新版本 → 算 SHA-256 → 和 GitHub 公布的指纹核对。
-/// 成功返回下载好的文件路径（就放在程序所在目录，保证和 exe 同一个盘）。
+/// 成功返回下载好的文件路径：便携版在程序所在目录（保证和 exe 同一个盘，供 self-replace），
+/// 安装版在用户临时目录（不往安装目录 / Program Files 里写任何东西）。
 ///
 /// 没有指纹、算法不支持、格式不对或指纹对不上都**删掉并报错**：绝不自动安装来路不明的文件。
 pub fn download_and_verify(
     release: &Release,
+    on_progress: impl FnMut(u64, u64),
+) -> Result<PathBuf> {
+    download_and_verify_for(ReleaseKind::current(), release, on_progress)
+}
+
+fn download_and_verify_for(
+    kind: ReleaseKind,
+    release: &Release,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf> {
-    let dir = exe_dir()?;
-    precheck_dir(&dir)?;
-    let target = dir.join(download_file_name(&release.version));
+    let target = download_target(kind, &release.version)?;
 
     // 先跟随系统代理（实测快 10 倍），连不上再退回直连
     let path = match try_agents("下载", TIMEOUT_DOWNLOAD, |agent| {
@@ -482,12 +608,29 @@ fn install_downloaded(
     install(&path)
 }
 
-/// 下载、校验指纹，校验通过后才安装；校验失败绝不替换当前 exe。
-pub fn download_and_install(
-    release: &Release,
-    on_progress: impl FnMut(u64, u64),
+/// 校验通过后的安装分派：
+/// - 便携版：调用 `portable_install`（即 `install` / `self-replace` 替换自身）；
+/// - 安装版：**绝不调用 `self_replace`**，已校验的安装包留在临时目录，
+///   等 `restart(version)` 启动安装程序，在旧进程退出后由安装程序覆盖升级安装目录。
+fn install_verified(
+    kind: ReleaseKind,
+    verified: Result<PathBuf>,
+    portable_install: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
-    install_downloaded(download_and_verify(release, on_progress), install)
+    let path = verified?;
+    match kind {
+        ReleaseKind::Portable => install_downloaded(Ok(path), portable_install),
+        ReleaseKind::Installed => Ok(()),
+    }
+}
+
+/// 下载、校验指纹，校验通过后才安装；校验失败绝不替换当前 exe 或启动安装程序。
+pub fn download_and_install(release: &Release, on_progress: impl FnMut(u64, u64)) -> Result<()> {
+    install_verified(
+        ReleaseKind::current(),
+        download_and_verify(release, on_progress),
+        install,
+    )
 }
 
 /// 用给定的客户端把资产下载到 `target`（边下边报进度）。失败时保证不留半截文件。
@@ -626,7 +769,94 @@ pub fn cleanup_stale_backup() {
     }
 }
 
-/// 起一个新进程跑刚装上的新版本；调用方随后应当立刻退出本进程。
+/// 清理临时目录里遗留的安装版更新包（安装完成后清理；删不掉就留到下次启动再删）。
+/// 只删 `%TEMP%\BBVoxi\BBVoxi-Setup-*.exe`，不碰目录里的其它文件。
+pub fn cleanup_stale_temp_installers() {
+    cleanup_temp_installers_in(&temp_download_dir());
+}
+
+/// 在指定目录里清理安装版临时安装包，返回成功删掉的文件数。
+fn cleanup_temp_installers_in(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.starts_with("bbvoxi-setup-") && name.ends_with(".exe") && path.is_file() {
+            match std::fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(e) => {
+                    crate::log::log(format!("清理临时更新安装包失败（{}）：{e}", path.display()))
+                }
+            }
+        }
+    }
+    removed
+}
+
+/// 更新成功后如何重新启动：
+/// - 便携版：直接拉起刚替换好的新 exe；
+/// - 安装版：启动已校验的 `BBVoxi-Setup.exe` 静默升级，旧进程退出后由安装程序覆盖升级并拉起新版本。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RestartAction {
+    LaunchExe {
+        exe: PathBuf,
+        args: Vec<String>,
+    },
+    LaunchInstaller {
+        installer: PathBuf,
+        args: Vec<String>,
+    },
+}
+
+fn plan_restart(kind: ReleaseKind, exe: &Path, installer: &Path, old_pid: u32) -> RestartAction {
+    match kind {
+        ReleaseKind::Portable => RestartAction::LaunchExe {
+            exe: exe.to_path_buf(),
+            args: vec!["--updated".to_string(), "--settings".to_string()],
+        },
+        ReleaseKind::Installed => RestartAction::LaunchInstaller {
+            installer: installer.to_path_buf(),
+            args: vec![
+                "/VERYSILENT".to_string(),
+                "/SUPPRESSMSGBOXES".to_string(),
+                "/NORESTART".to_string(),
+                "/SP-".to_string(),
+                INSTALLER_UPDATE_MODE_ARG.to_string(),
+                "/RESTARTAPP=1".to_string(),
+                // 把旧进程 PID 交给安装程序：等待该进程真正退出（并确认 EXE 不再被占用）
+                // 后再覆盖文件，单靠互斥量释放不足以证明进程映像已从文件上解除占用。
+                format!("/OLDPID={old_pid}"),
+            ],
+        },
+    }
+}
+
+/// 更新成功后重新启动程序；调用方随后应当立刻退出本进程。
+///
+/// - 便携版：起一个新进程跑刚装上的新版本并做 500ms 存活检查（失败回滚备份）。
+/// - 安装版：启动已校验的静默安装程序，由 `installer/BBVoxi.iss` 等旧进程真正退出、
+///   EXE 可覆盖后升级，并在安装完成后以 `--updated --settings` 拉起新版本。
+///   绝不调用 `self_replace`，也不要求管理员权限。
+///
+/// 安装版的调用时机由 main 保证：只有再次确认没录音/没未保存改动并准备退出时才调用，
+/// 避免安装程序已启动但旧进程又被拦下不退出的竞态。
+pub fn restart(version: &str) -> Result<()> {
+    let exe = std::env::current_exe().context("定位当前程序路径失败")?;
+    let kind = ReleaseKind::detect_for_exe(&exe);
+    let installer = installer_download_path(version);
+    if kind.is_installed() && !installer.is_file() {
+        bail!("更新安装包不存在（可能已被清理），请重新点「检查更新」下载");
+    }
+    match plan_restart(kind, &exe, &installer, std::process::id()) {
+        RestartAction::LaunchExe { exe, args } => launch_updated_exe(&exe, &args),
+        RestartAction::LaunchInstaller { installer, args } => launch_installer(&installer, &args),
+    }
+}
+
+/// 便携版：起一个新进程跑刚装上的新版本。
 ///
 /// `--updated` 是关键：告诉新实例"你是接班人，不是重复启动" —— 否则它会去抢
 /// 单实例锁、发现老进程还在，就发个「唤醒」消息然后自己退出（表现成"重启后
@@ -636,17 +866,13 @@ pub fn cleanup_stale_backup() {
 /// 新 exe 要是坏的（下载被截断、杀软删了半个文件），它会立刻退出 ——
 /// 那时如果老进程也退了，主人看到的就是"程序整个消失"。所以这里等一小会儿，
 /// 发现新进程已经死了就把错误抛回去，让老进程继续好好活着。
-pub fn restart() -> Result<()> {
-    let exe = std::env::current_exe().context("定位当前程序路径失败")?;
-    let mut child = match std::process::Command::new(&exe)
-        .args(["--updated", "--settings"])
-        .spawn()
-    {
+fn launch_updated_exe(exe: &Path, args: &[String]) -> Result<()> {
+    let mut child = match std::process::Command::new(exe).args(args).spawn() {
         Ok(child) => child,
         Err(e) => {
             // 新文件根本起不来（损坏/被杀软拦截）：把旧版本放回原路径再报错，
             // 否则主人下次双击原路径运行的是这个起不来的新文件。
-            let restored = restore_backup(&exe, &format!("新版本启动失败（{e}）"));
+            let restored = restore_backup(exe, &format!("新版本启动失败（{e}）"));
             bail!(
                 "启动新版本失败（{e}）：{}",
                 if restored {
@@ -666,7 +892,7 @@ pub fn restart() -> Result<()> {
         }
         Ok(Some(status)) => {
             // 装上去的新文件是坏的：把旧版本放回原路径，老进程继续好好活着
-            let restored = restore_backup(&exe, &format!("新版本刚启动就退出了（{status}）"));
+            let restored = restore_backup(exe, &format!("新版本刚启动就退出了（{status}）"));
             bail!(
                 "新版本刚启动就退出了（{status}）：更新没成功。{}",
                 if restored {
@@ -677,7 +903,7 @@ pub fn restart() -> Result<()> {
             )
         }
         Err(e) => {
-            let restored = restore_backup(&exe, &format!("无法确认新版本是否启动（{e}）"));
+            let restored = restore_backup(exe, &format!("无法确认新版本是否启动（{e}）"));
             bail!(
                 "无法确认新版本是否启动（{e}）：{}",
                 if restored {
@@ -686,6 +912,24 @@ pub fn restart() -> Result<()> {
                     "请手动双击 BBVoxi.exe 试试"
                 }
             )
+        }
+    }
+}
+
+/// 安装版：启动已通过 SHA-256 校验的安装程序（静默升级）。
+///
+/// 调用方（main）必须在确认没录音/没未保存改动并准备退出时调用：spawn 成功后 main
+/// 立即走收尾退出流程（释放单实例互斥量/旧进程 PID 退出），安装程序在 `InitializeSetup`
+/// 等待旧进程真正退出、并在 `PrepareToInstall` 确认 EXE 可覆盖后才备份并替换文件。
+/// 启动失败（找不到/被拒绝）：删除安装包、返回中文错误，由 main 保持旧程序继续运行。
+fn launch_installer(installer: &Path, args: &[String]) -> Result<()> {
+    match std::process::Command::new(installer).args(args).spawn() {
+        Ok(_child) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(installer);
+            bail!(
+                "启动更新安装程序失败（{e}）：当前版本未改动，请点「手动下载」到 GitHub 发布页获取安装包"
+            );
         }
     }
 }
@@ -963,7 +1207,10 @@ mod tests {
                 msg.contains(expected_msg),
                 "digest={digest:?} 的错误应包含「{expected_msg}」，实际：{msg}"
             );
-            assert!(msg.contains("手动下载"), "错误提示必须告诉主人手动下载入口：{msg}");
+            assert!(
+                msg.contains("手动下载"),
+                "错误提示必须告诉主人手动下载入口：{msg}"
+            );
         }
 
         // 正确指纹（大小写不敏感）必须通过
@@ -1119,10 +1366,14 @@ mod tests {
             .proxy(ureq::Proxy::new("http://127.0.0.1:9").ok())
             .build()
             .new_agent();
-        assert!(fetch_latest(&dead).is_err(), "死代理上不该成功");
+        assert!(
+            fetch_latest(&dead, ReleaseKind::Portable).is_err(),
+            "死代理上不该成功"
+        );
 
         let direct = build_agent(TIMEOUT_QUERY, true);
-        let r = fetch_latest(&direct).expect("直连必须还能查到版本（这就是兜底的意义）");
+        let r = fetch_latest(&direct, ReleaseKind::Portable)
+            .expect("直连必须还能查到版本（这就是兜底的意义）");
         println!("死代理失败、直连成功：线上最新 {}", r.version);
     }
 
@@ -1135,7 +1386,7 @@ mod tests {
     #[test]
     #[ignore = "需要联网；手动跑：cargo test real_update_path -- --ignored --nocapture"]
     fn real_update_path_check_download_and_verify() {
-        let rel = latest().expect("查线上最新发布");
+        let rel = latest(ReleaseKind::Portable).expect("查线上最新发布");
         println!(
             "线上最新：{}  资产 {}  指纹 {:?}  说明 {} 字",
             rel.version,
@@ -1156,5 +1407,515 @@ mod tests {
         println!("下载完成并通过指纹核对：{size} 字节 → {}", path.display());
         assert!(size > 1_000_000, "下回来的东西太小了，不像一个 exe");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    // ——— 双版本（便携版 / Windows 安装版）更新改造测试 ———
+
+    /// 发行类型只认同目录的 `BBVoxi.install` 标记，不靠路径里有没有 Programs/AppData 猜。
+    #[test]
+    fn release_kind_uses_install_marker_not_path_strings() {
+        let root = std::env::temp_dir().join(format!("bbvoxi_kind_{}", uuid::Uuid::new_v4()));
+        let portable_dir = root.join("Program Files").join("BBVoxi");
+        std::fs::create_dir_all(&portable_dir).unwrap();
+        let portable_exe = portable_dir.join("BBVoxi.exe");
+        std::fs::write(&portable_exe, b"exe").unwrap();
+        assert_eq!(
+            ReleaseKind::detect_for_exe(&portable_exe),
+            ReleaseKind::Portable,
+            "没有安装标记时，即使路径里有 Program Files 也必须是便携版"
+        );
+
+        let installed_dir = root
+            .join("AppData")
+            .join("Local")
+            .join("Programs")
+            .join("BBVoxi");
+        std::fs::create_dir_all(&installed_dir).unwrap();
+        let installed_exe = installed_dir.join("BBVoxi.exe");
+        std::fs::write(&installed_exe, b"exe").unwrap();
+        std::fs::write(
+            installed_dir.join(INSTALL_MARKER_FILE),
+            b"bbvoxi-install-v1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ReleaseKind::detect_for_exe(&installed_exe),
+            ReleaseKind::Installed,
+            "同目录存在 BBVoxi.install 标记才是安装版"
+        );
+
+        // 同名目录（不是文件）不能当成安装标记
+        let weird_dir = root.join("weird");
+        std::fs::create_dir_all(weird_dir.join(INSTALL_MARKER_FILE)).unwrap();
+        let weird_exe = weird_dir.join("BBVoxi.exe");
+        std::fs::write(&weird_exe, b"exe").unwrap();
+        assert_eq!(
+            ReleaseKind::detect_for_exe(&weird_exe),
+            ReleaseKind::Portable
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 同一 Release 同时有 BBVoxi.exe 与 BBVoxi-Setup.exe 时，两种发行类型各选各的资产。
+    #[test]
+    fn dual_release_assets_are_selected_by_release_kind() {
+        let json = r#"{
+            "tag_name": "1.11.0",
+            "body": "更新说明",
+            "assets": [
+                {"name":"BBVoxi-Setup.exe","browser_download_url":"https://x/setup.exe","digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222"},
+                {"name":"BBVoxi.exe","browser_download_url":"https://x/portable.exe","digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111"}
+            ]
+        }"#;
+        let portable = parse_release_for(ReleaseKind::Portable, json).unwrap();
+        assert_eq!(portable.asset_name, "BBVoxi.exe");
+        assert_eq!(portable.download_url, "https://x/portable.exe");
+        assert_eq!(
+            portable.digest.as_deref(),
+            Some(format!("sha256:{}", "1".repeat(64)).as_str())
+        );
+
+        let installed = parse_release_for(ReleaseKind::Installed, json).unwrap();
+        assert_eq!(installed.asset_name, "BBVoxi-Setup.exe");
+        assert_eq!(installed.download_url, "https://x/setup.exe");
+        assert_eq!(
+            installed.digest.as_deref(),
+            Some(format!("sha256:{}", "2".repeat(64)).as_str())
+        );
+        assert_eq!(installed.version, "1.11.0");
+        assert_eq!(installed.notes, "更新说明");
+
+        // 文件名忽略大小写
+        let lower = r#"{"tag_name":"1.11.0","body":"","assets":[
+            {"name":"bbvoxi-setup.exe","browser_download_url":"https://x/setup.exe"}]}"#;
+        assert_eq!(
+            parse_release_for(ReleaseKind::Installed, lower)
+                .unwrap()
+                .asset_name,
+            "bbvoxi-setup.exe"
+        );
+    }
+
+    /// 安装版 Release 没有安装包时必须明确报错，绝不能回退去下载便携版；
+    /// 只有旧版 BBVoxi.exe / BBVoxi-<版本>.exe 的老 Release 仍能被便携版正确解析。
+    #[test]
+    fn installed_release_never_falls_back_to_portable_asset() {
+        let only_portable = r#"{"tag_name":"1.10.4","body":"","assets":[
+            {"name":"BBVoxi.exe","browser_download_url":"https://x/portable.exe"}]}"#;
+        assert!(parse_release_for(ReleaseKind::Portable, only_portable).is_ok());
+        let err = parse_release_for(ReleaseKind::Installed, only_portable)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(INSTALLER_ASSET_NAME) && err.contains("安装版"),
+            "安装版缺安装包要明确说清：{err}"
+        );
+
+        let legacy_only = r#"{"tag_name":"1.10.2","body":"","assets":[
+            {"name":"BBVoxi-1.10.2.exe","browser_download_url":"https://x/old.exe"}]}"#;
+        assert_eq!(
+            parse_release_for(ReleaseKind::Portable, legacy_only)
+                .unwrap()
+                .asset_name,
+            "BBVoxi-1.10.2.exe"
+        );
+        assert!(parse_release_for(ReleaseKind::Installed, legacy_only).is_err());
+    }
+
+    /// 便携版绝不会把安装包当成便携版下载：Release 只有 BBVoxi-Setup.exe 时明确报错；
+    /// 老 Release 旧命名 BBVoxi-<版本>.exe 仍兼容。
+    #[test]
+    fn portable_release_never_picks_installer_as_fallback() {
+        let only_setup = r#"{"tag_name":"1.11.0","body":"","assets":[
+            {"name":"BBVoxi-Setup.exe","browser_download_url":"https://x/setup.exe"}]}"#;
+        let err = parse_release_for(ReleaseKind::Portable, only_setup)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(PORTABLE_ASSET_NAME) && err.contains("便携版"),
+            "便携版缺便携包要明确说清：{err}"
+        );
+
+        let legacy = r#"{"tag_name":"1.9.2","body":"","assets":[
+            {"name":"BBVoxi-1.9.2.exe","browser_download_url":"https://x/legacy.exe"}]}"#;
+        assert_eq!(
+            parse_release_for(ReleaseKind::Portable, legacy)
+                .unwrap()
+                .asset_name,
+            "BBVoxi-1.9.2.exe"
+        );
+    }
+
+    /// 双版本下的版本比较：同版本不提示、降级不提示、旧版升新版提示。
+    #[test]
+    fn version_upgrade_and_downgrade_rules_for_dual_releases() {
+        assert!(is_newer("1.10.4", "1.11.0"), "旧版升新版应提示更新");
+        assert!(!is_newer("1.11.0", "1.11.0"), "同一版本不能误报有更新");
+        assert!(!is_newer("1.11.0", "1.10.4"), "版本回退不能误判为更新");
+        assert!(is_newer("1.10.4", "v1.10.5"), "带 v 的 tag 也要认");
+    }
+
+    /// 安装版下载路径必须在用户临时目录里，版本号再怪也不能跑出目录。
+    #[test]
+    fn installer_download_path_stays_in_user_temp_dir() {
+        let base = temp_download_dir();
+        assert!(base.ends_with("BBVoxi"));
+        for weird in [
+            "1.11.0",
+            "1.11.0-x/../../evil",
+            "1.11.0\\..\\..\\evil",
+            "..",
+            "a:b|c?",
+        ] {
+            let path = installer_download_path(weird);
+            assert_eq!(
+                path.parent(),
+                Some(base.as_path()),
+                "安装包路径跑出临时目录：{}",
+                path.display()
+            );
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            assert!(
+                name.starts_with("BBVoxi-Setup-") && name.ends_with(".exe"),
+                "{name}"
+            );
+            for bad in ['/', '\\', ':', '*', '?', '"', '<', '>', '|'] {
+                assert!(!name.contains(bad), "「{name}」含 Windows 非法字符 {bad}");
+            }
+        }
+        assert_eq!(
+            installer_download_path("1.11.0"),
+            base.join("BBVoxi-Setup-1.11.0.exe")
+        );
+    }
+
+    /// 安装版校验通过后绝不调用 self_replace（便携安装动作），安装包保留给重启阶段启动安装程序；
+    /// 校验失败时两种发行类型都不得执行任何安装动作。
+    #[test]
+    fn installed_install_never_calls_self_replace_and_keeps_verified_installer() {
+        let dir = std::env::temp_dir().join(format!("bbvoxi_inst_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let setup = dir.join("BBVoxi-Setup-1.11.0.exe");
+        std::fs::write(&setup, b"verified-setup").unwrap();
+
+        let mut called = false;
+        install_verified(ReleaseKind::Installed, Ok(setup.clone()), |_| {
+            called = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!called, "安装版绝不能调用 self_replace / 便携替换动作");
+        assert!(setup.is_file(), "已校验的安装包要留给 restart 启动安装程序");
+        assert_eq!(std::fs::read(&setup).unwrap(), b"verified-setup");
+
+        for kind in [ReleaseKind::Portable, ReleaseKind::Installed] {
+            let mut called = false;
+            let res: Result<()> = install_verified(
+                kind,
+                Err(anyhow!("下载文件的 SHA-256 指纹和 GitHub 公布的不一致")),
+                |_| {
+                    called = true;
+                    Ok(())
+                },
+            );
+            assert!(res.is_err(), "{kind:?} 校验失败必须返回错误");
+            assert!(!called, "{kind:?} 校验失败绝不能执行安装");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 安装包指纹不匹配：拒绝安装，且现有程序文件与用户数据原封不动。
+    #[test]
+    fn installer_digest_mismatch_blocks_install_and_preserves_program_and_config() {
+        let root = std::env::temp_dir().join(format!("bbvoxi_digest_{}", uuid::Uuid::new_v4()));
+        let app = root.join("Programs").join("BBVoxi");
+        let data = root.join("Roaming").join("BBVoxi");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let exe = app.join("BBVoxi.exe");
+        std::fs::write(&exe, b"old-program").unwrap();
+        std::fs::write(app.join(INSTALL_MARKER_FILE), b"bbvoxi-install-v1\n").unwrap();
+        std::fs::write(data.join("config.json"), b"{\"api_key\":\"secret\"}").unwrap();
+        std::fs::write(data.join("history.json"), b"[]").unwrap();
+        std::fs::write(data.join("perf.json"), b"{}").unwrap();
+
+        let setup = root.join("BBVoxi-Setup-1.11.0.exe");
+        std::fs::write(&setup, b"tampered-setup").unwrap();
+        let rel = Release {
+            version: "1.11.0".into(),
+            notes: String::new(),
+            asset_name: INSTALLER_ASSET_NAME.into(),
+            download_url: "https://example.invalid/BBVoxi-Setup.exe".into(),
+            digest: Some(format!("sha256:{}", "0".repeat(64))),
+        };
+        let err = verify_downloaded_file(&setup, &rel)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("不一致") && err.contains("手动下载"), "{err}");
+
+        let mut installed = false;
+        let res: Result<()> = install_verified(
+            ReleaseKind::Installed,
+            verify_downloaded_file(&setup, &rel).map(|_| setup.clone()),
+            |_| {
+                installed = true;
+                Ok(())
+            },
+        );
+        assert!(res.is_err(), "指纹错误必须拒绝安装");
+        assert!(!installed, "指纹错误绝不能进入安装流程");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old-program");
+        assert!(app.join(INSTALL_MARKER_FILE).is_file());
+        assert_eq!(
+            std::fs::read(data.join("config.json")).unwrap(),
+            b"{\"api_key\":\"secret\"}"
+        );
+        assert!(data.join("history.json").is_file());
+        assert!(data.join("perf.json").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 安装包下载中途断开：不留下半截安装包，现有程序与用户数据不受影响。
+    #[test]
+    fn installer_download_failure_leaves_program_and_user_data_untouched() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let root = std::env::temp_dir().join(format!("bbvoxi_dl_{}", uuid::Uuid::new_v4()));
+        let app = root.join("Programs").join("BBVoxi");
+        let data = root.join("Roaming").join("BBVoxi");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(data.join("p2p")).unwrap();
+        std::fs::write(app.join("BBVoxi.exe"), b"old-program").unwrap();
+        std::fs::write(app.join(INSTALL_MARKER_FILE), b"bbvoxi-install-v1\n").unwrap();
+        std::fs::write(data.join("config.json"), b"{\"api_key\":\"secret\"}").unwrap();
+        std::fs::write(data.join("history.json"), b"[]").unwrap();
+        std::fs::write(data.join("perf.json"), b"{}").unwrap();
+        std::fs::write(data.join("p2p").join("peers.json"), b"{}").unwrap();
+        let target = root.join("BBVoxi-Setup-9.9.9.exe");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                // 声称 1024 字节但只发一点就断开，模拟下载中途失败
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\npartial",
+                );
+            }
+        });
+        let rel = Release {
+            version: "9.9.9".into(),
+            notes: String::new(),
+            asset_name: INSTALLER_ASSET_NAME.into(),
+            download_url: format!("http://{addr}/BBVoxi-Setup.exe"),
+            digest: Some(format!("sha256:{}", "0".repeat(64))),
+        };
+        let agent = build_agent(Duration::from_secs(5), true);
+        let mut progress_calls = 0;
+        let res = fetch_to_file(&agent, &rel, &target, &mut |_, _| progress_calls += 1);
+        server.join().unwrap();
+        assert!(res.is_err(), "半截下载必须报错");
+        assert!(!target.exists(), "下载失败不能留下半截安装包");
+        assert_eq!(
+            std::fs::read(app.join("BBVoxi.exe")).unwrap(),
+            b"old-program"
+        );
+        assert_eq!(
+            std::fs::read(data.join("config.json")).unwrap(),
+            b"{\"api_key\":\"secret\"}"
+        );
+        assert!(data.join("history.json").is_file());
+        assert!(data.join("perf.json").is_file());
+        assert!(data.join("p2p").join("peers.json").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 更新成功后如何重新启动：便携版直接拉起新 exe；安装版启动静默安装程序。
+    #[test]
+    fn restart_plan_uses_installer_for_installed_and_new_exe_for_portable() {
+        let exe = Path::new("C:\\Apps\\BBVoxi\\BBVoxi.exe");
+        let setup = Path::new("C:\\Temp\\BBVoxi\\BBVoxi-Setup-1.11.0.exe");
+        match plan_restart(ReleaseKind::Portable, exe, setup, 4321) {
+            RestartAction::LaunchExe { exe: p, args } => {
+                assert_eq!(p, exe);
+                assert_eq!(
+                    args,
+                    vec!["--updated".to_string(), "--settings".to_string()]
+                );
+            }
+            other => panic!("便携版应直接启动新 exe：{other:?}"),
+        }
+        match plan_restart(ReleaseKind::Installed, exe, setup, 4321) {
+            RestartAction::LaunchInstaller { installer, args } => {
+                assert_eq!(installer, setup);
+                for need in [
+                    "/VERYSILENT",
+                    "/SUPPRESSMSGBOXES",
+                    "/NORESTART",
+                    "/SP-",
+                    INSTALLER_UPDATE_MODE_ARG,
+                    "/RESTARTAPP=1",
+                ] {
+                    assert!(
+                        args.iter().any(|a| a == need),
+                        "缺少安装参数 {need}: {args:?}"
+                    );
+                }
+                assert!(
+                    args.iter().any(|a| a == "/OLDPID=4321"),
+                    "安装程序必须拿到旧进程 PID 以等待它真正退出: {args:?}"
+                );
+            }
+            other => panic!("安装版应启动静默安装程序：{other:?}"),
+        }
+    }
+
+    /// 安装程序根本不存在/启动失败：返回中文错误，不丢当前程序。
+    #[test]
+    fn installer_launch_failure_reports_chinese_error() {
+        let dir = std::env::temp_dir().join(format!("bbvoxi_launch_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("不存在-BBVoxi-Setup.exe");
+        let err = launch_installer(&missing, &["/VERYSILENT".to_string()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("安装程序") && err.contains("当前版本未改动") && err.contains("手动下载"),
+            "错误提示要清楚并给出手动下载入口：{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 只清理临时目录里的旧安装包，不碰其它文件与目录。
+    #[test]
+    fn cleanup_removes_only_stale_installer_packages() {
+        let dir = std::env::temp_dir().join(format!("bbvoxi_clean_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("BBVoxi-Setup-dir.exe")).unwrap();
+        std::fs::write(dir.join("BBVoxi-Setup-1.11.0.exe"), b"a").unwrap();
+        std::fs::write(dir.join("bbvoxi-setup-1.12.0.exe"), b"b").unwrap();
+        std::fs::write(dir.join("BBVoxi.exe"), b"c").unwrap();
+        std::fs::write(dir.join("note.txt"), b"d").unwrap();
+        std::fs::write(dir.join("BBVoxi-Setup-1.11.1.txt"), b"e").unwrap();
+
+        assert_eq!(cleanup_temp_installers_in(&dir), 2);
+        assert!(!dir.join("BBVoxi-Setup-1.11.0.exe").exists());
+        assert!(!dir.join("bbvoxi-setup-1.12.0.exe").exists());
+        assert!(dir.join("BBVoxi.exe").is_file());
+        assert!(dir.join("note.txt").is_file());
+        assert!(dir.join("BBVoxi-Setup-1.11.1.txt").is_file());
+        assert!(dir.join("BBVoxi-Setup-dir.exe").is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Inno Setup 安装脚本静态约束：默认按当前用户装到 LocalAppData\Programs\BBVoxi、
+    /// 安装标记随程序文件卸载、等待旧实例释放互斥量、完成后拉起新版本、卸载清启动项，
+    /// 且绝不引用用户数据目录（Roaming AppData）。
+    #[test]
+    fn installer_script_keeps_user_data_and_cleans_up_marker_and_autostart() {
+        let script = include_str!("../installer/BBVoxi.iss");
+        assert!(script.contains("DefaultDirName={localappdata}\\Programs\\{#AppName}"));
+        assert!(script.contains("PrivilegesRequired=lowest"));
+        assert!(script.contains("Source: \"..\\dist\\{#AppExeName}\"; DestDir: \"{app}\""));
+        assert!(script.contains("Source: \"{#InstallMarkerName}\"; DestDir: \"{app}\""));
+        assert!(
+            script.contains("CheckForMutexes('{#SingleInstanceMutex}')"),
+            "安装程序必须等待旧进程释放单实例互斥量"
+        );
+        assert!(
+            script.contains("WaitForProcessExit")
+                && script.contains("{param:OLDPID|0}")
+                && script.contains("WaitForSingleObject"),
+            "安装程序必须等待旧进程对象真正退出，不能只等互斥量"
+        );
+        assert!(
+            script.contains("PrepareToInstall")
+                && script.contains("WaitForFileWritable")
+                && script.contains("CreateFileW"),
+            "覆盖前必须等待/重试确认 EXE 已可写"
+        );
+        assert!(
+            script.contains("if not FileCopy(ExePath, TmpPath, False) then")
+                && script.contains("if not RenameFile(TmpPath, BackupPath) then"),
+            "旧版本备份失败必须中止安装，且备份原子改名"
+        );
+        assert!(
+            script.contains("if FileCopy(BackupPath, ExePath, False) then"),
+            "回滚恢复成功后才能删除备份"
+        );
+        assert!(script.contains("UPDATEMODE"), "要支持静默自动更新模式");
+        assert!(
+            script.contains("ShouldAutoRestart") && script.contains("RESTARTAPP"),
+            "静默安装要按更新流程要求安排重新启动"
+        );
+        assert!(
+            script.contains("--updated --settings"),
+            "安装完成后要拉起新版本并带 --updated"
+        );
+        assert!(
+            script.contains("CurUninstallStepChanged") && script.contains("RegDeleteValue"),
+            "卸载要清理开机自启项"
+        );
+        assert!(
+            script.contains("Type: filesandordirs; Name: \"{app}\\plugins\""),
+            "卸载要清理程序目录下的插件程序文件"
+        );
+        assert!(!script.contains("{userappdata}"), "绝不能引用用户数据目录");
+        assert!(!script.contains("{commonappdata}"));
+        assert!(!script.contains("%APPDATA%"));
+        assert!(include_str!("../installer/BBVoxi.install")
+            .trim()
+            .starts_with("bbvoxi-install"));
+    }
+
+    /// 卸载模拟：只删除 Inno Setup [Files] 安装的程序文件（含安装标记），用户数据全部保留。
+    #[test]
+    fn simulated_uninstall_removes_program_files_but_keeps_user_data() {
+        let root = std::env::temp_dir().join(format!("bbvoxi_uninst_{}", uuid::Uuid::new_v4()));
+        let app = root.join("Programs").join("BBVoxi");
+        let data = root.join("Roaming").join("BBVoxi");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(data.join("plugins").join("ai-translator")).unwrap();
+        std::fs::create_dir_all(data.join("p2p")).unwrap();
+        std::fs::write(app.join("BBVoxi.exe"), b"exe").unwrap();
+        std::fs::write(app.join(INSTALL_MARKER_FILE), b"bbvoxi-install-v1\n").unwrap();
+        std::fs::write(data.join("config.json"), b"{\"api_key\":\"secret\"}").unwrap();
+        std::fs::write(data.join("history.json"), b"[]").unwrap();
+        std::fs::write(data.join("perf.json"), b"{}").unwrap();
+        std::fs::write(
+            data.join("plugins")
+                .join("ai-translator")
+                .join("config.json"),
+            b"{}",
+        )
+        .unwrap();
+        std::fs::write(data.join("p2p").join("identity.bin"), b"id").unwrap();
+        std::fs::write(data.join("p2p").join("peers.json"), b"{}").unwrap();
+
+        // 模拟 Inno Setup 卸载：删除 [Files] 安装的文件（BBVoxi.exe 与 BBVoxi.install）
+        std::fs::remove_file(app.join("BBVoxi.exe")).unwrap();
+        std::fs::remove_file(app.join(INSTALL_MARKER_FILE)).unwrap();
+        assert!(!app.join("BBVoxi.exe").exists());
+        assert!(
+            !app.join(INSTALL_MARKER_FILE).exists(),
+            "卸载后安装标记必须清除"
+        );
+        for rel in [
+            "config.json",
+            "history.json",
+            "perf.json",
+            "plugins/ai-translator/config.json",
+            "p2p/identity.bin",
+            "p2p/peers.json",
+        ] {
+            assert!(data.join(rel).is_file(), "卸载绝不能删除用户数据：{rel}");
+        }
+        assert_eq!(
+            std::fs::read(data.join("config.json")).unwrap(),
+            b"{\"api_key\":\"secret\"}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

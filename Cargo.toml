@@ -34,7 +34,11 @@ name = "bbvoxi"
 # 1.10.4：实时输入/会话稳定性与 ASR 核心优化（后台写盘、合并实时中间结果、自动更新强制 SHA-256、
 # 插件空文本保留原文、SendInput 批大小 64 与基准、豆包 50ms 分帧、千问 WebSocket 复用与 Close/空闲计时修复、
 # 程序退出取消与尾帧等待 400ms；详见 docs/版本历史.md 与 docs/v1.10.4-版本简介.md）。
-version = "1.10.4"
+# 1.10.5：双版本发布与自动更新系统（便携版 BBVoxi.exe + Windows 安装版 BBVoxi-Setup.exe，
+# 安装标记 BBVoxi.install 自动识别发行类型；安装版下载临时目录强制 SHA-256 后静默覆盖升级，
+# 绝不 self_replace；旧进程退出/EXE 可写等待与 EXE 原子备份回滚；用户数据仍统一在 %APPDATA%\BBVoxi；
+# 详见 docs/版本历史.md、docs/双版本更新系统实现与审查报告-v1.10.5.md 与 docs/v1.10.5-版本简介.md）。
+version = "1.10.5"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "BBVoxi - Windows 语音输入法：按住快捷键说话，松开即自动输入；支持 XIME 设备互联、局域网 P2P 与 WebDAV 云端剪贴板同步（文字/图片）"

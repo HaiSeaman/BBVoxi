@@ -1025,6 +1025,8 @@ impl eframe::App for App {
         if self.startup_cleanup_pending {
             self.startup_cleanup_pending = false;
             update::cleanup_stale_backup();
+            // 安装版升级完成后新进程启动时清理临时目录里的安装包（失败留给下次启动再清）
+            update::cleanup_stale_temp_installers();
         }
         // 「启动后直接缩在后台」这件事必须在这里补发，不能只靠 NativeOptions 的
         // `with_visible(false)`：eframe 在首帧渲染完之后会**无条件**把窗口设成可见
@@ -1112,7 +1114,7 @@ impl eframe::App for App {
         // 这里只负责**收尾退出** —— 托盘图标必须先析构，否则它会残留在托盘里
         // （`process::exit` 不跑 Drop），和托盘菜单里的「退出」是同一套规矩。
         if self.settings.take_restart_request() {
-            // 点「立刻重启」到后台确认新进程活着的这半秒里，主人仍可能按快捷键开始录音；
+            // 点「立刻重启」到确认新进程/安装程序启动的这半秒里，主人仍可能按快捷键开始录音；
             // 真正退出前再查一次，正在说话就留下，绝不硬杀会话。
             let snap = self.shared.snapshot();
             if snap.recording || snap.recognizing {
@@ -1124,7 +1126,20 @@ impl eframe::App for App {
                 self.show_settings(ctx);
                 self.settings.warn_restart_unsaved();
             } else {
-                log::log("更新完成，退出本进程交给新版本");
+                if self.settings.is_installed_release() {
+                    // 安装版在这里（真正准备退出前）才启动静默安装程序：
+                    // 启动失败则不退出，旧程序保持可用并显示中文错误。
+                    let version = self.settings.restart_target_version();
+                    if let Err(e) = update::restart(&version) {
+                        log::log(format!("启动更新安装程序失败：{e:#}"));
+                        self.show_settings(ctx);
+                        self.settings.fail_restart_attempt(format!("{e:#}"));
+                        return;
+                    }
+                    log::log("更新安装程序已启动，退出本进程交给安装程序");
+                } else {
+                    log::log("更新完成，退出本进程交给新版本");
+                }
                 self.shared.flush_persistence();
                 self.clipboard_sync.shutdown();
                 self.webdav_sync.shutdown();

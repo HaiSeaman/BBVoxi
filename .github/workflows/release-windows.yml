@@ -55,10 +55,54 @@ jobs:
             Write-Error "未找到编译产物：$src"
             exit 1
           }
-          # 发布附件固定命名 BBVoxi.exe（不带版本号后缀；版本号只显示在软件界面里）
+          # 便携版发布附件固定命名 BBVoxi.exe（不带版本号后缀；版本号只显示在软件界面里）
           $dst = "dist/BBVoxi.exe"
           Copy-Item -Force $src $dst
           Get-Item $dst | Select-Object Name, Length
+
+      - name: Build Windows installer (Inno Setup)
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $iscc = $null
+          $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($cmd) {
+            $iscc = $cmd.Path
+            if (-not $iscc) {
+              $iscc = $cmd.Source
+            }
+          }
+          if (-not $iscc) {
+            $candidates = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+            )
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "安装 Inno Setup 失败（choco 退出码 $LASTEXITCODE）"
+              exit 1
+            }
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            Write-Error "未找到 Inno Setup 编译器 ISCC.exe"
+            exit 1
+          }
+          # 同一个版本号、同一份已构建的 BBVoxi.exe，生成安装版 BBVoxi-Setup.exe
+          & $iscc "/DAppVersion=$env:TAG_NAME" "installer/BBVoxi.iss"
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          if (-not (Test-Path "dist/BBVoxi-Setup.exe")) {
+            Write-Error "未生成安装包：dist/BBVoxi-Setup.exe"
+            exit 1
+          }
+          Get-Item "dist/BBVoxi.exe", "dist/BBVoxi-Setup.exe" | Select-Object Name, Length
 
       - name: Create or update GitHub Release
         shell: pwsh
@@ -66,10 +110,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
-          $asset = "dist/BBVoxi.exe"
+          # 同一 Release 同时上传便携版 BBVoxi.exe 与安装版 BBVoxi-Setup.exe（文件名不同，互不覆盖）。
+          # GitHub 会为每个上传资产生成 sha256 digest，客户端更新时据此强制校验。
+          foreach ($asset in @("dist/BBVoxi.exe", "dist/BBVoxi-Setup.exe")) {
+            if (-not (Test-Path $asset)) {
+              Write-Error "缺少发布资产：$asset"
+              exit 1
+            }
+          }
           gh release view $env:TAG_NAME *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $env:TAG_NAME $asset --clobber
+            gh release upload $env:TAG_NAME dist/BBVoxi.exe dist/BBVoxi-Setup.exe --clobber
           } else {
-            gh release create $env:TAG_NAME $asset --title "BBVoxi $env:TAG_NAME" --generate-notes
+            gh release create $env:TAG_NAME dist/BBVoxi.exe dist/BBVoxi-Setup.exe --title "BBVoxi $env:TAG_NAME" --generate-notes
           }
