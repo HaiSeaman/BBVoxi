@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-use crate::asr::AsrClient;
+use crate::asr::{AsrClient, Kind};
 use crate::config::{Config, Provider};
 use crate::history::{self, History};
 use crate::perf::{self, Outcome};
@@ -633,12 +633,18 @@ async fn run_session(
     // 最终结果响应时间：从发结束指令到服务端明确收尾
     let mut final_response: Option<Duration> = None;
 
+    // 已经处理、但还没打到屏幕上的最新文本。连续的中间结果先攒在这里，
+    // 等当前已排队的识别消息全部消化后只同步一次。
+    let mut pending_live: Option<String> = None;
     loop {
         tokio::select! {
+            // 控制指令优先：松开/取消不能被中间结果合并或网络写入拖后。
+            biased;
             cmd = rx.recv() => match cmd {
                 // 松开快捷键 = 结束录音
                 Some(Cmd::Stop) => {
                     log::log("结束录音（松开了快捷键，或从托盘点了停止）");
+                    flush_pending_live(&mut typer, shared, &mut pending_live);
                     break;
                 }
                 None => break,
@@ -654,30 +660,6 @@ async fn run_session(
                 // 这里只提示、不打断正在进行的这次录音
                 Some(Cmd::StartupFailure(msg)) => shared.report(msg),
             },
-            frame = capture.rx.recv() => match frame {
-                Some(f) => {
-                    // 推流必须设超时：网络半死时 send_audio 会永久 await，
-                    // 于是 Cmd::Stop 再也收不到，会话与麦克风一起卡死 ——
-                    // 之后所有热键都失效。超时就按失败收场。
-                    match tokio::time::timeout(Duration::from_secs(5), client.send_audio(&f)).await {
-                        Ok(Ok(())) => sent_samples = sent_samples.saturating_add(f.len() as u64),
-                        Ok(Err(e)) => {
-                            failure = Some(format!("{e:#}"));
-                            link_broken = true;
-                            break;
-                        }
-                        Err(_) => {
-                            failure = Some("发送音频超时（网络不通），已结束本次录音".into());
-                            link_broken = true;
-                            break;
-                        }
-                    }
-                }
-                // 采集线程结束（rx 关闭）：拔出麦克风等错误会让回调置位 stopped，
-                // 采集线程随之退出，这里就会收到 None。具体原因由收尾时的
-                // `capture.error()` 取出来（不再只看这个分支是怎么结束的）。
-                None => break,
-            },
             msg = client.recv() => match msg {
                 Some(m) => {
                     let handled = client.handle(m);
@@ -686,9 +668,8 @@ async fn run_session(
                             first_response = Some(recording_start.elapsed());
                         }
                     }
-                    if let Some((_, text)) = handled {
-                        // 当前窗口是必填参数：typer 自己会核对"主人有没有切走"
-                        sync_live(&mut typer, shared, &text);
+                    if queue_live_update(&mut pending_live, handled, client.state.done) {
+                        flush_pending_live(&mut typer, shared, &mut pending_live);
                     }
                     // 千问 message 模型收到定稿句后可能排了 continue-task；
                     // 上下文更新失败只记日志，不把这次正常识别判成失败。
@@ -713,6 +694,11 @@ async fn run_session(
                     break;
                 }
             },
+            // 已排队的识别消息都处理完了：把攒下的最新版全文打一次。
+            // 这里不需要定时器，也不阻塞——有消息就走上面的分支，没消息才落到这里。
+            _ = std::future::ready(()), if pending_live.is_some() => {
+                flush_pending_live(&mut typer, shared, &mut pending_live);
+            },
             // 正常录音不设时限（None 时这个分支永不就绪）
             _ = async {
                 let deadline = [test_limit, persistent_limit, tencent_limit]
@@ -724,6 +710,7 @@ async fn run_session(
                     None => std::future::pending::<()>().await,
                 }
             } => {
+                flush_pending_live(&mut typer, shared, &mut pending_live);
                 if tencent_limit.is_some_and(|limit| tokio::time::Instant::now() >= limit) {
                     log::log("腾讯 Hy-ASR 单次最长 5 分钟：已到安全时限，自动结束录音并取回结果");
                     shared.notice("腾讯实时识别单次最长 5 分钟，已自动结束本次录音");
@@ -734,6 +721,30 @@ async fn run_session(
                 }
                 break;
             }
+            frame = capture.rx.recv() => match frame {
+                Some(f) => {
+                    // 推流必须设超时：网络半死时 send_audio 会永久 await，
+                    // 于是 Cmd::Stop 再也收不到，会话与麦克风一起卡死 ——
+                    // 之后所有热键都失效。超时就按失败收场。
+                    match tokio::time::timeout(Duration::from_secs(5), client.send_audio(&f)).await {
+                        Ok(Ok(())) => sent_samples = sent_samples.saturating_add(f.len() as u64),
+                        Ok(Err(e)) => {
+                            failure = Some(format!("{e:#}"));
+                            link_broken = true;
+                            break;
+                        }
+                        Err(_) => {
+                            failure = Some("发送音频超时（网络不通），已结束本次录音".into());
+                            link_broken = true;
+                            break;
+                        }
+                    }
+                }
+                // 采集线程结束（rx 关闭）：拔出麦克风等错误会让回调置位 stopped，
+                // 采集线程随之退出，这里就会收到 None。具体原因由收尾时的
+                // `capture.error()` 取出来（不再只看这个分支是怎么结束的）。
+                None => break,
+            },
         }
     }
 
@@ -962,6 +973,8 @@ async fn run_session(
     let deadline = tokio::time::Instant::now() + final_wait(link_broken);
     while !client.state.done {
         tokio::select! {
+            // 收尾等待期间同样：取消优先，已排队的识别消息合并后再打。
+            biased;
             // 收尾期间主人又按了快捷键。麦克风在同一时刻就已经释放了，这次的
             // 按键**已经录不到**，只能在这里丢掉 —— 留着它们会排进队列，
             // 等本次会话结束后启动一个录到 0 音频的"幽灵会话"，报一句
@@ -996,10 +1009,8 @@ async fn run_session(
                             first_response = Some(recording_start.elapsed());
                         }
                     }
-                    if let Some((_, text)) = handled {
-                        // 松手后等最终结果的这段时间，主人同样可能切走窗口，
-                        // 所以这里也要过一遍：漏掉它，迟到的结果就会打进别的程序。
-                        sync_live(&mut typer, shared, &text);
+                    if queue_live_update(&mut pending_live, handled, client.state.done) {
+                        flush_pending_live(&mut typer, shared, &mut pending_live);
                     }
                     if let Err(e) = client.flush_outgoing().await {
                         log::log(format!("发送千问上下文更新失败（不影响最终结果）：{e:#}"));
@@ -1032,6 +1043,9 @@ async fn run_session(
                     ));
                     break;
                 }
+            },
+            _ = std::future::ready(()), if pending_live.is_some() => {
+                flush_pending_live(&mut typer, shared, &mut pending_live);
             },
         }
     }
@@ -1735,6 +1749,34 @@ fn sync_live(typer: &mut typer::LiveTyper, shared: &Shared, text: &str) {
     }
 }
 
+/// 把一条识别结果并入待上屏文本。返回 true 表示必须立刻交付：
+/// 终稿或会话结束（包括只收到 Finished/Error 的情况）。中间结果先攒着，
+/// 由调用方在已排队的消息都处理完后再同步一次。
+fn queue_live_update(
+    pending_live: &mut Option<String>,
+    handled: Option<(Kind, String)>,
+    done: bool,
+) -> bool {
+    if let Some((kind, text)) = handled {
+        *pending_live = Some(text);
+        if kind == Kind::Final {
+            return true;
+        }
+    }
+    done && pending_live.is_some()
+}
+
+/// 把攒下的最新文本真正同步到屏幕；没有待同步内容时什么也不做。
+fn flush_pending_live(
+    typer: &mut typer::LiveTyper,
+    shared: &Shared,
+    pending_live: &mut Option<String>,
+) {
+    if let Some(text) = pending_live.take() {
+        sync_live(typer, shared, &text);
+    }
+}
+
 /// 当前前台窗口
 #[cfg(windows)]
 fn foreground_window() -> Option<isize> {
@@ -1812,6 +1854,180 @@ async fn ensure_target_focus(shared: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::asr::{Parsed, Transcript};
+
+    /// 连续中间结果只改待上屏文本、不触发同步；终稿才要求立刻交付。
+    #[test]
+    fn queued_partials_coalesce_and_final_is_not_lost() {
+        let mut pending = None;
+        assert!(!queue_live_update(
+            &mut pending,
+            Some((Kind::Partial, "今天".into())),
+            false
+        ));
+        assert!(!queue_live_update(
+            &mut pending,
+            Some((Kind::Partial, "今天天气".into())),
+            false
+        ));
+        assert_eq!(pending.as_deref(), Some("今天天气"));
+
+        assert!(queue_live_update(
+            &mut pending,
+            Some((Kind::Final, "今天天气不错。".into())),
+            false
+        ));
+        assert_eq!(pending.as_deref(), Some("今天天气不错。"));
+    }
+
+    /// Error / Finished 仍由 Transcript 完整吸收并置 done；已有待上屏文本会被要求交付，
+    /// 中文、Emoji、生僻字原样保留。
+    #[test]
+    fn error_and_finished_are_not_swallowed_by_live_coalescing() {
+        let mut transcript = Transcript::default();
+        let mut pending = None;
+        let first = transcript.absorb(Parsed::Text {
+            kind: Kind::Partial,
+            text: "中文😀𠮷".into(),
+            finished: false,
+            id: Some(1),
+        });
+        assert!(!queue_live_update(&mut pending, first, transcript.done));
+        let second = transcript.absorb(Parsed::Text {
+            kind: Kind::Partial,
+            text: "中文😀𠮷天气".into(),
+            finished: false,
+            id: Some(1),
+        });
+        assert!(!queue_live_update(&mut pending, second, transcript.done));
+        assert_eq!(pending.as_deref(), Some("中文😀𠮷天气"));
+
+        // Error：不产生文本，但必须结束并留下错误原因，不能被合并逻辑吞掉
+        assert!(transcript.absorb(Parsed::Error("服务端断开".into())).is_none());
+        assert!(transcript.done);
+        assert_eq!(transcript.last_error.as_deref(), Some("服务端断开"));
+        assert!(queue_live_update(&mut pending, None, transcript.done));
+        assert_eq!(pending.as_deref(), Some("中文😀𠮷天气"));
+
+        // Finished：没有正文也要结束，并交付已经攒下的文字
+        let mut transcript = Transcript::default();
+        let mut pending = None;
+        let partial = transcript.absorb(Parsed::Text {
+            kind: Kind::Partial,
+            text: "𠮷😀中文".into(),
+            finished: false,
+            id: Some(1),
+        });
+        assert!(!queue_live_update(&mut pending, partial, transcript.done));
+        assert!(transcript.absorb(Parsed::Finished).is_none());
+        assert!(transcript.done);
+        assert!(queue_live_update(&mut pending, None, transcript.done));
+        assert_eq!(pending.as_deref(), Some("𠮷😀中文"));
+    }
+
+    /// 合并只减少同步次数，不改变句子顺序和最终全文（含中文、Emoji、生僻字）。
+    #[test]
+    fn sentence_order_and_final_text_unchanged_by_coalescing() {
+        fn sample() -> Vec<Parsed> {
+            vec![
+                Parsed::Text {
+                    kind: Kind::Partial,
+                    text: "𠮷".into(),
+                    finished: false,
+                    id: Some(2),
+                },
+                Parsed::Text {
+                    kind: Kind::Partial,
+                    text: "你好😀".into(),
+                    finished: false,
+                    id: Some(1),
+                },
+                Parsed::Text {
+                    kind: Kind::Final,
+                    text: "𠮷野家".into(),
+                    finished: false,
+                    id: Some(2),
+                },
+                Parsed::Text {
+                    kind: Kind::Final,
+                    text: "你好😀。".into(),
+                    finished: false,
+                    id: Some(1),
+                },
+                Parsed::Text {
+                    kind: Kind::Final,
+                    text: "结尾，𠮷。".into(),
+                    finished: false,
+                    id: Some(3),
+                },
+                Parsed::Finished,
+            ]
+        }
+
+        // 逐条立即同步（原行为）
+        let mut seq_transcript = Transcript::default();
+        let mut seq_updates = Vec::new();
+        for parsed in sample() {
+            if let Some((_, text)) = seq_transcript.absorb(parsed) {
+                seq_updates.push(text);
+            }
+        }
+
+        // 合并已排队消息：中间结果只留最新，终稿/结束时才同步
+        let mut coalesced = Transcript::default();
+        let mut pending = None;
+        let mut coalesced_updates = Vec::new();
+        for parsed in sample() {
+            let handled = coalesced.absorb(parsed);
+            if queue_live_update(&mut pending, handled, coalesced.done) {
+                coalesced_updates.push(pending.take().expect("要求同步时一定有文本"));
+            }
+        }
+        if let Some(text) = pending.take() {
+            coalesced_updates.push(text);
+        }
+
+        assert_eq!(
+            coalesced.display_text(),
+            seq_transcript.display_text(),
+            "句子顺序与最终全文必须完全一致"
+        );
+        assert_eq!(
+            coalesced_updates.last(),
+            seq_updates.last(),
+            "最后一次上屏的文字必须完全相同"
+        );
+        assert_eq!(
+            coalesced_updates.last().map(String::as_str),
+            Some(coalesced.display_text().as_str())
+        );
+        assert!(
+            coalesced_updates.len() < seq_updates.len(),
+            "多个中间结果应合并成更少的同步次数"
+        );
+        let final_text = coalesced.display_text();
+        for piece in ["你好😀。", "𠮷野家", "结尾，𠮷。"] {
+            assert!(final_text.contains(piece), "最终结果缺少「{piece}」：{final_text}");
+        }
+    }
+
+    /// 没有中间消息时：终稿照旧立刻要求同步；没有文本的普通消息不触发同步。
+    #[test]
+    fn no_intermediate_messages_keeps_original_behavior() {
+        let mut pending = None;
+        assert!(!queue_live_update(&mut pending, None, false));
+        assert!(pending.is_none());
+
+        let mut transcript = Transcript::default();
+        let handled = transcript.absorb(Parsed::Text {
+            kind: Kind::Final,
+            text: "直接定稿".into(),
+            finished: true,
+            id: Some(1),
+        });
+        assert!(queue_live_update(&mut pending, handled, transcript.done));
+        assert_eq!(pending.as_deref(), Some("直接定稿"));
+    }
 
     /// 结果改走剪贴板时必须**只提示、不弹窗**，而且提示要落在 `notice` 而不是 `error`。
     ///
