@@ -636,7 +636,11 @@ async fn run_session(
 
     // 设置里选的那台麦克风（空 = 跟随系统默认设备）；选的那台不在时，
     // `audio` 会回退系统默认并留下日志，不会让这次录音直接失败。
-    let mut capture = match audio::start(&cfg.options.mic_device, shared.level_arc()) {
+    // 帧长按服务商选择：豆包用 50ms 帧缩短实时传输等待，千问/腾讯保持 100ms。
+    let frame_samples = capture_frame_samples(cfg.provider);
+    let frame_pace = audio::frame_duration(frame_samples);
+    let mut capture = match audio::start(&cfg.options.mic_device, shared.level_arc(), frame_samples)
+    {
         Ok(c) => c,
         Err(e) => {
             let detail = format!("{e:#}");
@@ -880,7 +884,7 @@ async fn run_session(
 
     // 收尾：先把麦克风停掉，再收干残留音频，最后发结束指令。
     //
-    // 为什么必须先停麦克风：不停的话采集线程还在以每 100ms 一帧的速度供货，
+    // 为什么必须先停麦克风：不停的话采集线程还在以每帧 100ms（豆包 50ms）的节奏供货，
     // 下面「收干」的 try_recv 就永远有新帧可读 —— 收干会变成「边录边发」，
     // 会话迟迟收不了尾（原实现是在 drain 之后才 drop(capture)，正是这个毛病）。
     //
@@ -949,8 +953,8 @@ async fn run_session(
 
     // 收干残留音频：把通道里已经录到的帧全部发出去，不再用旧版「最多 20 帧」的硬上限
     // （连接慢时主人说完就松手，录下的后段话超过 2 秒就会被那段上限直接丢掉）。
-    // 补发按 100ms 一帧的采集节奏发送（和实时录音速率一致），既符合各家服务
-    // 「不要超实时率灌音频」的要求，也不会让积压的语音在松手后被截掉。
+    // 补发按当前采集帧节奏（豆包 50ms / 千问腾讯 100ms）发送（和实时录音速率一致），
+    // 既符合各家服务「不要超实时率灌音频」的要求，也不会让积压的语音在松手后被截掉。
     // 整段仍有 DRAIN_BUDGET 总预算兜底，并且每发一帧前后都能及时响应 Esc 取消。
     //
     // 链路已经坏掉或服务端已经明确结束时整段跳过：再往服务端灌只会白等一个超时，
@@ -1033,10 +1037,10 @@ async fn run_session(
             if cancelled || send_failed || channel_closed {
                 break;
             }
-            // 后面还有已经录下的音频：按采集节奏补发，避免一次性把几十秒音频灌给服务端
-            // 触发“发送过快”错误。等待期间最多 100ms 就会在下一轮检查一次取消指令。
+            // 后面还有已经录下的音频：按采集帧节奏补发，避免一次性把几十秒音频灌给服务端
+            // 触发“发送过快”错误。等待期间最多一帧（豆包 50ms / 其他 100ms）就检查一次取消指令。
             if !capture.rx.is_empty() {
-                tokio::time::sleep(DRAIN_FRAME_PACE).await;
+                tokio::time::sleep(frame_pace).await;
             }
         }
         // 收尾最后一刻又排进 Esc 也不能吞掉。
@@ -1552,11 +1556,18 @@ const BROKEN_LINK_FINAL_WAIT: Duration = Duration::from_secs(2);
 
 /// 收尾"收干残留音频"那一步的**总时间预算**（见 `run_session` 里那段循环）。
 ///
-/// 采集队列最多 160 帧（16 秒），按 100ms 一帧的实时节奏补发最多约 16 秒；
-/// 留出余量给网络抖动与收尾处理，超过预算仍会把剩余帧数如实报为失败，绝不静默丢字。
+/// 采集队列固定约 16 秒容量（100ms 帧 160 帧 / 豆包 50ms 帧 320 帧），按实时节奏补发
+/// 最多约 16 秒；留出余量给网络抖动与收尾处理，超过预算仍会把剩余帧数如实报为失败，
+/// 绝不静默丢字。
 const DRAIN_BUDGET: Duration = Duration::from_secs(20);
-/// 残留音频补发节奏：与采集层 100ms 一帧保持一致。
-const DRAIN_FRAME_PACE: Duration = Duration::from_millis(100);
+
+/// 会话采集帧长：豆包走官方建议的 50ms 分包以缩短实时传输等待；千问/腾讯保持 100ms 不变。
+fn capture_frame_samples(provider: Provider) -> usize {
+    match provider {
+        Provider::Doubao => audio::DOUBAO_FRAME_SAMPLES,
+        Provider::Qwen | Provider::Tencent => audio::FRAME_SAMPLES,
+    }
+}
 
 /// 收尾等最终结果要等多久。
 ///
@@ -3318,5 +3329,26 @@ mod tests {
         wait_for_history_matches(&hist_path, &final_memory);
         drop(shared);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 豆包使用 50ms 采集帧（800 采样），千问/混元保持 100ms（1600 采样）；
+    /// 收尾补发节奏按对应帧长计算，不能把 100ms 节奏套给 50ms 帧。
+    #[test]
+    fn doubao_uses_50ms_capture_frames_others_keep_100ms() {
+        assert_eq!(capture_frame_samples(Provider::Doubao), 800);
+        assert_eq!(capture_frame_samples(Provider::Qwen), 1600);
+        assert_eq!(capture_frame_samples(Provider::Tencent), 1600);
+        assert_eq!(
+            audio::frame_duration(capture_frame_samples(Provider::Doubao)),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            audio::frame_duration(capture_frame_samples(Provider::Qwen)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            audio::frame_duration(capture_frame_samples(Provider::Tencent)),
+            Duration::from_millis(100)
+        );
     }
 }

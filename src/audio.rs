@@ -1,4 +1,4 @@
-//! 麦克风采集：设备原生格式 → 单声道 f32 → 盒式滤波重采样到 16kHz → 100ms 帧。
+//! 麦克风采集：设备原生格式 → 单声道 f32 → 盒式滤波重采样到 16kHz → 默认 100ms 帧（豆包 50ms）。
 //! 独立线程持有 cpal Stream（Stream 不是 Send，不能跨线程搬），帧通过 channel 送给会话任务。
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -11,8 +11,19 @@ use std::time::Duration;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 
 pub const TARGET_RATE: u32 = 16_000;
-/// 100ms 一帧（三家服务商都建议 100~200ms）
+/// 默认采集帧：100ms 一帧（千问 / 腾讯沿用；豆包官方建议 20~100ms 一包，另用 50ms 帧）。
 pub const FRAME_SAMPLES: usize = (TARGET_RATE as usize) / 10;
+/// 豆包实时识别专用采集帧：50ms 一帧（16k × 0.05s = 800 采样），
+/// 在官方建议的 20~100ms 分包区间内，缩短说话过程中的首包等待。
+pub const DOUBAO_FRAME_SAMPLES: usize = (TARGET_RATE as usize) / 20;
+
+/// 一帧 PCM 对应的播放/发送节奏（按 16kHz 换算），供收尾补发残留音频按帧长限速。
+pub fn frame_duration(frame_samples: usize) -> Duration {
+    if frame_samples == 0 {
+        return Duration::ZERO;
+    }
+    Duration::from_nanos((frame_samples as u64).saturating_mul(1_000_000_000) / TARGET_RATE as u64)
+}
 
 /// 下拉栏里的一台麦克风：`id` 存进配置、`label` 给人看。
 ///
@@ -406,13 +417,27 @@ impl Drop for Capture {
 /// 之后所有热键（包括松开结束）都失效，只能重启程序。
 const DEVICE_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 采集队列容量：每帧 100 毫秒。握手最坏要等设备就绪 5 秒 + 建连 5 秒 + 会话确认 5 秒，
-/// 160 帧 = 16 秒，足够把这段等待期间的语音全留下来慢慢补发，不会中途丢帧。
+/// 采集队列按 100ms 帧折算的容量：握手最坏要等设备就绪 5 秒 + 建连 5 秒 + 会话确认 5 秒，
+/// 160 帧 × 100ms = 16 秒，足够把这段等待期间的语音全留下来慢慢补发，不会中途丢帧。
 const CAPTURE_QUEUE_FRAMES: usize = 160;
+/// 队列按样本数固定 16 秒容量，帧长变化时帧数自动换算：
+/// 100ms 帧 → 160 帧；豆包 50ms 帧 → 320 帧，缓冲时长与内存占用保持一致。
+const CAPTURE_QUEUE_SAMPLES: usize = CAPTURE_QUEUE_FRAMES * FRAME_SAMPLES;
 
-/// 开始采集。`wanted` 是设置里选中的麦克风编号（空串 = 跟随系统默认设备）。
-pub fn start(wanted: &str, level: Arc<AtomicU32>) -> Result<Capture> {
-    let (tx, rx) = channel::<Vec<i16>>(CAPTURE_QUEUE_FRAMES);
+fn queue_capacity_frames(frame_samples: usize) -> usize {
+    if frame_samples == 0 {
+        return 0;
+    }
+    CAPTURE_QUEUE_SAMPLES.div_ceil(frame_samples).max(1)
+}
+
+/// 按指定帧长开始采集。`wanted` 是设置里选中的麦克风编号（空串 = 跟随系统默认设备）；
+/// 默认传 `FRAME_SAMPLES`（100ms），豆包传 `DOUBAO_FRAME_SAMPLES`（50ms）。
+pub fn start(wanted: &str, level: Arc<AtomicU32>, frame_samples: usize) -> Result<Capture> {
+    if frame_samples == 0 {
+        bail!("音频帧长度不能为 0");
+    }
+    let (tx, rx) = channel::<Vec<i16>>(queue_capacity_frames(frame_samples));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<MicInfo, String>>();
 
     // stopped / error / tail_flushed 在这里创建、由采集线程和 Capture 共享：
@@ -446,7 +471,7 @@ pub fn start(wanted: &str, level: Arc<AtomicU32>) -> Result<Capture> {
             // 出错回调只把原因放进共享槽（回调里不写日志），由这里轮询时写进日志
             let err_slot = handles.error.clone();
             let mut err_logged = false;
-            let (stream, info) = match build_stream(handles, &wanted) {
+            let (stream, info) = match build_stream(handles, &wanted, frame_samples) {
                 Ok(s) => s,
                 Err(e) => {
                     // `{e:#}` 而不是 `{e}`：anyhow 的 Display 只给最外层那句话
@@ -583,7 +608,11 @@ pub fn level_phrase(percent: u8) -> &'static str {
     }
 }
 
-fn build_stream(handles: CaptureHandles, wanted: &str) -> Result<(cpal::Stream, MicInfo)> {
+fn build_stream(
+    handles: CaptureHandles,
+    wanted: &str,
+    frame_samples: usize,
+) -> Result<(cpal::Stream, MicInfo)> {
     let host = cpal::default_host();
     let device = pick_input_device(&host, wanted)?;
     let label = device_label(&device);
@@ -621,18 +650,114 @@ fn build_stream(handles: CaptureHandles, wanted: &str) -> Result<(cpal::Stream, 
         }
     };
     let stream = match format {
-        SampleFormat::F32 => build::<f32>(&device, &config, in_rate, channels, handles, on_err)?,
-        SampleFormat::F64 => build::<f64>(&device, &config, in_rate, channels, handles, on_err)?,
-        SampleFormat::I8 => build::<i8>(&device, &config, in_rate, channels, handles, on_err)?,
-        SampleFormat::I16 => build::<i16>(&device, &config, in_rate, channels, handles, on_err)?,
-        SampleFormat::I24 => build::<I24>(&device, &config, in_rate, channels, handles, on_err)?,
-        SampleFormat::I32 => build::<i32>(&device, &config, in_rate, channels, handles, on_err)?,
-        SampleFormat::I64 => build::<i64>(&device, &config, in_rate, channels, handles, on_err)?,
-        SampleFormat::U8 => build::<u8>(&device, &config, in_rate, channels, handles, on_err)?,
-        SampleFormat::U16 => build::<u16>(&device, &config, in_rate, channels, handles, on_err)?,
-        SampleFormat::U24 => build::<U24>(&device, &config, in_rate, channels, handles, on_err)?,
-        SampleFormat::U32 => build::<u32>(&device, &config, in_rate, channels, handles, on_err)?,
-        SampleFormat::U64 => build::<u64>(&device, &config, in_rate, channels, handles, on_err)?,
+        SampleFormat::F32 => build::<f32>(
+            &device,
+            &config,
+            in_rate,
+            channels,
+            handles,
+            on_err,
+            frame_samples,
+        )?,
+        SampleFormat::F64 => build::<f64>(
+            &device,
+            &config,
+            in_rate,
+            channels,
+            handles,
+            on_err,
+            frame_samples,
+        )?,
+        SampleFormat::I8 => build::<i8>(
+            &device,
+            &config,
+            in_rate,
+            channels,
+            handles,
+            on_err,
+            frame_samples,
+        )?,
+        SampleFormat::I16 => build::<i16>(
+            &device,
+            &config,
+            in_rate,
+            channels,
+            handles,
+            on_err,
+            frame_samples,
+        )?,
+        SampleFormat::I24 => build::<I24>(
+            &device,
+            &config,
+            in_rate,
+            channels,
+            handles,
+            on_err,
+            frame_samples,
+        )?,
+        SampleFormat::I32 => build::<i32>(
+            &device,
+            &config,
+            in_rate,
+            channels,
+            handles,
+            on_err,
+            frame_samples,
+        )?,
+        SampleFormat::I64 => build::<i64>(
+            &device,
+            &config,
+            in_rate,
+            channels,
+            handles,
+            on_err,
+            frame_samples,
+        )?,
+        SampleFormat::U8 => build::<u8>(
+            &device,
+            &config,
+            in_rate,
+            channels,
+            handles,
+            on_err,
+            frame_samples,
+        )?,
+        SampleFormat::U16 => build::<u16>(
+            &device,
+            &config,
+            in_rate,
+            channels,
+            handles,
+            on_err,
+            frame_samples,
+        )?,
+        SampleFormat::U24 => build::<U24>(
+            &device,
+            &config,
+            in_rate,
+            channels,
+            handles,
+            on_err,
+            frame_samples,
+        )?,
+        SampleFormat::U32 => build::<u32>(
+            &device,
+            &config,
+            in_rate,
+            channels,
+            handles,
+            on_err,
+            frame_samples,
+        )?,
+        SampleFormat::U64 => build::<u64>(
+            &device,
+            &config,
+            in_rate,
+            channels,
+            handles,
+            on_err,
+            frame_samples,
+        )?,
         other => bail!("不支持的麦克风采样格式：{other:?}"),
     };
     stream.play().context("启动麦克风采集失败")?;
@@ -694,13 +819,15 @@ fn build<T>(
     channels: usize,
     handles: CaptureHandles,
     on_err: impl FnMut(cpal::StreamError) + Send + 'static,
+    frame_samples: usize,
 ) -> Result<cpal::Stream>
 where
     T: cpal::SizedSample + ToF32 + Send + 'static,
 {
     let mut feed = Feed {
         resampler: Resampler::new(in_rate, TARGET_RATE),
-        frame: Vec::with_capacity(FRAME_SAMPLES),
+        frame: Vec::with_capacity(frame_samples),
+        frame_samples,
         tx: handles.tx,
         stopped: handles.stopped,
         tail_flushed: handles.tail_flushed,
@@ -726,6 +853,8 @@ where
 struct Feed {
     resampler: Resampler,
     frame: Vec<i16>,
+    /// 每帧目标采样数（100ms=1600，豆包 50ms=800）
+    frame_samples: usize,
     tx: Sender<Vec<i16>>,
     stopped: Arc<AtomicBool>,
     /// 残留尾帧补发完的标志（会话收尾时等它，见 `Capture::tail_flushed`）
@@ -813,9 +942,9 @@ impl Feed {
             self.resampler.push(mono);
             while let Some(sample) = self.resampler.pop() {
                 self.frame.push(sample);
-                if self.frame.len() >= FRAME_SAMPLES {
+                if self.frame.len() >= self.frame_samples {
                     let full =
-                        std::mem::replace(&mut self.frame, Vec::with_capacity(FRAME_SAMPLES));
+                        std::mem::replace(&mut self.frame, Vec::with_capacity(self.frame_samples));
                     use tokio::sync::mpsc::error::TrySendError;
                     match self.tx.try_send(full) {
                         Ok(()) => {}
@@ -844,7 +973,8 @@ impl Feed {
 
     /// 停止后把不足一帧的残留样本、以及重采样器里还压着的样本一起补发出去。
     /// 不补的话它们会随 `drop(stream)` 一起丢掉 —— 每次录音的尾巴会固定少最多
-    /// 100ms 语音。不补零：ASR 接受任意长度的 PCM，真实的短帧比"后面接一段假静音"更准。
+    /// 一帧语音（默认 100ms，豆包 50ms）。不补零：ASR 接受任意长度的 PCM，
+    /// 真实的短帧比"后面接一段假静音"更准。
     fn flush_tail_if_stopped(&mut self) {
         if !self.stopped.load(Ordering::Relaxed) || self.flushed {
             return;
@@ -1330,6 +1460,116 @@ mod tests {
     #[test]
     fn frame_size_is_100ms() {
         assert_eq!(FRAME_SAMPLES, 1600);
+        assert_eq!(frame_duration(FRAME_SAMPLES), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn doubao_frame_size_is_50ms_and_queue_keeps_16s() {
+        assert_eq!(DOUBAO_FRAME_SAMPLES, 800);
+        assert_eq!(
+            frame_duration(DOUBAO_FRAME_SAMPLES),
+            Duration::from_millis(50)
+        );
+        assert_eq!(queue_capacity_frames(FRAME_SAMPLES), 160);
+        assert_eq!(queue_capacity_frames(DOUBAO_FRAME_SAMPLES), 320);
+        assert_eq!(queue_capacity_frames(0), 0);
+        assert_eq!(frame_duration(0), Duration::ZERO);
+        assert!(
+            start("", Arc::new(AtomicU32::new(0)), 0).is_err(),
+            "0 长度帧必须直接拒绝，不能启动采集"
+        );
+    }
+
+    /// 取消/收尾调用 `Capture::stop` 必须置位停止标志并清空实时音量（纯内存，不碰麦克风）。
+    #[test]
+    fn capture_stop_marks_stopped_and_clears_level() {
+        let (_tx, rx) = channel::<Vec<i16>>(1);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let level = Arc::new(AtomicU32::new(0.5f32.to_bits()));
+        let capture = Capture {
+            rx,
+            info: MicInfo::default(),
+            error: Arc::new(Mutex::new(None)),
+            stopped: stopped.clone(),
+            tail_flushed: Arc::new(AtomicBool::new(false)),
+            level: level.clone(),
+        };
+        capture.stop();
+        assert!(stopped.load(Ordering::SeqCst), "stop 必须通知采集线程退出");
+        assert_eq!(level.load(Ordering::SeqCst), 0, "stop 必须清空实时音量");
+        drop(capture);
+        assert!(stopped.load(Ordering::SeqCst));
+    }
+
+    /// 50ms 帧：每 800 个 16kHz 样本出一帧（16k→16k 降采样器有 1 样本延迟，
+    /// 所以首帧需要 801 个输入样本），两段音频按顺序拆成两帧，不会合并或乱序。
+    #[test]
+    fn doubao_50ms_frames_are_emitted_in_order() {
+        let (tx, mut rx) = channel::<Vec<i16>>(4);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let mut feed = Feed {
+            resampler: Resampler::new(TARGET_RATE, TARGET_RATE),
+            frame: Vec::new(),
+            frame_samples: DOUBAO_FRAME_SAMPLES,
+            tx,
+            stopped: stopped.clone(),
+            tail_flushed: Arc::new(AtomicBool::new(false)),
+            frame_dropped: Arc::new(AtomicBool::new(false)),
+            tail_lost: Arc::new(AtomicBool::new(false)),
+            channels: 1,
+            sum: 0.0,
+            counted: 0,
+            dropped: false,
+            flushed: false,
+            meter: LevelMeter::new(800, Arc::new(AtomicU32::new(0))),
+        };
+        feed.push(&[0.25f32; DOUBAO_FRAME_SAMPLES + 1]);
+        let frame1 = rx.try_recv().expect("应生成第一帧 50ms");
+        assert_eq!(frame1.len(), DOUBAO_FRAME_SAMPLES);
+        assert!(frame1.iter().all(|v| *v > 8000), "首帧应全部是正半幅样本");
+        feed.push(&[-0.5f32; DOUBAO_FRAME_SAMPLES]);
+        let frame2 = rx.try_recv().expect("应生成第二帧 50ms");
+        assert_eq!(frame2.len(), DOUBAO_FRAME_SAMPLES);
+        assert!(
+            frame2[0] > 8000,
+            "降采样器 1 样本延迟：次帧首样本仍是上一段的正半幅尾巴"
+        );
+        assert!(
+            frame2[1..].iter().all(|v| *v < -16000),
+            "次帧其余样本应全部是负半幅，顺序不能错乱"
+        );
+        assert!(rx.try_recv().is_err(), "两帧后不应有多余数据");
+    }
+
+    /// 豆包 50ms 帧下停止录音：不足 50ms 的尾帧也必须完整补发并标记 tail_flushed。
+    #[test]
+    fn doubao_50ms_tail_is_flushed_on_stop() {
+        let (tx, mut rx) = channel::<Vec<i16>>(10);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let tail_flushed = Arc::new(AtomicBool::new(false));
+        let mut feed = Feed {
+            resampler: Resampler::new(TARGET_RATE, TARGET_RATE),
+            frame: Vec::new(),
+            frame_samples: DOUBAO_FRAME_SAMPLES,
+            tx,
+            stopped: stopped.clone(),
+            tail_flushed: tail_flushed.clone(),
+            frame_dropped: Arc::new(AtomicBool::new(false)),
+            tail_lost: Arc::new(AtomicBool::new(false)),
+            channels: 1,
+            sum: 0.0,
+            counted: 0,
+            dropped: false,
+            flushed: false,
+            meter: LevelMeter::new(800, Arc::new(AtomicU32::new(0))),
+        };
+        feed.push(&[0.1f32; 300]);
+        assert!(rx.try_recv().is_err(), "不足 50ms 不应提前发帧");
+        stopped.store(true, Ordering::Relaxed);
+        feed.push(&[0.1f32; 100]);
+        let tail = rx.try_recv().expect("停止后应补发不足 50ms 的尾帧");
+        assert_eq!(tail.len(), 400);
+        assert!(tail_flushed.load(Ordering::Relaxed));
     }
 
     /// 回归（低于 16kHz 的麦克风不会被升采样）：
@@ -1382,6 +1622,7 @@ mod tests {
         let mut feed = Feed {
             resampler: Resampler::new(TARGET_RATE, TARGET_RATE),
             frame: Vec::new(),
+            frame_samples: FRAME_SAMPLES,
             tx,
             stopped: stopped.clone(),
             tail_flushed: tail_flushed.clone(),
@@ -1437,6 +1678,7 @@ mod tests {
         let mut feed = Feed {
             resampler: Resampler::new(TARGET_RATE, TARGET_RATE),
             frame: Vec::new(),
+            frame_samples: FRAME_SAMPLES,
             tx,
             stopped: stopped.clone(),
             tail_flushed: Arc::new(AtomicBool::new(false)),
@@ -1475,6 +1717,7 @@ mod tests {
         let mut feed = Feed {
             resampler: Resampler::new(TARGET_RATE, TARGET_RATE),
             frame: Vec::new(),
+            frame_samples: FRAME_SAMPLES,
             tx,
             stopped: stopped.clone(),
             tail_flushed: tail_flushed.clone(),
@@ -1507,6 +1750,7 @@ mod tests {
         let mut feed = Feed {
             resampler: Resampler::new(TARGET_RATE, TARGET_RATE),
             frame: Vec::new(),
+            frame_samples: FRAME_SAMPLES,
             tx,
             stopped: stopped.clone(),
             tail_flushed: Arc::new(AtomicBool::new(false)),
@@ -1588,7 +1832,8 @@ mod tests {
 
     /// 开一次麦克风、录约 0.6 秒，返回收到的帧数（真机验证用）
     fn capture_for_a_moment(wanted: &str) -> usize {
-        let mut capture = start(wanted, Arc::new(AtomicU32::new(0))).expect("打开麦克风");
+        let mut capture =
+            start(wanted, Arc::new(AtomicU32::new(0)), FRAME_SAMPLES).expect("打开麦克风");
         let deadline = std::time::Instant::now() + Duration::from_millis(600);
         let mut frames = 0;
         while std::time::Instant::now() < deadline {

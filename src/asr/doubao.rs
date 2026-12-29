@@ -66,18 +66,20 @@ impl Doubao {
         )])
     }
 
-    /// 每来一帧音频就发一条追加事件：官方推荐 20～100 毫秒一包，项目采集层正好是 100 毫秒一帧，
+    /// 每来一帧音频就发一条追加事件：官方推荐 20～100 毫秒一包，会话层给豆包传 50 毫秒一帧，
     /// 按实时节奏到达，所以不需要旧版那种「先压一帧再发」的缓冲。
     pub fn audio_messages(&mut self, pcm: &[i16]) -> Vec<Message> {
         if pcm.is_empty() {
             return Vec::new();
         }
-        let event = json!({
-            "type": EVENT_APPEND,
-            "event_id": new_event_id(),
-            "audio": base64::engine::general_purpose::STANDARD.encode(pcm_bytes(pcm)),
-        });
-        vec![Message::text(event.to_string())]
+        let audio = base64::engine::general_purpose::STANDARD.encode(pcm_bytes(pcm));
+        // type / event_id / base64 都是不含引号、反斜杠或控制字符的安全 ASCII 串，
+        // 直接拼 JSON 文本可省掉 serde_json::Value 树与二次序列化复制。
+        let event = format!(
+            r#"{{"type":"{EVENT_APPEND}","event_id":"{}","audio":"{audio}"}}"#,
+            new_event_id()
+        );
+        vec![Message::text(event)]
     }
 
     /// 松手后的结束指令：只发 session.close，然后继续等 session.closed。
@@ -584,6 +586,29 @@ mod tests {
                 .unwrap(),
             vec![3, 0]
         );
+    }
+
+    /// 豆包 50ms 帧：800 个 i16 采样（1600 字节 PCM）打包为 1 条 append，Base64 解码一致。
+    #[test]
+    fn doubao_50ms_frame_is_one_append_event_with_exact_pcm_bytes() {
+        let mut d = Doubao::new(&cfg(), &Options::default());
+        let pcm = vec![0x1234i16; crate::audio::DOUBAO_FRAME_SAMPLES];
+        let messages = d.audio_messages(&pcm);
+        assert_eq!(messages.len(), 1, "一帧 50ms 对应一条追加事件");
+        let Message::Text(text) = &messages[0] else {
+            panic!("必须是 JSON 文本帧");
+        };
+        let v: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(v["type"], "input_audio_buffer.append");
+        assert!(v["event_id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("evt_")));
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(v["audio"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(decoded.len(), crate::audio::DOUBAO_FRAME_SAMPLES * 2);
+        assert_eq!(&decoded[..2], &0x1234i16.to_le_bytes());
+        assert_eq!(&decoded[decoded.len() - 2..], &0x1234i16.to_le_bytes());
     }
 
     #[test]
