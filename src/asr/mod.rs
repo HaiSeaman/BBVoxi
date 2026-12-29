@@ -9,15 +9,20 @@ use anyhow::{bail, Context, Result};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
+#[cfg(test)]
+use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{
+    connect_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream,
+};
 
 use crate::config::{Config, Provider};
 
@@ -49,6 +54,28 @@ fn ensure_crypto_provider() {
         let _ = rustls::crypto::ring::default_provider().install_default();
         crate::log::log("TLS 加密后端已就绪（ring）");
     });
+}
+
+/// 进程级复用的 TLS 客户端配置。
+///
+/// 以前每次 `connect_async` 都会重新构建 RootCertStore 与 ClientConfig；复用同一份配置
+/// 既省掉每次建连的重复初始化，也让 rustls 默认的内存会话票据缓存（最多 256 项）在连续
+/// 语音会话之间生效，从而有机会复用 TLS 会话、减少握手开销。
+/// 这里只复用客户端配置/票据缓存，不复用 TCP、TLS 或 WebSocket 连接本身。
+fn shared_tls_client_config() -> Arc<rustls::ClientConfig> {
+    ensure_crypto_provider();
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            Arc::new(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            )
+        })
+        .clone()
 }
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -237,10 +264,16 @@ impl WsConn {
                 .insert(name, HeaderValue::from_str(&value).context("非法请求头值")?);
         }
 
-        let (ws, _resp) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(request))
-            .await
-            .context("连接 ASR 服务超时（5 秒）")?
-            .context("连接 ASR 服务失败（请检查网络、API Key 与接口地址）")?;
+        // 复用同一份 TLS 配置；disable_nagle=true 让启动指令、音频帧与控制帧及时发出，
+        // 避免 Nagle 把小包合并后再等待 ACK 造成额外延迟。
+        let connector = Some(Connector::Rustls(shared_tls_client_config()));
+        let (ws, _resp) = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            connect_async_tls_with_config(request, None, true, connector),
+        )
+        .await
+        .context("连接 ASR 服务超时（5 秒）")?
+        .context("连接 ASR 服务失败（请检查网络、API Key 与接口地址）")?;
 
         let (sink, stream) = ws.split();
         // 有界通道：服务端帧不能无上限地堆进内存（见 MSG_CHANNEL_CAPACITY）
@@ -254,20 +287,24 @@ impl WsConn {
             backend: build_backend(cfg, recent_newest_first),
             pending_close: None,
         };
+        conn.handshake().await?;
+        Ok(conn)
+    }
 
-        for msg in conn.backend.start_messages()? {
-            conn.send(msg, "发送启动指令").await?;
+    /// 发送启动指令并等待服务端就绪。
+    /// 千问要等 task-started；豆包新版要等 session.created；腾讯要等 code=0 确认。
+    async fn handshake(&mut self) -> Result<()> {
+        for msg in self.backend.start_messages()? {
+            self.send(msg, "发送启动指令").await?;
         }
-
-        // 千问要等 task-started；豆包新版要等 session.created；腾讯要等 code=0 确认
         let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
-        while !conn.backend.ready() {
+        while !self.backend.ready() {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 bail!("服务端握手超时");
             }
-            match tokio::time::timeout(remaining, conn.msgs.recv()).await {
-                Ok(Some(msg)) => match conn.backend.parse(msg) {
+            match tokio::time::timeout(remaining, self.msgs.recv()).await {
+                Ok(Some(msg)) => match self.backend.parse(msg) {
                     Parsed::Error(e) => bail!(e),
                     Parsed::Finished => bail!("服务端在握手阶段结束了任务"),
                     _ => {}
@@ -276,7 +313,21 @@ impl WsConn {
                 Err(_) => bail!("服务端握手超时"),
             }
         }
-        Ok(conn)
+        Ok(())
+    }
+
+    /// 同一 WebSocket 连接准备承载下一轮千问识别任务前：
+    /// 只允许空的或仅心跳控制帧的干净状态；Close/残留业务帧/读任务退出都视为不可复用。
+    fn prepare_for_reuse(&mut self) -> Result<()> {
+        if self.pending_close.is_some() || self.reader.is_finished() || self.msgs.is_closed() {
+            bail!("旧连接已失效");
+        }
+        while let Ok(msg) = self.msgs.try_recv() {
+            if !matches!(msg, Message::Ping(_) | Message::Pong(_)) {
+                bail!("旧连接有残留帧或已关闭");
+            }
+        }
+        Ok(())
     }
 
     /// 发一帧，并强制带上超时。
@@ -551,6 +602,52 @@ impl Transcript {
     }
 }
 
+/// 千问同一 WebSocket 可串行复用（官方：收到 task-finished 后用新 task_id 再发 run-task；
+/// 连接空闲约 60 秒自动断开）。这里留安全余量，45 秒内才复用。
+const QWEN_REUSE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+
+#[derive(PartialEq, Eq)]
+struct QwenIdentity {
+    base_url: String,
+    api_key: String,
+    model: String,
+}
+
+impl QwenIdentity {
+    fn from_config(cfg: &Config) -> Self {
+        Self {
+            base_url: cfg.qwen.base_url.trim().to_string(),
+            api_key: cfg.qwen.api_key.trim().to_string(),
+            model: cfg.qwen.model.trim().to_string(),
+        }
+    }
+}
+
+/// 会话正常结束后留给下一次千问识别复用的单条空闲 WebSocket。
+/// 只缓存在会话 worker 本地（同一 tokio 运行时），不使用全局连接池或后台线程。
+pub struct ReusableQwenConn {
+    identity: QwenIdentity,
+    idle_since: std::time::Instant,
+    conn: WsConn,
+}
+
+impl ReusableQwenConn {
+    fn is_usable_at(&self, cfg: &Config, now: std::time::Instant) -> bool {
+        cfg.provider == Provider::Qwen
+            && self.identity == QwenIdentity::from_config(cfg)
+            && now.saturating_duration_since(self.idle_since) < QWEN_REUSE_IDLE_TIMEOUT
+            && self.conn.pending_close.is_none()
+            && !self.conn.reader.is_finished()
+            && !self.conn.msgs.is_closed()
+    }
+}
+
+/// 一次会话结束时对千问连接的处理：健康则留给下次复用，否则交回调用方走关闭帧流程。
+pub enum QwenReuse {
+    Reusable(ReusableQwenConn),
+    Close(AsrClient),
+}
+
 impl AsrClient {
     /// `recent_newest_first`：最近已确认输入文本（最新在前），仅供千问 message 模型
     /// 的「上下文提示词」使用；其他服务商忽略。
@@ -561,6 +658,61 @@ impl AsrClient {
         Ok(Self {
             conn,
             state: Transcript::default(),
+        })
+    }
+
+    /// 连接 ASR；若传入可复用的千问空闲连接且仍有效，则在原 WebSocket 上启动新任务
+    /// （使用新的 task_id 与全新 Transcript 状态），失败则自动回退重新建连。
+    pub async fn connect_reusing(
+        cfg: &Config,
+        recent_newest_first: &[String],
+        reusable: Option<ReusableQwenConn>,
+    ) -> Result<Self> {
+        ensure_crypto_provider();
+        if let Some(slot) = reusable {
+            if slot.is_usable_at(cfg, std::time::Instant::now()) {
+                let ReusableQwenConn { mut conn, .. } = slot;
+                let started = async {
+                    conn.prepare_for_reuse()?;
+                    conn.backend = build_backend(cfg, recent_newest_first);
+                    conn.handshake().await
+                }
+                .await;
+                match started {
+                    Ok(()) => {
+                        crate::log::log("复用千问 WebSocket 连接启动新任务");
+                        crate::log::log(format!("ASR 已连接：{}", cfg.provider.label()));
+                        return Ok(Self {
+                            conn,
+                            state: Transcript::default(),
+                        });
+                    }
+                    Err(e) => {
+                        crate::log::log(format!("复用千问 WebSocket 连接失败，重新建连：{e:#}"));
+                    }
+                }
+            }
+        }
+        Self::connect(cfg, recent_newest_first).await
+    }
+
+    /// 仅在任务正常完成（task-finished 且无服务端错误）后，把健康连接交给下一次千问识别复用；
+    /// 条件不满足时把原 client 交还调用方，走原有 Close 帧收尾流程。
+    pub fn into_reusable_qwen(mut self, cfg: &Config) -> QwenReuse {
+        if cfg.provider != Provider::Qwen
+            || !self.state.done
+            || self.state.last_error.is_some()
+            || self.conn.prepare_for_reuse().is_err()
+        {
+            return QwenReuse::Close(self);
+        }
+        let identity = QwenIdentity::from_config(cfg);
+        let idle_since = std::time::Instant::now();
+        let AsrClient { conn, .. } = self;
+        QwenReuse::Reusable(ReusableQwenConn {
+            identity,
+            idle_since,
+            conn,
         })
     }
 
@@ -767,6 +919,22 @@ mod tests {
         assert!(result.is_err(), "无效 Key 必须返回错误而不是 panic / 成功");
         let msg = format!("{:#}", result.err().unwrap());
         assert!(!msg.is_empty());
+    }
+
+    /// 同一进程内多次建连必须复用同一份 TLS ClientConfig（含根证书与默认会话票据缓存），
+    /// 不在每次语音输入时重建；这里只检查配置对象复用，不发起任何网络请求。
+    #[test]
+    fn tls_client_config_is_reused_across_connections() {
+        let first = shared_tls_client_config();
+        let second = shared_tls_client_config();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "TLS ClientConfig 必须复用同一实例"
+        );
+        match Connector::Rustls(shared_tls_client_config()) {
+            Connector::Rustls(config) => assert!(Arc::ptr_eq(&config, &first)),
+            _ => panic!("应构造 rustls Connector"),
+        }
     }
 
     /// 收尾文本不能丢掉「还没定稿的尾部」：实时输入已经把它打进目标程序了，
@@ -1442,5 +1610,165 @@ mod tests {
                 "{command} 场景下回执也必须最终发到服务端"
             );
         }
+    }
+
+    /// 本地 Mock 千问 WebSocket：同一条连接串行处理两轮
+    /// run-task → task-started → result-generated → finish-task → task-finished，
+    /// 返回收到的两个 task_id。
+    async fn spawn_qwen_serial_reuse_server() -> (
+        std::net::SocketAddr,
+        tokio::sync::oneshot::Receiver<Vec<String>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定本地测试端口失败");
+        let addr = listener.local_addr().expect("读取本地测试端口失败");
+        let (ids_tx, ids_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("Mock 服务端未接到连接");
+            let mut ws = tokio_tungstenite::accept_async(tcp)
+                .await
+                .expect("Mock 服务端 WS 握手失败");
+            let texts = ["第一轮", "第二轮"];
+            let mut task_ids: Vec<String> = Vec::new();
+            for text in texts {
+                let task_id = loop {
+                    let msg = tokio::time::timeout(Duration::from_secs(3), ws.next())
+                        .await
+                        .expect("等待 run-task 超时")
+                        .expect("连接提前结束")
+                        .expect("读取帧失败");
+                    if let Message::Text(text) = msg {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&text).expect("run-task 非法 JSON");
+                        if v["header"]["action"] == "run-task" {
+                            break v["header"]["task_id"]
+                                .as_str()
+                                .expect("task_id 应为字符串")
+                                .to_string();
+                        }
+                    }
+                };
+                assert!(
+                    !task_ids.contains(&task_id),
+                    "同一连接的新任务必须使用新的 task_id"
+                );
+                task_ids.push(task_id.clone());
+                ws.send(Message::text(format!(
+                    r#"{{"header":{{"event":"task-started","task_id":"{task_id}"}},"payload":{{}}}}"#
+                )))
+                .await
+                .expect("发送 task-started 失败");
+                ws.send(Message::text(format!(
+                    r#"{{"header":{{"event":"result-generated","task_id":"{task_id}"}},"payload":{{"output":{{"sentence":{{"text":"{text}","sentence_end":true,"sentence_id":1}}}}}}}}"#
+                )))
+                .await
+                .expect("发送 result-generated 失败");
+                loop {
+                    let msg = tokio::time::timeout(Duration::from_secs(3), ws.next())
+                        .await
+                        .expect("等待 finish-task 超时")
+                        .expect("连接提前结束")
+                        .expect("读取帧失败");
+                    if let Message::Text(text) = msg {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&text).expect("finish-task 非法 JSON");
+                        if v["header"]["action"] == "finish-task" {
+                            assert_eq!(v["header"]["task_id"], task_id.as_str());
+                            break;
+                        }
+                    }
+                }
+                ws.send(Message::text(format!(
+                    r#"{{"header":{{"event":"task-finished","task_id":"{task_id}"}},"payload":{{}}}}"#
+                )))
+                .await
+                .expect("发送 task-finished 失败");
+            }
+            let _ = ids_tx.send(task_ids);
+            // 等客户端主动关闭，避免服务端先关影响复用测试。
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(Ok(msg)) = ws.next().await {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                }
+            })
+            .await;
+        });
+        (addr, ids_rx, handle)
+    }
+
+    /// 千问协议允许同一条 WebSocket 在 task-finished 后串行启动新任务（新 task_id）：
+    /// 复用后不重新建连、新 Transcript 状态独立、不携带上一轮文本。
+    #[tokio::test]
+    async fn qwen_reuses_one_websocket_for_serial_tasks_with_fresh_state() {
+        let (addr, ids_rx, server) = spawn_qwen_serial_reuse_server().await;
+        let mut cfg = Config {
+            provider: Provider::Qwen,
+            ..Config::default()
+        };
+        cfg.qwen.base_url = format!("ws://{addr}");
+        cfg.qwen.api_key = "sk-local-reuse-test".into();
+
+        let mut first = AsrClient::connect(&cfg, &[]).await.expect("首次连接应成功");
+        first.finish().await.expect("第一轮结束指令");
+        while !first.state.done {
+            let msg = tokio::time::timeout(Duration::from_secs(3), first.recv())
+                .await
+                .expect("等待第一轮 task-finished 超时")
+                .expect("连接意外关闭");
+            let _ = first.handle(msg);
+        }
+        assert_eq!(first.take_result(), "第一轮");
+        let slot = match first.into_reusable_qwen(&cfg) {
+            QwenReuse::Reusable(slot) => slot,
+            QwenReuse::Close(_) => panic!("正常完成的千问连接应可复用"),
+        };
+        let now = slot.idle_since;
+        assert!(slot.is_usable_at(&cfg, now), "同配置下应可复用");
+        assert!(
+            !slot.is_usable_at(&cfg, now + QWEN_REUSE_IDLE_TIMEOUT),
+            "超过空闲复用窗口必须丢弃连接"
+        );
+        let mut changed_key = cfg.clone();
+        changed_key.qwen.api_key = "sk-other".into();
+        assert!(
+            !slot.is_usable_at(&changed_key, now),
+            "API Key 变化时不能复用旧连接"
+        );
+        let mut changed_provider = cfg.clone();
+        changed_provider.provider = Provider::Doubao;
+        assert!(
+            !slot.is_usable_at(&changed_provider, now),
+            "切换服务商后不能复用千问连接"
+        );
+
+        let mut second = AsrClient::connect_reusing(&cfg, &[], Some(slot))
+            .await
+            .expect("复用已有千问连接应成功");
+        assert!(!second.state.done, "新任务结束状态必须重新开始");
+        assert_eq!(second.take_result(), "", "上一轮文本不得带入新任务");
+        second.finish().await.expect("第二轮结束指令");
+        while !second.state.done {
+            let msg = tokio::time::timeout(Duration::from_secs(3), second.recv())
+                .await
+                .expect("等待第二轮 task-finished 超时")
+                .expect("连接意外关闭");
+            let _ = second.handle(msg);
+        }
+        assert_eq!(second.take_result(), "第二轮");
+        let _ = second.close().await;
+        let task_ids = tokio::time::timeout(Duration::from_secs(3), ids_rx)
+            .await
+            .expect("等待 Mock 服务端 task_id 超时")
+            .expect("Mock 服务端提前结束");
+        assert_eq!(task_ids.len(), 2);
+        assert_ne!(task_ids[0], task_ids[1], "每轮任务必须使用新的 task_id");
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("等待 Mock 服务端退出超时")
+            .expect("Mock 服务端任务异常");
     }
 }

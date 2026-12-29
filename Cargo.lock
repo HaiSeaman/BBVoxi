@@ -238,6 +238,7 @@ dependencies = [
  "tray-icon",
  "ureq",
  "uuid",
+ "webpki-roots 0.26.11",
  "windows 0.62.2",
  "xime-p2p",
 ]

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-use crate::asr::{AsrClient, Kind};
+use crate::asr::{AsrClient, Kind, QwenReuse, ReusableQwenConn};
 use crate::config::{Config, Provider};
 use crate::history::{self, History};
 use crate::perf::{self, Outcome};
@@ -477,6 +477,8 @@ async fn worker(
     mut rx: UnboundedReceiver<Cmd>,
 ) {
     use futures_util::FutureExt;
+    // 千问单条空闲 WebSocket 的复用槽（仅保存在本 worker 内，无全局池/额外线程）。
+    let mut reusable_qwen: Option<ReusableQwenConn> = None;
     while let Some(cmd) = rx.recv().await {
         // 即便某次识别过程中出现意料外的 panic，也只结束这一次会话，
         // 常驻程序继续活着并把错误显示给用户（不要整个进程消失）
@@ -496,6 +498,7 @@ async fn worker(
                         &shared,
                         plugins.as_ref(),
                         &mut rx,
+                        &mut reusable_qwen,
                         SessionKind::Voice(mode),
                     )
                     .await
@@ -507,13 +510,22 @@ async fn worker(
                         &shared,
                         plugins.as_ref(),
                         &mut rx,
+                        &mut reusable_qwen,
                         SessionKind::Persistent,
                     )
                     .await
                 }
                 Cmd::Test => {
                     log::log("测试识别（设置窗）");
-                    run_session(&cfg, &shared, plugins.as_ref(), &mut rx, SessionKind::Test).await
+                    run_session(
+                        &cfg,
+                        &shared,
+                        plugins.as_ref(),
+                        &mut rx,
+                        &mut reusable_qwen,
+                        SessionKind::Test,
+                    )
+                    .await
                 }
                 // 空闲时收到 Stop 忽略即可（录音中的 Stop 由 run_session 自己的
                 // 循环收走，不会落到这里）
@@ -558,6 +570,7 @@ async fn run_session(
     shared: &Arc<Shared>,
     plugins: Option<&crate::plugins::PluginManager>,
     rx: &mut UnboundedReceiver<Cmd>,
+    reusable_qwen: &mut Option<ReusableQwenConn>,
     kind: SessionKind,
 ) {
     let test = kind.is_test();
@@ -682,25 +695,26 @@ async fn run_session(
         .take(crate::config::QWEN_CONTEXT_RECENT_MAX as usize)
         .map(|e| e.text.clone())
         .collect();
-    let mut client = match AsrClient::connect(&cfg, &recent_texts).await {
-        Ok(c) => c,
-        Err(e) => {
-            let detail = format!("{e:#}");
-            // 连接失败发生在提交任何音频之前：只计失败次数与最近失败原因，不增加使用时长
-            record_perf_session(
-                shared,
-                &cfg,
-                0,
-                failure_outcome(&cfg, &detail),
-                None,
-                None,
-                0,
-            );
-            shared.fail(detail);
-            discard_tail_commands(rx, shared);
-            return;
-        }
-    };
+    let mut client =
+        match AsrClient::connect_reusing(&cfg, &recent_texts, reusable_qwen.take()).await {
+            Ok(c) => c,
+            Err(e) => {
+                let detail = format!("{e:#}");
+                // 连接失败发生在提交任何音频之前：只计失败次数与最近失败原因，不增加使用时长
+                record_perf_session(
+                    shared,
+                    &cfg,
+                    0,
+                    failure_outcome(&cfg, &detail),
+                    None,
+                    None,
+                    0,
+                );
+                shared.fail(detail);
+                discard_tail_commands(rx, shared);
+                return;
+            }
+        };
 
     // 实时输入：中间结果一到就写进目标程序（被修正时自动回退重打）。
     // 测试模式用 muted：不只是"关掉实时打字"，而是连收尾都绝不允许注入 ——
@@ -1214,15 +1228,26 @@ async fn run_session(
     // 关闭帧的发送/刷新各带 5 秒超时：放到后台，不阻塞最终文字交付与界面回空闲。
     // 失败只记日志；结果已经拿到了，收尾礼仪不影响主人这次的字。
     // 链路已确认断开时跳过（直接释放）。
+    // 千问正常收到 task-finished 且无错误时，保留这条健康 WebSocket 给下一次识别复用
+    // （官方支持同连接串行新 task_id 任务），省掉下次建连的 TCP/TLS/WS 握手；失败则仍走关闭帧。
+    let reusable_qwen_candidate = cfg.provider == Provider::Qwen
+        && !link_broken
+        && failure.is_none()
+        && asr_error.is_none()
+        && client.state.done;
     if link_broken {
         log::log("链路已断开，跳过发送关闭帧");
         drop(client);
-    } else {
-        tokio::spawn(async move {
-            if let Err(e) = client.close().await {
-                log::log(format!("发送关闭帧失败（不影响本次识别结果）：{e:#}"));
+    } else if reusable_qwen_candidate {
+        match client.into_reusable_qwen(&cfg) {
+            QwenReuse::Reusable(slot) => {
+                *reusable_qwen = Some(slot);
+                log::log("已保留千问 WebSocket 连接，供下一次识别复用");
             }
-        });
+            QwenReuse::Close(client) => spawn_close_frame(client),
+        }
+    } else {
+        spawn_close_frame(client);
     }
 
     shared.update(|s| {
@@ -1358,6 +1383,15 @@ async fn run_session(
         s.test_mode = false;
         s.plugin_processing = false;
         s.mic_active = None;
+    });
+}
+
+/// 后台发送关闭帧并释放连接；收尾礼仪失败只记日志，不影响已交付的结果。
+fn spawn_close_frame(mut client: AsrClient) {
+    tokio::spawn(async move {
+        if let Err(e) = client.close().await {
+            log::log(format!("发送关闭帧失败（不影响本次识别结果）：{e:#}"));
+        }
     });
 }
 

@@ -54,6 +54,9 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = [
     "connect",
     "rustls-tls-webpki-roots",
 ] }
+# 显式依赖与 tokio-tungstenite 相同的 Mozilla 根证书，用于构建并复用进程级 TLS ClientConfig
+# （避免每次建连重建根证书/加密配置，并让 rustls 会话票据缓存跨连接生效）。
+webpki-roots = "0.26"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 # rustls 必须显式启用一个加密后端，否则首次 WSS 连接会 panic
 # （release 是 unwind，不会被 abort 掉，但后台线程仍会带着这次会话一起结束）
