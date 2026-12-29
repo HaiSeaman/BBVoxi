@@ -9,6 +9,10 @@
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif
+; 中文界面语言文件（标准 Inno Setup 自带）；若 CI/本机安装缺该文件，可用 /DLangFile=compiler:Default.isl 回退
+#ifndef LangFile
+  #define LangFile "compiler:Languages\ChineseSimplified.isl"
+#endif
 
 #define AppName "BBVoxi"
 #define AppPublisher "HaiSeaman"
@@ -46,7 +50,7 @@ CloseApplications=no
 RestartApplications=no
 
 [Languages]
-Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+Name: "chinesesimplified"; MessagesFile: "{#LangFile}"
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务："; Flags: unchecked

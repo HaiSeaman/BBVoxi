@@ -93,8 +93,16 @@ jobs:
             Write-Error "未找到 Inno Setup 编译器 ISCC.exe"
             exit 1
           }
+          # 中文语言包不一定随精简/旧版 Inno Setup 安装；缺失时回退 Default.isl（脚本内自定义文案仍为中文）
+          $langArg = "/DLangFile=compiler:Languages\ChineseSimplified.isl"
+          $isccDir = Split-Path -Parent $iscc
+          $zhLang = Join-Path $isccDir "Languages\ChineseSimplified.isl"
+          if (-not (Test-Path $zhLang)) {
+            Write-Warning "未找到 Languages\ChineseSimplified.isl，安装向导回退 Default.isl"
+            $langArg = "/DLangFile=compiler:Default.isl"
+          }
           # 同一个版本号、同一份已构建的 BBVoxi.exe，生成安装版 BBVoxi-Setup.exe
-          & $iscc "/DAppVersion=$env:TAG_NAME" "installer/BBVoxi.iss"
+          & $iscc "/DAppVersion=$env:TAG_NAME" $langArg "installer/BBVoxi.iss"
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
           }

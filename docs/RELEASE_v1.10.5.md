@@ -122,7 +122,7 @@
 - 安装版「稍后」会清理临时安装包，需要再次点「检查更新」重新下载；失败后 `restart_block` 的旧错误文字在重新下载进入就绪弹窗前可能短暂保留（仅界面提示）。
 - 安装版卸载会删除 `{app}\plugins` 第三方程序插件（用户配置 `%APPDATA%\BBVoxi\plugins` 保留，程序插件需重装）。
 - ≤1.10.2 老客户端面对双 EXE Release 需手动升级；如未来需要可额外上传旧命名 `BBVoxi-<版本>.exe` 别名资产（会增加约 11MB 资产）。
-- Inno Setup 在 CI 中由 runner 预装或 choco 兜底（未固定 choco 版本）；上传后未显式校验两个资产 digest。
+- Inno Setup 在 CI 中由 runner 预装或 choco 兜底（未固定 choco 版本）；若 runner 安装缺少 `Languages\ChineseSimplified.isl`，工作流自动回退 `compiler:Default.isl`（安装向导英文，脚本内自定义提示仍中文，不影响生成与安装）；上传后未显式校验两个资产 digest。
 - 未提供代码签名，Windows 可能提示未知发布者。
 
 ## 七、升级指南
