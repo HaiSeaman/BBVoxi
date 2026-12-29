@@ -9,6 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -42,6 +43,8 @@ pub struct History {
     write_lock: Mutex<()>,
     /// 落盘路径；`None` = 只在内存里（单测用，不碰主人真实的历史文件）
     path: Option<PathBuf>,
+    /// 内存里有没有尚未成功落盘的改动（后台写盘用）
+    dirty: AtomicBool,
 }
 
 impl History {
@@ -51,6 +54,7 @@ impl History {
             entries: RwLock::new(Arc::new(entries)),
             write_lock: Mutex::new(()),
             path,
+            dirty: AtomicBool::new(false),
         }
     }
 
@@ -115,6 +119,7 @@ impl History {
     }
 
     /// 同 [`Self::record`]，但把写盘失败如实返回给调用方（会话线程据此提示主人）。
+    #[allow(dead_code)]
     pub fn record_checked(
         &self,
         at: String,
@@ -127,20 +132,53 @@ impl History {
         let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
         // 整段「改内存 + 写盘」都串行，避免和清空交错后把旧记录写回磁盘
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        {
-            let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
-            let mut next = (**guard).clone();
-            next.insert(0, Entry { at, ms, text });
-            next.truncate(MAX_ENTRIES);
-            *guard = Arc::new(next);
+        self.insert_locked(Entry { at, ms, text });
+        let result = self.persist();
+        self.dirty.store(result.is_ok(), Ordering::Release);
+        result
+    }
+
+    /// 只更新内存并标记“待写盘”，不在这里做磁盘 I/O。后台线程会调用 [`Self::flush_dirty`]。
+    /// 返回是否真的插入了记录（空文本仍然不记）。
+    pub fn record_queued(&self, at: String, duration: Duration, text: String) -> bool {
+        if text.is_empty() {
+            return false;
         }
-        self.persist()
+        let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.insert_locked(Entry { at, ms, text });
+        self.dirty.store(true, Ordering::Release);
+        true
+    }
+
+    /// 调用方必须持有 `write_lock`。
+    fn insert_locked(&self, entry: Entry) {
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        let mut next = (**guard).clone();
+        next.insert(0, entry);
+        next.truncate(MAX_ENTRIES);
+        *guard = Arc::new(next);
+    }
+
+    /// 把内存里尚未落盘的改动补写到磁盘（后台写线程与退出前收尾共用）。
+    /// 写盘失败时保持 dirty，下次再试；成功返回时磁盘与内存一致。
+    pub fn flush_dirty(&self) -> Result<(), String> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.dirty.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let result = self.persist();
+        if result.is_ok() {
+            self.dirty.store(false, Ordering::Release);
+        }
+        result
     }
 
     /// 清空全部历史并立刻写盘。写盘失败时把内存恢复原状并返回错误，
     /// 不能界面报“已清空”而磁盘上旧记录还在（重启又全回来）。
     pub fn clear(&self) -> Result<(), String> {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let was_dirty = self.dirty.load(Ordering::Acquire);
         let old = {
             let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
             let old = guard.clone();
@@ -150,9 +188,11 @@ impl History {
         if let Err(e) = self.persist() {
             let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
             *guard = old;
+            self.dirty.store(was_dirty, Ordering::Release);
             crate::log::log(format!("清空历史记录写盘失败，已保留内存中的原记录：{e}"));
             return Err(e);
         }
+        self.dirty.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -160,6 +200,7 @@ impl History {
     /// 写盘失败时把内存恢复原状并返回错误，避免界面显示已恢复、磁盘还是旧记录。
     pub fn replace_all(&self, entries: Vec<Entry>) -> Result<(), String> {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let was_dirty = self.dirty.load(Ordering::Acquire);
         let mut next = entries;
         next.truncate(MAX_ENTRIES);
         let old = {
@@ -169,9 +210,11 @@ impl History {
         if let Err(e) = self.persist() {
             let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
             *guard = old;
+            self.dirty.store(was_dirty, Ordering::Release);
             crate::log::log(format!("恢复历史记录写盘失败，已保留内存中的原记录：{e}"));
             return Err(e);
         }
+        self.dirty.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -584,6 +627,62 @@ mod tests {
             (*memory).clone(),
             "磁盘上的历史必须和内存最后状态一致"
         );
+        cleanup(&dir);
+    }
+
+    /// 延迟写盘：记录先在内存可见，flush 后才落盘；连续写入顺序和文本不丢。
+    #[test]
+    fn queued_records_flush_in_order_and_clear_does_not_resurrect() {
+        let dir = test_dir("queued");
+        let path = dir.join("history.json");
+        let history = History::load_from(path.clone());
+        assert!(history.record_queued(
+            "2026-12-29 10:00:00".into(),
+            Duration::from_secs(1),
+            "第一句😀".into(),
+        ));
+        assert!(history.record_queued(
+            "2026-12-29 10:00:01".into(),
+            Duration::from_secs(1),
+            "第二句𠮷".into(),
+        ));
+        assert!(!path.exists(), "只更新内存时不应该立刻写盘");
+        let memory = history.entries();
+        assert_eq!(memory.len(), 2);
+        assert_eq!(memory[0].text, "第二句𠮷");
+        history.flush_dirty().unwrap();
+        let reloaded = History::load_from(path.clone());
+        let entries = reloaded.entries();
+        let texts: Vec<&str> = entries.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, vec!["第二句𠮷", "第一句😀"]);
+
+        // 有待写盘记录时清空：随后的 flush 不能把已清掉的记录又写回来
+        assert!(history.record_queued(
+            "2026-12-29 10:00:02".into(),
+            Duration::from_secs(1),
+            "待清理".into(),
+        ));
+        history.clear().unwrap();
+        history.flush_dirty().unwrap();
+        assert!(History::load_from(path.clone()).entries().is_empty());
+
+        // 用备份整份替换后，flush 也必须保持替换后的内容
+        assert!(history.record_queued(
+            "2026-12-29 10:00:03".into(),
+            Duration::from_secs(1),
+            "替换前".into(),
+        ));
+        history
+            .replace_all(vec![Entry {
+                at: "2026-12-29 11:00:00".into(),
+                ms: 500,
+                text: "恢复后的记录".into(),
+            }])
+            .unwrap();
+        history.flush_dirty().unwrap();
+        let reloaded = History::load_from(path.clone());
+        assert_eq!(reloaded.entries().len(), 1);
+        assert_eq!(reloaded.entries()[0].text, "恢复后的记录");
         cleanup(&dir);
     }
 }

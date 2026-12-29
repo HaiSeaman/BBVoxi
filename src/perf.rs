@@ -10,6 +10,7 @@ use crate::config::Provider;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 /// 统计文件结构版本：以后改结构时 +1，读老文件按缺省值兼容。
@@ -527,6 +528,8 @@ pub struct Perf {
     write_lock: Mutex<()>,
     /// 落盘路径；`None` = 只在内存里（单测用，不碰主人真实的统计文件）
     path: Option<PathBuf>,
+    /// 内存里有没有尚未成功落盘的改动（后台写盘用）
+    dirty: AtomicBool,
 }
 
 impl Perf {
@@ -535,6 +538,7 @@ impl Perf {
             data: Mutex::new(data),
             write_lock: Mutex::new(()),
             path,
+            dirty: AtomicBool::new(false),
         }
     }
 
@@ -637,6 +641,7 @@ impl Perf {
 
     /// 同 `record_session`，额外记录本次成功识别出的字数（失败/取消传 0）。
     /// 识别条数按「成功 + 失败」累计（取消不算），字数只在成功时累加。
+    #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
     pub fn record_session_with_chars(
         &self,
@@ -660,7 +665,33 @@ impl Perf {
         );
     }
 
+    /// 只更新内存并标记待写盘，不在这里做磁盘 I/O；后台线程会调用 [`Self::flush_dirty`]。
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_session_queued(
+        &self,
+        provider: Provider,
+        model: &str,
+        audio_ms: u64,
+        outcome: Outcome,
+        first_response_ms: Option<u64>,
+        final_response_ms: Option<u64>,
+        chars: u64,
+    ) {
+        self.apply_session_record(
+            provider,
+            model,
+            audio_ms,
+            outcome,
+            first_response_ms,
+            final_response_ms,
+            chars,
+            now_unix_secs(),
+            false,
+        );
+    }
+
     /// `record_session` 的实现（`now_secs` 可注入，单测用来构造历史数据）。
+    #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
     fn record_session_at(
         &self,
@@ -672,6 +703,33 @@ impl Perf {
         final_response_ms: Option<u64>,
         chars: u64,
         now_secs: u64,
+    ) {
+        self.apply_session_record(
+            provider,
+            model,
+            audio_ms,
+            outcome,
+            first_response_ms,
+            final_response_ms,
+            chars,
+            now_secs,
+            true,
+        );
+    }
+
+    /// 记账实现：`persist_now=false` 时只更新内存并标记待写盘。
+    #[allow(clippy::too_many_arguments)]
+    fn apply_session_record(
+        &self,
+        provider: Provider,
+        model: &str,
+        audio_ms: u64,
+        outcome: Outcome,
+        first_response_ms: Option<u64>,
+        final_response_ms: Option<u64>,
+        chars: u64,
+        now_secs: u64,
+        persist_now: bool,
     ) {
         let model = model.trim();
         let model = if model.is_empty() {
@@ -785,10 +843,35 @@ impl Perf {
 
             guard.clone()
         };
-        if let Err(e) = self.persist(&disk) {
-            // 写盘失败不能中断识别流程：内存里的统计照常更新，下次有变动会再写
-            crate::log::log(format!("保存性能统计失败（不影响识别）：{e}"));
+        if persist_now {
+            if let Err(e) = self.persist(&disk) {
+                // 写盘失败不能中断识别流程：内存里的统计照常更新，留待后台/下次重试
+                crate::log::log(format!("保存性能统计失败（不影响识别）：{e}"));
+                self.dirty.store(true, Ordering::Release);
+            } else {
+                self.dirty.store(false, Ordering::Release);
+            }
+        } else {
+            self.dirty.store(true, Ordering::Release);
         }
+    }
+
+    /// 把内存里尚未落盘的改动补写到磁盘（后台写线程与退出前收尾共用）。
+    pub fn flush_dirty(&self) -> Result<(), String> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.dirty.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let disk = self
+            .data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let result = self.persist(&disk);
+        if result.is_ok() {
+            self.dirty.store(false, Ordering::Release);
+        }
+        result
     }
 
     /// 某个时间范围内的统计（界面上「日 / 周 / 月 / 全部」）。
@@ -907,6 +990,7 @@ impl Perf {
             return Err("模型名不能为空".to_string());
         }
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let was_dirty = self.dirty.load(Ordering::Acquire);
         let (before, after) = {
             let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
             let before = guard.clone();
@@ -932,8 +1016,10 @@ impl Perf {
         if let Err(e) = self.persist(&after) {
             let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
             *guard = before;
+            self.dirty.store(was_dirty, Ordering::Release);
             return Err(e);
         }
+        self.dirty.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -942,6 +1028,7 @@ impl Perf {
     /// 不影响「语音识别性能」数据。写盘失败时回滚内存，不能界面清空、磁盘还留着。
     pub fn clear_usage(&self) -> Result<(), String> {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let was_dirty = self.dirty.load(Ordering::Acquire);
         let (before, after) = {
             let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
             let before = guard.clone();
@@ -958,8 +1045,10 @@ impl Perf {
         if let Err(e) = self.persist(&after) {
             let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
             *guard = before;
+            self.dirty.store(was_dirty, Ordering::Release);
             return Err(e);
         }
+        self.dirty.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -968,6 +1057,7 @@ impl Perf {
     /// 不影响使用时长、单价、累计识别条数/字数。写盘失败时回滚内存。
     pub fn clear_performance(&self) -> Result<(), String> {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let was_dirty = self.dirty.load(Ordering::Acquire);
         let (before, after) = {
             let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
             let before = guard.clone();
@@ -991,8 +1081,10 @@ impl Perf {
         if let Err(e) = self.persist(&after) {
             let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
             *guard = before;
+            self.dirty.store(was_dirty, Ordering::Release);
             return Err(e);
         }
+        self.dirty.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -1007,6 +1099,7 @@ impl Perf {
     pub fn replace_from_backup_json(&self, value: serde_json::Value) -> Result<(), String> {
         let next = parse_backup_disk(value)?;
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let was_dirty = self.dirty.load(Ordering::Acquire);
         let (before, after) = {
             let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
             let before = std::mem::replace(&mut *guard, next);
@@ -1015,9 +1108,11 @@ impl Perf {
         if let Err(e) = self.persist(&after) {
             let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
             *guard = before;
+            self.dirty.store(was_dirty, Ordering::Release);
             crate::log::log(format!("恢复性能统计写盘失败，已保留内存中的原数据：{e}"));
             return Err(e);
         }
+        self.dirty.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -2609,6 +2704,62 @@ mod tests {
                 "恢复失败时现有统计必须保持原样"
             );
         }
+        cleanup(&dir);
+    }
+
+    /// 延迟写盘：先在内存累计，flush 后落盘；清空使用统计后 flush 不能复活旧模型。
+    #[test]
+    fn queued_records_flush_totals_and_clear_stays_cleared() {
+        let dir = test_dir("queued");
+        let path = dir.join("perf.json");
+        let perf = Perf::load_from(path.clone());
+        perf.record_session_queued(
+            Provider::Qwen,
+            "q",
+            1000,
+            Outcome::Success,
+            Some(100),
+            Some(200),
+            3,
+        );
+        perf.record_session_queued(
+            Provider::Qwen,
+            "q",
+            2000,
+            Outcome::Success,
+            Some(300),
+            Some(400),
+            5,
+        );
+        assert!(!path.exists(), "延迟写盘时不应该立刻生成文件");
+        let snap = perf.snapshot();
+        assert_eq!(snap.successes, 2);
+        assert_eq!(snap.models[0].audio_ms, 3000);
+        assert_eq!(snap.models[0].messages, 2);
+        assert_eq!(snap.models[0].chars, 8);
+        perf.flush_dirty().unwrap();
+
+        let reloaded = Perf::load_from(path.clone());
+        let snap = reloaded.snapshot();
+        assert_eq!(snap.successes, 2);
+        assert_eq!(snap.models[0].audio_ms, 3000);
+        assert_eq!(snap.models[0].messages, 2);
+        assert_eq!(snap.models[0].chars, 8);
+
+        reloaded.record_session_queued(
+            Provider::Qwen,
+            "q",
+            500,
+            Outcome::Success,
+            Some(10),
+            Some(20),
+            2,
+        );
+        reloaded.clear_usage().unwrap();
+        reloaded.flush_dirty().unwrap();
+        let after = Perf::load_from(path.clone()).snapshot();
+        assert!(after.models.is_empty(), "清空后 flush 不能把旧模型写回来");
+        assert_eq!(after.successes, 3, "识别性能次数不受清空使用统计影响");
         cleanup(&dir);
     }
 }

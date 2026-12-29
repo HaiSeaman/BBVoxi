@@ -1125,6 +1125,7 @@ impl eframe::App for App {
                 self.settings.warn_restart_unsaved();
             } else {
                 log::log("更新完成，退出本进程交给新版本");
+                self.shared.flush_persistence();
                 self.clipboard_sync.shutdown();
                 self.webdav_sync.shutdown();
                 self.shutdown_plugins();
@@ -1192,6 +1193,7 @@ impl eframe::App for App {
                     self.settings.warn_unsaved_before_quit();
                 } else {
                     log::log("用户退出");
+                    self.shared.flush_persistence();
                     self.clipboard_sync.shutdown();
                     self.webdav_sync.shutdown();
                     self.shutdown_plugins();

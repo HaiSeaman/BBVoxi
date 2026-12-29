@@ -106,9 +106,39 @@ pub struct Shared {
     /// 不能只凭“上一帧看到在录音、这一帧没了”误把正常快速完成当取消。
     cancelled: AtomicBool,
     /// 识别历史记录（时间/耗时/文字），正式识别成功时由会话线程追加
-    history: History,
+    history: Arc<History>,
     /// 性能统计（按服务商+模型的使用时长/单价费用、识别成功率、响应时间、最近失败）
-    perf: crate::perf::Perf,
+    perf: Arc<crate::perf::Perf>,
+    /// 按需启动的单个后台写盘线程（历史 + 性能统计共用，信号自动合并）
+    persist_worker: Mutex<Option<PersistWorker>>,
+}
+
+struct PersistWorker {
+    tx: Option<std::sync::mpsc::SyncSender<()>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for PersistWorker {
+    fn drop(&mut self) {
+        // 关闭信号通道，让后台线程把最后一批写完再退出，并等它真正收工。
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // 正常析构（含单测）时兜底落盘；正式版退出走 main.rs 的显式 flush。
+        self.flush_persistence();
+        let worker = self
+            .persist_worker
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drop(worker);
+    }
 }
 
 impl Shared {
@@ -126,19 +156,107 @@ impl Shared {
             level: Arc::new(AtomicU32::new(0f32.to_bits())),
             recording_flag: Arc::new(AtomicBool::new(false)),
             cancelled: AtomicBool::new(false),
-            history,
-            perf,
+            history: Arc::new(history),
+            perf: Arc::new(perf),
+            persist_worker: Mutex::new(None),
         }
     }
 
     /// 识别历史（设置页「历史记录」列表读它，识别成功时会话线程往里写）
     pub fn history(&self) -> &History {
-        &self.history
+        self.history.as_ref()
     }
 
     /// 性能统计（v1.9.0：性能统计页读它；会话线程记账、界面改单价都走它）
     pub fn perf(&self) -> &crate::perf::Perf {
-        &self.perf
+        self.perf.as_ref()
+    }
+
+    fn flush_dirty_stores(&self) {
+        if let Err(e) = self.history.flush_dirty() {
+            log::log(format!("后台保存历史记录失败：{e}"));
+        }
+        if let Err(e) = self.perf.flush_dirty() {
+            log::log(format!("后台保存性能统计失败：{e}"));
+        }
+    }
+
+    /// 通知后台写盘线程：内存里已有新改动，尽快落盘。
+    /// 信号通道容量为 1，满了就说明已有一次待写盘的通知，不用重复排队（线程会写最新内存）。
+    fn notify_persistence(&self) {
+        let mut guard = self
+            .persist_worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let history = Arc::clone(&self.history);
+            let perf = Arc::clone(&self.perf);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let spawned = std::thread::Builder::new()
+                .name("bbvoxi-persist".into())
+                .spawn(move || {
+                    while rx.recv().is_ok() {
+                        if let Err(e) = history.flush_dirty() {
+                            log::log(format!("后台保存历史记录失败：{e}"));
+                        }
+                        if let Err(e) = perf.flush_dirty() {
+                            log::log(format!("后台保存性能统计失败：{e}"));
+                        }
+                    }
+                    // 通道关闭前可能刚有新改动，退出前再补一次。
+                    if let Err(e) = history.flush_dirty() {
+                        log::log(format!("后台保存历史记录失败：{e}"));
+                    }
+                    if let Err(e) = perf.flush_dirty() {
+                        log::log(format!("后台保存性能统计失败：{e}"));
+                    }
+                });
+            match spawned {
+                Ok(handle) => {
+                    *guard = Some(PersistWorker {
+                        tx: Some(tx),
+                        handle: Some(handle),
+                    });
+                }
+                Err(e) => {
+                    log::log(format!("启动后台写盘线程失败：{e}，改为同步写盘"));
+                    drop(guard);
+                    self.flush_dirty_stores();
+                    return;
+                }
+            }
+        }
+        let mut dead = false;
+        if let Some(worker) = guard.as_ref() {
+            match worker.tx.as_ref() {
+                Some(tx) => match tx.try_send(()) {
+                    Ok(()) | Err(std::sync::mpsc::TrySendError::Full(())) => {}
+                    Err(std::sync::mpsc::TrySendError::Disconnected(())) => dead = true,
+                },
+                None => dead = true,
+            }
+        } else {
+            dead = true;
+        }
+        if dead {
+            *guard = None;
+        }
+        drop(guard);
+        if dead {
+            self.flush_dirty_stores();
+        }
+    }
+
+    /// 退出前/测试用：把尚未落盘的历史与统计同步写完，返回后磁盘与内存一致。
+    pub fn flush_persistence(&self) {
+        self.flush_dirty_stores();
+    }
+
+    /// 记录一条历史：先更新内存（界面立刻可见），磁盘交给后台线程。
+    pub fn record_history(&self, at: String, duration: Duration, text: String) {
+        if self.history.record_queued(at, duration, text) {
+            self.notify_persistence();
+        }
     }
 
     /// 清掉最近一次麦克风故障标记（性能统计页点「刷新」或成功开录时调用）
@@ -1085,22 +1203,23 @@ async fn run_session(
         crate::sound::done(cfg.options.sound_enabled, cfg.options.sound_volume);
     }
     let asr_error = client.state.last_error.clone();
-    // 主动发一条关闭帧再放手：让服务端看到的是「正常关闭」而不是异常断开
-    // （`close()` 以前是个没人调用的死函数，收尾时补上这次调用它才有意义）。
-    // 失败只记日志：结果已经拿到了，收尾礼仪不该影响主人这次的字。
-    // 链路已确认断开时直接跳过：`close()` 里发送 + 刷新各带 5 秒超时，
-    // 对一条半死连接最坏再卡 10 秒，界面会一直停在「录音中」。
-    if link_broken {
-        log::log("链路已断开，跳过发送关闭帧");
-    } else if let Err(e) = client.close().await {
-        log::log(format!("发送关闭帧失败（不影响本次识别结果）：{e:#}"));
-    }
-    // 发关闭帧期间（最多 5 秒）界面还停在「识别中」，这段里按的 Esc 必须算数：
-    // 不能等关闭帧发完就照常把结果打进光标。
+    // 交付前再确认一次取消：不能因为连接收尾吞掉 Esc。
     if drain_pending_commands(rx, shared) {
         return finish_cancelled(shared, rx, &mut typer, client, &cfg, sent_samples);
     }
-    drop(client);
+    // 关闭帧的发送/刷新各带 5 秒超时：放到后台，不阻塞最终文字交付与界面回空闲。
+    // 失败只记日志；结果已经拿到了，收尾礼仪不影响主人这次的字。
+    // 链路已确认断开时跳过（直接释放）。
+    if link_broken {
+        log::log("链路已断开，跳过发送关闭帧");
+        drop(client);
+    } else {
+        tokio::spawn(async move {
+            if let Err(e) = client.close().await {
+                log::log(format!("发送关闭帧失败（不影响本次识别结果）：{e:#}"));
+            }
+        });
+    }
 
     shared.update(|s| {
         // 测试识别的结果单独留在快照里给底部状态行回显（正常录音结果只打进
@@ -1221,17 +1340,9 @@ async fn run_session(
         // 注入失败：错误照报，但结果已经放进剪贴板了（理由同上）
         Delivery::Failed(message) => shared.fail(message),
     }
-    // 记账：只有正式使用的成功识别才写历史（测试识别、Esc 取消、中途失败的会话
-    // 都在前面提前返回了，走不到这里）。放在交付之后写盘：既不耽误文字立刻
-    // 打进光标处，又保证哪怕注入失败（结果已在剪贴板里）也算数。
-    if let Err(e) =
-        shared
-            .history()
-            .record_checked(history::now_local_timestamp(), recorded, text.clone())
-    {
-        log::log(format!("历史记录保存失败：{e}"));
-        shared.notice(format!("本次识别成功，但历史记录保存失败：{e}"));
-    }
+    // 记账：先更新内存里的历史（界面立刻可见），磁盘写盘交给后台线程；
+    // 放在交付之后，保证哪怕注入失败（结果已在剪贴板里）也算数。
+    shared.record_history(history::now_local_timestamp(), recorded, text.clone());
     // 函数结束前的最后一道清队列：发关闭帧、交付文字的那几秒里主人又按下的快捷键，
     // 同样不能被 worker 当成一次新会话（见 `discard_tail_commands`）。
     discard_tail_commands(rx, shared);
@@ -1338,7 +1449,7 @@ fn record_perf_session(
 ) {
     let provider: Provider = cfg.provider;
     let model = provider.active_model(cfg);
-    shared.perf().record_session_with_chars(
+    shared.perf().record_session_queued(
         provider,
         &model,
         audio_ms,
@@ -1347,6 +1458,7 @@ fn record_perf_session(
         final_response.map(duration_ms),
         u64::try_from(chars).unwrap_or(u64::MAX),
     );
+    shared.notify_persistence();
 }
 
 /// 把底层错误文本按当前服务商的密钥脱敏并翻译成主人能看懂的两组字
@@ -1557,16 +1669,14 @@ async fn deliver_after_failure(
             // 测试模式：结果只回显在设置窗底部的状态行里，一个字都不许往外打
             format!("{reason}（已识别到的 {count} 字）")
         } else {
-            // 失败会话的文字也要能在「历史记录」里找回：交付提示会说“可在设置窗手动复制”，
-            // 剪贴板也可能随后被别的程序覆盖。只记历史，不计入成功统计。
-            if let Err(e) = shared.history().record_checked(
+            // 优先交付文字/剪贴板兜底；随后只更新内存历史并通知后台写盘（只记历史，不计成功统计）。
+            let delivery = deliver_result(shared, cfg, typer, text).await;
+            shared.record_history(
                 history::now_local_timestamp(),
                 recorded,
                 text.to_string(),
-            ) {
-                log::log(format!("失败会话的历史记录保存失败：{e}"));
-            }
-            match deliver_result(shared, cfg, typer, text).await {
+            );
+            match delivery {
                 Delivery::Typed { clipboard } => {
                     let extra = match clipboard {
                         None => String::new(),
@@ -2770,6 +2880,109 @@ mod tests {
         assert!(matches!(outcome, PluginTextResult::Text(t) if t == "HELLO"));
         assert!(!shared.snapshot().plugin_processing);
         mgr.shutdown();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 后台写盘：内存立即可见、flush 后按顺序落盘、退出/析构时自动收尾，清空不被旧写入复活。
+    #[test]
+    fn background_persistence_flushes_on_exit_and_keeps_order() {
+        let base = test_plugin_dir("persist-stage6");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let hist_path = base.join("history.json");
+        let perf_path = base.join("perf.json");
+        let cfg = Config::default();
+
+        {
+            let shared = Shared::with_storage(
+                egui::Context::default(),
+                History::load_from(hist_path.clone()),
+                crate::perf::Perf::load_from(perf_path.clone()),
+            );
+            shared.record_history(
+                "2026-12-29 10:00:00".into(),
+                Duration::from_secs(1),
+                "第一句😀".into(),
+            );
+            shared.record_history(
+                "2026-12-29 10:00:01".into(),
+                Duration::from_secs(1),
+                "第二句𠮷".into(),
+            );
+            record_perf_session(
+                &shared,
+                &cfg,
+                1000,
+                Outcome::Success,
+                Some(Duration::from_millis(100)),
+                Some(Duration::from_millis(200)),
+                3,
+            );
+            record_perf_session(
+                &shared,
+                &cfg,
+                2000,
+                Outcome::Success,
+                Some(Duration::from_millis(300)),
+                Some(Duration::from_millis(400)),
+                5,
+            );
+            assert_eq!(shared.history().entries()[0].text, "第二句𠮷");
+            assert_eq!(shared.perf().snapshot().successes, 2);
+            shared.flush_persistence();
+            let reloaded_h = History::load_from(hist_path.clone());
+            let entries = reloaded_h.entries();
+            let texts: Vec<&str> = entries.iter().map(|e| e.text.as_str()).collect();
+            assert_eq!(texts, vec!["第二句𠮷", "第一句😀"]);
+            let snap = crate::perf::Perf::load_from(perf_path.clone()).snapshot();
+            assert_eq!(snap.successes, 2);
+            assert_eq!(snap.models[0].audio_ms, 3000);
+            assert_eq!(snap.models[0].chars, 8);
+        }
+
+        // 程序退出路径的兜底：不显式 flush，Shared 析构时也必须把后台待写内容写完
+        {
+            let shared = Shared::with_storage(
+                egui::Context::default(),
+                History::load_from(hist_path.clone()),
+                crate::perf::Perf::load_from(perf_path.clone()),
+            );
+            shared.record_history(
+                "2026-12-29 10:00:02".into(),
+                Duration::from_secs(1),
+                "退出前第三条".into(),
+            );
+            record_perf_session(
+                &shared,
+                &cfg,
+                500,
+                Outcome::Success,
+                Some(Duration::from_millis(50)),
+                Some(Duration::from_millis(60)),
+                2,
+            );
+        }
+        let reloaded_h = History::load_from(hist_path.clone());
+        assert_eq!(reloaded_h.entries().len(), 3);
+        assert_eq!(reloaded_h.entries()[0].text, "退出前第三条");
+        let snap = crate::perf::Perf::load_from(perf_path.clone()).snapshot();
+        assert_eq!(snap.successes, 3);
+        assert_eq!(snap.models[0].audio_ms, 3500);
+
+        // 有待写盘记录时清空：后台写入/收尾不能把旧记录复活
+        let shared = Shared::with_storage(
+            egui::Context::default(),
+            History::load_from(hist_path.clone()),
+            crate::perf::Perf::load_from(perf_path.clone()),
+        );
+        shared.record_history(
+            "2026-12-29 10:00:03".into(),
+            Duration::from_secs(1),
+            "待清理".into(),
+        );
+        shared.history().clear().unwrap();
+        shared.flush_persistence();
+        assert!(History::load_from(hist_path.clone()).entries().is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 
