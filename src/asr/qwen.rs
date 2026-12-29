@@ -27,6 +27,8 @@ pub struct Qwen {
     outgoing: Vec<Message>,
     /// 已经发出 finish-task：之后即使再收到定稿结果，也不能再发 continue-task。
     finish_sent: bool,
+    /// 实际收到服务端 `task-finished` 时的单调时钟时间，用于计算连接空闲起点。
+    finished_at: Option<std::time::Instant>,
 }
 
 impl Qwen {
@@ -51,7 +53,13 @@ impl Qwen {
             pending_context: Vec::new(),
             outgoing: Vec::new(),
             finish_sent: false,
+            finished_at: None,
         }
+    }
+
+    /// 收到 `task-finished` 时记录的单调时钟时间（仅任务正常结束时有值）。
+    pub fn task_finished_at(&self) -> Option<std::time::Instant> {
+        self.finished_at
     }
 
     fn context_active(&self) -> bool {
@@ -183,6 +191,9 @@ impl Qwen {
             _ => return Parsed::Ignored,
         };
         let parsed = parse_json(&text, &mut self.ready);
+        if matches!(parsed, Parsed::Finished) {
+            self.finished_at.get_or_insert_with(std::time::Instant::now);
+        }
         if let Parsed::Text {
             kind: Kind::Final,
             text,
@@ -1110,5 +1121,36 @@ mod tests {
             Parsed::Error(e) => assert!(e.contains("request timeout")),
             _ => panic!("应报错"),
         }
+    }
+
+    /// `task-finished` 真正到达并解析为 Finished 时才记录单调时钟结束时间；
+    /// 仅收到 Close 帧的异常/普通关闭不能冒充 `task-finished` 计时。
+    #[test]
+    fn task_finished_records_monotonic_finish_time_but_close_does_not() {
+        let mut q = Qwen::new(&QwenConfig::default(), &Options::default(), &[]);
+        assert!(q.task_finished_at().is_none());
+        let before = std::time::Instant::now();
+        assert!(matches!(
+            q.parse(Message::text(r#"{"header":{"event":"task-started"}}"#)),
+            Parsed::Ignored
+        ));
+        assert!(q.task_finished_at().is_none(), "task-started 不能开始计时");
+        assert!(matches!(
+            q.parse(Message::text(r#"{"header":{"event":"task-finished"}}"#)),
+            Parsed::Finished
+        ));
+        let finished_at = q.task_finished_at().expect("task-finished 必须记录时间");
+        assert!(finished_at >= before);
+        assert!(finished_at <= std::time::Instant::now());
+
+        let mut closed = Qwen::new(&QwenConfig::default(), &Options::default(), &[]);
+        assert!(matches!(
+            closed.parse(Message::Close(None)),
+            Parsed::Finished
+        ));
+        assert!(
+            closed.task_finished_at().is_none(),
+            "只收到 Close 未收到 task-finished 时不能记录结束时间"
+        );
     }
 }

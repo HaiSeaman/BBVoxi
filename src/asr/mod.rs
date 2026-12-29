@@ -232,6 +232,14 @@ impl Backend {
             q.restore_outgoing(messages);
         }
     }
+
+    /// 实际收到并确认 `task-finished` 的单调时钟时间（目前仅千问协议支持记录）。
+    fn task_finished_at(&self) -> Option<std::time::Instant> {
+        match self {
+            Backend::Qwen(q) => q.task_finished_at(),
+            Backend::Doubao(_) | Backend::Tencent(_) => None,
+        }
+    }
 }
 
 /// 一条已经建立并完成握手的 WebSocket 连接
@@ -246,6 +254,8 @@ struct WsConn {
     /// future；Close 帧先暂存在这里，下次 `recv()` 补发回执后再交给会话，避免
     /// 「帧已取出却随 future 一起丢掉」。
     pending_close: Option<Message>,
+    /// 是否已收到服务端发来的 Close 帧（独立于 pending_close/队列清理，永久标记不可复用）。
+    peer_closed: bool,
 }
 
 impl WsConn {
@@ -286,6 +296,7 @@ impl WsConn {
             reader,
             backend: build_backend(cfg, recent_newest_first),
             pending_close: None,
+            peer_closed: false,
         };
         conn.handshake().await?;
         Ok(conn)
@@ -317,12 +328,20 @@ impl WsConn {
     }
 
     /// 同一 WebSocket 连接准备承载下一轮千问识别任务前：
-    /// 只允许空的或仅心跳控制帧的干净状态；Close/残留业务帧/读任务退出都视为不可复用。
+    /// 只允许空的或仅心跳控制帧的干净状态；已收到 Close / 残留业务帧 / 读任务退出都视为不可复用。
     fn prepare_for_reuse(&mut self) -> Result<()> {
-        if self.pending_close.is_some() || self.reader.is_finished() || self.msgs.is_closed() {
+        if self.peer_closed
+            || self.pending_close.is_some()
+            || self.reader.is_finished()
+            || self.msgs.is_closed()
+        {
             bail!("旧连接已失效");
         }
         while let Ok(msg) = self.msgs.try_recv() {
+            if matches!(msg, Message::Close(_)) {
+                self.peer_closed = true;
+                bail!("旧连接收到关闭帧");
+            }
             if !matches!(msg, Message::Ping(_) | Message::Pong(_)) {
                 bail!("旧连接有残留帧或已关闭");
             }
@@ -385,6 +404,8 @@ impl WsConn {
         }
         let msg = self.msgs.recv().await?;
         if matches!(msg, Message::Close(_)) {
+            // 永久标记对端已关闭：即使 pending_close 随后被取走/队列清空，也不可再复用。
+            self.peer_closed = true;
             self.pending_close = Some(msg);
             self.flush_close_reply().await;
             return self.pending_close.take();
@@ -636,6 +657,7 @@ impl ReusableQwenConn {
         cfg.provider == Provider::Qwen
             && self.identity == QwenIdentity::from_config(cfg)
             && now.saturating_duration_since(self.idle_since) < QWEN_REUSE_IDLE_TIMEOUT
+            && !self.conn.peer_closed
             && self.conn.pending_close.is_none()
             && !self.conn.reader.is_finished()
             && !self.conn.msgs.is_closed()
@@ -696,18 +718,29 @@ impl AsrClient {
         Self::connect(cfg, recent_newest_first).await
     }
 
-    /// 仅在任务正常完成（task-finished 且无服务端错误）后，把健康连接交给下一次千问识别复用；
-    /// 条件不满足时把原 client 交还调用方，走原有 Close 帧收尾流程。
-    pub fn into_reusable_qwen(mut self, cfg: &Config) -> QwenReuse {
-        if cfg.provider != Provider::Qwen
-            || !self.state.done
-            || self.state.last_error.is_some()
-            || self.conn.prepare_for_reuse().is_err()
-        {
+    /// 仅在任务正常完成（实际收到 task-finished 且无服务端错误）后，把健康连接交给下一次千问识别复用；
+    /// 空闲时间从收到 `task-finished` 的时刻算起，若此时已超过 45 秒（如插件处理耗时太久）则直接丢弃，
+    /// 由调用方走原有 Close 帧收尾流程，下次重新建连。
+    pub fn into_reusable_qwen(self, cfg: &Config) -> QwenReuse {
+        self.into_reusable_qwen_at(cfg, std::time::Instant::now())
+    }
+
+    fn into_reusable_qwen_at(mut self, cfg: &Config, now: std::time::Instant) -> QwenReuse {
+        if cfg.provider != Provider::Qwen || !self.state.done || self.state.last_error.is_some() {
+            return QwenReuse::Close(self);
+        }
+        let Some(idle_since) = self.conn.backend.task_finished_at() else {
+            // 未真正收到 task-finished（例如仅收到 Close 帧就结束）：禁止进入复用槽位。
+            return QwenReuse::Close(self);
+        };
+        if now.saturating_duration_since(idle_since) >= QWEN_REUSE_IDLE_TIMEOUT {
+            crate::log::log("千问连接自 task-finished 起已空闲超过 45 秒，丢弃旧连接");
+            return QwenReuse::Close(self);
+        }
+        if self.conn.prepare_for_reuse().is_err() {
             return QwenReuse::Close(self);
         }
         let identity = QwenIdentity::from_config(cfg);
-        let idle_since = std::time::Instant::now();
         let AsrClient { conn, .. } = self;
         QwenReuse::Reusable(ReusableQwenConn {
             identity,
@@ -1288,6 +1321,7 @@ mod tests {
                 reader,
                 backend: build_backend(&cfg, &[]),
                 pending_close: None,
+                peer_closed: false,
             },
             state: Transcript::default(),
         }
@@ -1425,9 +1459,14 @@ mod tests {
             matches!(close, Message::Close(_)),
             "应当收到服务端 Close 帧"
         );
+        assert!(client.conn.peer_closed, "收到 Close 必须标记不可复用");
         assert!(client.handle(close).is_none());
         assert!(client.state.done, "收到 Close 后会话必须结束");
         assert!(client.state.last_error.is_none());
+        assert!(
+            client.conn.backend.task_finished_at().is_none(),
+            "仅收到 Close 未收到 task-finished，不能记录正常结束时间"
+        );
         assert_eq!(client.take_result(), "今天天气不错。");
         assert!(
             tokio::time::timeout(Duration::from_secs(5), server)
@@ -1452,6 +1491,12 @@ mod tests {
             .expect("等待 Close 帧超时")
             .expect("连接意外结束");
         assert!(matches!(close, Message::Close(_)));
+        assert!(client.conn.peer_closed, "异常 Close 同样必须标记不可复用");
+        assert!(client.conn.prepare_for_reuse().is_err());
+        assert!(
+            client.conn.backend.task_finished_at().is_none(),
+            "异常结束路径没有 task-finished，不能记录正常结束时间"
+        );
         assert!(client.handle(close).is_none());
         assert!(client.state.done);
         let err = client
@@ -1615,7 +1660,9 @@ mod tests {
     /// 本地 Mock 千问 WebSocket：同一条连接串行处理两轮
     /// run-task → task-started → result-generated → finish-task → task-finished，
     /// 返回收到的两个 task_id。
-    async fn spawn_qwen_serial_reuse_server() -> (
+    async fn spawn_qwen_serial_reuse_server(
+        rounds: usize,
+    ) -> (
         std::net::SocketAddr,
         tokio::sync::oneshot::Receiver<Vec<String>>,
         tokio::task::JoinHandle<()>,
@@ -1632,7 +1679,7 @@ mod tests {
                 .expect("Mock 服务端 WS 握手失败");
             let texts = ["第一轮", "第二轮"];
             let mut task_ids: Vec<String> = Vec::new();
-            for text in texts {
+            for text in texts.into_iter().take(rounds) {
                 let task_id = loop {
                     let msg = tokio::time::timeout(Duration::from_secs(3), ws.next())
                         .await
@@ -1704,7 +1751,7 @@ mod tests {
     /// 复用后不重新建连、新 Transcript 状态独立、不携带上一轮文本。
     #[tokio::test]
     async fn qwen_reuses_one_websocket_for_serial_tasks_with_fresh_state() {
-        let (addr, ids_rx, server) = spawn_qwen_serial_reuse_server().await;
+        let (addr, ids_rx, server) = spawn_qwen_serial_reuse_server(2).await;
         let mut cfg = Config {
             provider: Provider::Qwen,
             ..Config::default()
@@ -1722,10 +1769,19 @@ mod tests {
             let _ = first.handle(msg);
         }
         assert_eq!(first.take_result(), "第一轮");
+        let task_finished_at = first
+            .conn
+            .backend
+            .task_finished_at()
+            .expect("收到 task-finished 必须记录实际结束时间");
         let slot = match first.into_reusable_qwen(&cfg) {
             QwenReuse::Reusable(slot) => slot,
             QwenReuse::Close(_) => panic!("正常完成的千问连接应可复用"),
         };
+        assert_eq!(
+            slot.idle_since, task_finished_at,
+            "复用空闲计时必须从实际 task-finished 到达时刻开始"
+        );
         let now = slot.idle_since;
         assert!(slot.is_usable_at(&cfg, now), "同配置下应可复用");
         assert!(
@@ -1770,5 +1826,94 @@ mod tests {
             .await
             .expect("等待 Mock 服务端退出超时")
             .expect("Mock 服务端任务异常");
+    }
+
+    /// 插件处理等耗时导致从实际 task-finished 到保留逻辑已满 45 秒：
+    /// 必须直接丢弃旧连接（走 Close 收尾），不能放入复用槽位。
+    #[tokio::test]
+    async fn qwen_reuse_discards_connection_expired_since_task_finished() {
+        let (addr, ids_rx, server) = spawn_qwen_serial_reuse_server(1).await;
+        let mut cfg = Config {
+            provider: Provider::Qwen,
+            ..Config::default()
+        };
+        cfg.qwen.base_url = format!("ws://{addr}");
+        cfg.qwen.api_key = "sk-local-expire-test".into();
+        let mut client = AsrClient::connect(&cfg, &[]).await.expect("首次连接应成功");
+        client.finish().await.expect("结束指令");
+        while !client.state.done {
+            let msg = tokio::time::timeout(Duration::from_secs(3), client.recv())
+                .await
+                .expect("等待 task-finished 超时")
+                .expect("连接意外关闭");
+            let _ = client.handle(msg);
+        }
+        let finished_at = client
+            .conn
+            .backend
+            .task_finished_at()
+            .expect("必须记录 task-finished 时间");
+        // 模拟插件处理耗时达到 45 秒，不实际 sleep。
+        match client.into_reusable_qwen_at(&cfg, finished_at + QWEN_REUSE_IDLE_TIMEOUT) {
+            QwenReuse::Close(mut client) => {
+                let _ = client.close().await;
+            }
+            QwenReuse::Reusable(_) => panic!("自 task-finished 起已满 45 秒的连接不能复用"),
+        }
+        let ids = tokio::time::timeout(Duration::from_secs(3), ids_rx)
+            .await
+            .expect("等待服务端 task_id 超时")
+            .expect("服务端提前结束");
+        assert_eq!(ids.len(), 1);
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("等待 Mock 服务端退出超时")
+            .expect("Mock 服务端任务异常");
+    }
+
+    /// 服务端发送 Close 帧结束会话后：peer_closed 永久置位，即使没有残留队列，
+    /// prepare_for_reuse/into_reusable_qwen 也必须拒绝复用。
+    #[tokio::test]
+    async fn qwen_connection_that_received_close_is_never_reusable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定本地测试端口失败");
+        let addr = listener.local_addr().expect("读取本地测试端口失败");
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("未接到连接");
+            let mut ws = tokio_tungstenite::accept_async(tcp)
+                .await
+                .expect("WS 握手失败");
+            ws.send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Normal,
+                reason: "".into(),
+            })))
+            .await
+            .expect("发送 Close 失败");
+            let _ = ws.next().await;
+        });
+
+        let mut client = connect_test_client(addr).await;
+        let msg = tokio::time::timeout(Duration::from_secs(3), client.recv())
+            .await
+            .expect("等待 Close 超时")
+            .expect("连接意外结束");
+        assert!(matches!(msg, Message::Close(_)));
+        assert!(client.conn.peer_closed, "收到 Close 必须立即标记不可复用");
+        assert!(
+            client.conn.prepare_for_reuse().is_err(),
+            "已收到对端 Close 的连接禁止复用"
+        );
+        let _ = client.handle(msg);
+        assert!(client.conn.backend.task_finished_at().is_none());
+        let cfg = Config {
+            provider: Provider::Qwen,
+            ..Config::default()
+        };
+        match client.into_reusable_qwen(&cfg) {
+            QwenReuse::Close(_) => {}
+            QwenReuse::Reusable(_) => panic!("收到 Close 的连接绝不能进入复用槽位"),
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
     }
 }
