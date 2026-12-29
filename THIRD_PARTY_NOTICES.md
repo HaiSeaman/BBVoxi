@@ -1,6 +1,6 @@
 # BBVoxi 第三方组件、版权与许可证声明
 
-适用范围：BBVoxi **1.10.3**（含 AI 翻译插件 **1.0.1**）源码仓库与发布的可执行文件。
+适用范围：BBVoxi **1.10.4**（含 AI 翻译插件 **1.0.1**）源码仓库与发布的可执行文件。
 BBVoxi 自身代码以 **GPL-3.0-or-later** 发布，完整条款见根目录 [LICENSE](./LICENSE)（GNU 官方 `gpl-3.0.txt` 原文，SHA-256 `3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986`）。
 
 本文件汇总随项目分发的主要第三方组件、内嵌素材与对应许可证。各组件的版权归各自作者所有；**具体许可证与版本以 `Cargo.lock` 锁定的实际依赖版本为准**。
@@ -12,6 +12,7 @@ BBVoxi 自身代码以 **GPL-3.0-or-later** 发布，完整条款见根目录 [L
 | **libximep2p**（`xime-p2p`、`xime-sync-domain`） | Git 提交 `db9dbc8f8d5b77d53d746524bf30cb0a8c05317b`（crate 声明版本 `0.1.0`） | **GPL-3.0-or-later** | 设备互联和加密通信：官方配对、局域网设备发现、Noise IK 会话、剪贴板 `Profile` 与文本 Hash |
 | **egui / eframe**（含 `emath`、`epaint`、`ecolor` 等同仓 crate） | `0.35.0` | **MIT OR Apache-2.0** | 设置界面、窗口与 OpenGL 绘制 |
 | **image** | `0.25.10` | **MIT OR Apache-2.0** | v1.8.1 WebDAV 图片剪贴板：PNG/JPEG/GIF/WebP/BMP 解码、无损 PNG 编码、尺寸读取 |
+| **webpki-roots** | `0.26.11`（同时由 `tokio-tungstenite` 锁定使用） | **CDLA-Permissive-2.0** | v1.10.4 新增直接依赖：Mozilla 根证书库，与 `rustls` 共享进程级 TLS ClientConfig（与 `tokio-tungstenite` 原有根证书来源一致） |
 | **XIME `webdav-clipboard-sync` 插件（仅协议参考，非依赖）** | 官方插件索引 `1.1.0`（未复制源码） | **GPL-3.0** | WebDAV 剪贴板同步数据协议（`current.json` / `blobs` / Profile JSON / 设置字段 `pull_interval_seconds`）参考；本项目为独立 Rust 实现 |
 | **内置字体（悬浮条计时子集）** | `assets/fonts/BBVoxiHudDigits.ttf`（M PLUS Rounded 1c ExtraBold 子集，仅数字与冒号） | **SIL OFL 1.1** | 悬浮条计时数字与冒号；许可证原文 [assets/fonts/OFL.txt](./assets/fonts/OFL.txt) |
 | **epaint_default_fonts**（egui 默认字体内嵌资源：Hack、Ubuntu-Light、NotoEmoji、emoji-icon-font） | `0.35.0` | `(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0`（Hack 随包另含 Bitstream Vera 许可；emoji-icon-font 为 MIT） | egui `default_fonts` 特性随程序编入的界面默认字体与 Emoji 回退字体 |

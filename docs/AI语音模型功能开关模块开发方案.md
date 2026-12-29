@@ -3,7 +3,7 @@
 > 目标：把三家语音识别服务**官方真实支持**的可调功能，做成软件里看得见、拨得动、拨了真生效的开关；
 > 同时把现在那些「拨了也不接线」的假开关修掉。
 >
-> 核对时间：2026-12-15；最新增补：2026-12-28（v1.10.3 见 §三十一；v1.10.2 见 §三十；v1.10.1 见 §二十九；v1.10.0 修订见 §二十八；v1.10.0 见 §二十七；v1.9.2 见 §二十六；v1.9.1 见 §二十五；v1.9.0 见 §二十四；v1.8.2 见 §二十三；v1.8.1 见 §二十二；v1.8.0 见 §二十一）。官方文档随时会变，所有结论都标了来源链接（见文末）。
+> 核对时间：2026-12-15；最新增补：2026-12-29（v1.10.4 见 §三十二；v1.10.3 见 §三十一；v1.10.2 见 §三十；v1.10.1 见 §二十九；v1.10.0 修订见 §二十八；v1.10.0 见 §二十七；v1.9.2 见 §二十六；v1.9.1 见 §二十五；v1.9.0 见 §二十四；v1.8.2 见 §二十三；v1.8.1 见 §二十二；v1.8.0 见 §二十一）。官方文档随时会变，所有结论都标了来源链接（见文末）。
 >
 > **状态：已实施，随 v1.5.0（2026-12-15）发布。** 实施结果与偏差记录见 §5.4 与 §7 的说明；
 > 实际测试为 258 条通过 / 0 失败 / 8 条标 `ignore` 的手动用例。
@@ -1318,3 +1318,17 @@ HMAC-SHA1 签名；而 **腾讯云 TokenHub 大模型服务平台**的语音识�
 - **配置抢救增强（`src/config.rs`）**：本机 `config.json` 单字段类型损坏时逐叶子试装保留合法设置，不再清空本机 WebDAV 密码密文；所有原有 ASR 字段（`provider`、`qwen.*`、`doubao.*`、`tencent.*`、各识别选项开关）走与正常读取一致的 `normalize_*` / `migrate` / `trim_text_fields` 后处理，不会绕过参数归一化。
 - **验证（v1.10.3）**：`cargo fmt --all -- --check` 通过；`cargo clippy --all-targets --locked -- -D warnings` 零警告；`cargo test --locked` **704 passed / 0 failed / 14 ignored**（v1.10.2 为 688/14，净增 16 项回归测试，含主题 WCAG 对比度、色板网格点击、持久钩子回滚与插件/持久手势冲突拦截）；`cargo build --release --locked` 成功（本机 Rust 1.100.1）；本地产物 `dist\BBVoxi.exe`（发布与打包统一固定命名，不带版本号后缀），**11,621,376 字节**，SHA-256 `FE1CF33EF085390FDC887B1D125775B0FFBDC43B4091AC5638D97F1F889D44F1`；`main`、Tag `1.10.3` 与 GitHub Release `1.10.3` 同步对齐。详见 [RELEASE_v1.10.3.md](./RELEASE_v1.10.3.md)、[版本简介](./v1.10.3-版本简介.md) 与 [实现报告](./护眼主题与排版皮肤及稳定性优化实现报告-v1.10.3.md)。
 - **降级提醒与未实测项**：选了新主题（`light_blue`/`beige`/`light_green`）后若退回 ≤1.10.2 旧版，旧版 serde 不认识新主题名会判配置解析失败走旧抢救逻辑（降级前请先切回浅紫/深色）；未做真机 GUI 人工点击验收与真实 API Key 在线识别回归（本版 ASR 零改动）；14 条 ignored 手动用例未运行。
+
+---
+
+## 三十二、v1.10.4 补充：ASR 核心优化与稳定性（2026-12-29，当前实现）
+
+> 本节是 v1.10.4 的现行状态说明。三家（千问 / 豆包 / 混元 (腾讯云)）的认证方式、接口地址、模型名、请求参数、功能开关字段与界面开关映射**均未改变**；§十九～§三十一 中的开关协议与参数映射继续有效。主程序配置版本仍为 3（`CURRENT_VERSION = 3`），`perf.json` 仍为 4，`history.json` 格式不变；直接依赖 23→24，仅新增 `webpki-roots = "0.26"`（与 `tokio-tungstenite` 已锁定的 Mozilla 根证书库同版本，用于共享 TLS `ClientConfig`）；AI 翻译插件仍为 1.0.1（协议 `api_version = 1` 不变）。完整记录见 [RELEASE_v1.10.4.md](./RELEASE_v1.10.4.md)、[版本简介](./v1.10.4-版本简介.md)、[ASR性能优化与稳定性修复实现报告-v1.10.4.md](./ASR性能优化与稳定性修复实现报告-v1.10.4.md) 与 [版本历史](./版本历史.md)。
+
+- **豆包 50ms 分帧与音频 JSON 直拼（`src/audio.rs`、`src/session.rs`、`src/asr/doubao.rs`）**：新增 `DOUBAO_FRAME_SAMPLES = 800`（16kHz 单声道 × 50ms），豆包会话采集/发送使用 800 采样帧；千问/腾讯继续 `FRAME_SAMPLES = 1600`（100ms）。采集队列容量按样本固定约 16 秒（豆包 320 帧、其他 160 帧），收尾补发节奏按服务商帧长 50ms/100ms 计算；豆包 `audio_messages` 直接拼装合法 JSON 文本（字段均为安全 ASCII：事件名、UUID、Base64），省去 `serde_json::Value` 中间树与二次序列化复制，空帧仍不发送。豆包 50ms 仍在官方建议的 20～100ms 分包区间内，不改变模型/延迟档位/参数映射。
+- **千问 WebSocket 串行复用与 TLS 启动优化（`src/asr/mod.rs`、`src/session.rs`、`Cargo.toml`）**：按官方 `task-finished` 后新 `task_id` 同连接串行复用协议，在常驻会话 worker 本地保留单条健康空闲连接（`ReusableQwenConn`，不引入全局池或后台清理线程）；复用前校验服务商/地址/API Key/模型、45 秒空闲上限、reader/队列/`peer_closed` 状态，并重建全新 `Qwen` 后端与 `Transcript`。`Qwen.finished_at` 以实际解析到 `task-finished` 时的单调时钟 `Instant` 为起点，插件处理等耗时导致超 45 秒时丢弃旧连接重新建连。新增 `peer_closed` 永久标记：收到服务端 Close（含队列清理遇到 Close）立即禁止复用，`prepare_for_reuse` / `is_usable_at` 双重检查。进程级共享 `rustls::ClientConfig`（`OnceLock<Arc<ClientConfig>>`，复用根证书构建与 rustls 会话票据缓存；仅复用客户端配置与票据缓存，不复用 TCP/TLS/WebSocket 连接），连接启用 `TCP_NODELAY`（`disable_nagle=true`）；新增直接依赖 `webpki-roots = "0.26"`。
+- **WebSocket Close 帧回执竞态修复（`src/asr/mod.rs`）**：`WsConn::recv()` 读到 Close 先暂存到 `pending_close` 再发送/刷新回执；若回执期间外层 future 被取消，下次 `recv()` 会补发回执并交付同一 Close 帧；`flush_close_reply()` 仅 flush 已排队的 Close 应答且可重入，仍受 `SEND_TIMEOUT` 5 秒上限约束，不增加等待、不影响 Stop/Cancel 优先级；新增本地真实 WebSocket 生命周期测试覆盖正常/异常关闭、`pending_live` 取消与 Stop/Cancel 响应。
+- **程序退出取消与尾帧竞态（`src/session.rs`）**：命令通道关闭（程序退出/worker 停止）在实时录音循环、尾帧等待、最终等待、收尾 `drain_pending_commands`、插件处理中均按取消处理，停止采集、丢弃连接、不交付文字/剪贴板/历史；会话尾帧等待上限由 300ms 调整为 400ms（覆盖采集线程 50ms 轮询 + `TAIL_WAIT_BEFORE_DROP` 300ms + 50ms 余量），避免无回调设备上会话先丢弃接收端导致尾帧丢失；新增 `closed_command_channel_is_treated_as_shutdown_cancel` 测试。
+- **实时输入/会话与后台持久化（`src/session.rs`、`src/history.rs`、`src/perf.rs`）**：连续中间结果先入 `pending_live` 合并、等已排队识别消息处理完仅同步一次屏幕，主循环 `biased` 优先响应 Stop/Cancel；历史与性能统计通知常驻后台写盘线程、dirty 失败保留重试、临时文件原子替换、清空/恢复替换与写盘共用 `write_lock`；Close 帧发送与写盘移出文字交付关键路径。`src/injector.rs` 生产 SendInput 批大小定型 `BATCH_UNITS = 64` UTF-16 单元（首批 59/后续 64，退格同口径），`src/typer.rs` 增加无 `\r` 快速路径、`diff_ignoring_cr`、`truncate_sent_by_units` 与缓冲复用，`Transcript::display_text` 双指针归并；新增测试专用 `src/bench.rs`（含 ignored 真实 SendInput 16/32/64 对比基准）。
+- **Bug/安全修复与验证（v1.10.4）**：插件文本处理返回空串/纯空白/非法结构按失败回退原文（不再吞识别原文）；自动更新强制有效 64 位十六进制 SHA-256（缺失/非 sha256/格式非法/不一致均删包拒绝安装并提示手动下载）。`cargo test --all-targets` / `cargo test --locked` **769 passed / 0 failed / 21 ignored**（v1.10.3 为 704/14，净增 65 项；ignored 增加为新增真实桌面基准/探针，默认不运行）；`cargo clippy --all-targets -- -D warnings` 零警告；`cargo test --release --no-run` 通过；本地产物 `dist\BBVoxi.exe`（固定名称）11,643,904 字节，SHA-256 `0F132AC5F6487330988A473087DBD7EFE7E5A27B612A58A1A44289BF6AA366D6`；AI 翻译插件未改动，沿用 **85 passed / 0 failed / 1 ignored**。
+- **未实测项与降级**：未运行 ignored 的真实桌面 SendInput 基准、真实麦克风/联网探针；未做真实 ASR 服务端长时间压测与真机 GUI 验收；千问连接复用/45 秒过期/Close 禁止复用均由本地 `127.0.0.1` Mock WebSocket 与纯逻辑测试验证。本版未新增配置枚举或存储格式，可正常退回 1.10.3；仓库 `cargo fmt --check` 存在历史遗留差异（非本版引入，本版新增/修改代码已按 rustfmt 格式化）。

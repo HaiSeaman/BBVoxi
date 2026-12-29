@@ -31,7 +31,10 @@ name = "bbvoxi"
 # 放弃修改未还原持久输入钩子、插件语音快捷键与持久手势冲突、测试唤醒事件与正式版同名等 5 处问题。
 # 本地打包与 GitHub 正式 Release 的 exe 统一固定命名为 BBVoxi.exe（版本号只显示在软件界面），
 # 自动更新 parse_release 优先匹配 BBVoxi.exe，兼容旧版 BBVoxi-<版本>.exe 与单 exe 回退。
-version = "1.10.3"
+# 1.10.4：实时输入/会话稳定性与 ASR 核心优化（后台写盘、合并实时中间结果、自动更新强制 SHA-256、
+# 插件空文本保留原文、SendInput 批大小 64 与基准、豆包 50ms 分帧、千问 WebSocket 复用与 Close/空闲计时修复、
+# 程序退出取消与尾帧等待 400ms；详见 docs/版本历史.md 与 docs/v1.10.4-版本简介.md）。
+version = "1.10.4"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "BBVoxi - Windows 语音输入法：按住快捷键说话，松开即自动输入；支持 XIME 设备互联、局域网 P2P 与 WebDAV 云端剪贴板同步（文字/图片）"
