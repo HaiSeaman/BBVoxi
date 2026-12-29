@@ -1302,6 +1302,68 @@ static ICON_ERR: &[u8] = include_bytes!("../assets/rgba32_err.bin");
 static ICON_WINDOW: &[u8] = include_bytes!("../assets/rgba128_window.bin");
 
 #[cfg(test)]
+mod bench;
+
+/// 测试专用分配计数：按线程开关统计分配次数与字节数，给性能基准提供客观数据。
+/// 只存在于测试二进制，不影响正式版本（正式版本没有 `#[global_allocator]`）。
+#[cfg(test)]
+mod test_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    pub struct CountingAlloc;
+
+    thread_local! {
+        static TRACK: Cell<bool> = const { Cell::new(false) };
+        static ALLOCS: Cell<u64> = const { Cell::new(0) };
+        static BYTES: Cell<u64> = const { Cell::new(0) };
+    }
+
+    fn note(size: usize) {
+        // 分配器里绝不能 panic，也不能在这里再触发堆分配：Cell + try_with 都是纯 TLS 访问
+        let _ = TRACK.try_with(|on| {
+            if on.get() {
+                let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+                let _ = BYTES.try_with(|b| b.set(b.get().saturating_add(size as u64)));
+            }
+        });
+    }
+
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            note(layout.size());
+            System.alloc(layout)
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            System.dealloc(ptr, layout)
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            note(layout.size());
+            System.alloc_zeroed(layout)
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            note(new_size);
+            System.realloc(ptr, layout, new_size)
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: CountingAlloc = CountingAlloc;
+
+    /// 在当前线程开启计数执行 `f`，返回 (结果, 分配次数, 分配字节数)。
+    pub fn measure<T>(f: impl FnOnce() -> T) -> (T, u64, u64) {
+        let _ = ALLOCS.try_with(|c| c.set(0));
+        let _ = BYTES.try_with(|b| b.set(0));
+        let _ = TRACK.try_with(|t| t.set(true));
+        let out = f();
+        let _ = TRACK.try_with(|t| t.set(false));
+        let allocs = ALLOCS.try_with(|c| c.get()).unwrap_or(0);
+        let bytes = BYTES.try_with(|b| b.get()).unwrap_or(0);
+        (out, allocs, bytes)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -8,7 +8,7 @@ pub mod tencent;
 use anyhow::{bail, Context, Result};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
@@ -409,7 +409,8 @@ impl Transcript {
                 if finished {
                     self.done = true;
                 }
-                // 内容没变（重复上报被挡住）就不回报，界面才不会跟着抖一下
+                // 内容没变（重复上报被挡住）就不回报，界面才不会跟着抖一下。
+                // 只有真的变了才拼装完整显示文本（旧实现每次先拼两遍再比对，句数多时纯属浪费）。
                 changed.then(|| (kind, self.display_text()))
             }
             Parsed::Finished => {
@@ -433,14 +434,11 @@ impl Transcript {
 
     /// 把一条文本并进累积状态，返回显示内容是否真的变了（重复上报返回 false）。
     fn apply_text(&mut self, kind: Kind, text: &str, id: Option<i64>) -> bool {
-        let before = self.display_text();
         match (kind, id) {
             (Kind::Final, Some(id)) => {
                 let existed = self.finals.contains_key(&id);
-                // 定稿进「该编号的最终槽位」：同号重复/修订都只替换这一句，不影响别的句子
-                self.finals.insert(id, text.to_string());
-                // 只清掉「这一句」的临时预览；其他句（尤其是后开始的下一句）的预览不能误清
-                self.partials.remove(&id);
+                let same_final = self.finals.get(&id).map(String::as_str) == Some(text);
+                let had_partial = self.partials.remove(&id).is_some();
                 if existed {
                     crate::log::log(format!(
                         "同号定稿再次上报（句子 #{id}），已替换为最新内容：{text}"
@@ -448,10 +446,29 @@ impl Transcript {
                 } else {
                     crate::log::log(format!("定稿（句子 #{id}）：{text}"));
                 }
+                let changed = !same_final || had_partial;
+                if !changed {
+                    return false;
+                }
+                // 定稿进「该编号的最终槽位」：同号重复/修订都只替换这一句，不影响别的句子
+                self.finals.insert(id, text.to_string());
+                self.rebuild_final_text();
+                // 只清掉「这一句」的临时预览；其他句（尤其是后开始的下一句）的预览不能误清
+                if had_partial {
+                    self.rebuild_partial_text();
+                }
+                true
             }
             (Kind::Final, None) => {
+                let changed = !text.is_empty() || !self.legacy_partial.is_empty();
+                if !changed {
+                    return false;
+                }
                 append_piece(&mut self.legacy_final, text);
                 self.legacy_partial.clear();
+                self.rebuild_final_text();
+                self.rebuild_partial_text();
+                true
             }
             (Kind::Partial, Some(id)) => {
                 // 已经定稿的句子又冒出一条"中间结果"，那是迟到的旧包；
@@ -464,50 +481,68 @@ impl Transcript {
                     return false;
                 }
                 self.partials.insert(id, text.to_string());
+                self.rebuild_partial_text();
+                true
             }
             (Kind::Partial, None) => {
                 if self.legacy_partial == text {
                     return false;
                 }
-                self.legacy_partial = text.to_string();
+                self.legacy_partial.clear();
+                self.legacy_partial.push_str(text);
+                self.rebuild_partial_text();
+                true
             }
         }
-        self.rebuild();
-        self.display_text() != before
     }
 
-    /// 按编号重算对外可见的定稿/临时文本（编号顺序 = 句子顺序）。
-    fn rebuild(&mut self) {
-        let mut final_text = String::new();
+    /// 按编号重算定稿文本（编号顺序 = 句子顺序）。复用已有字符串容量。
+    fn rebuild_final_text(&mut self) {
+        let mut out = std::mem::take(&mut self.final_text);
+        out.clear();
         for piece in self.finals.values() {
-            append_piece(&mut final_text, piece);
+            append_piece(&mut out, piece);
         }
-        append_piece(&mut final_text, &self.legacy_final);
-        self.final_text = final_text;
+        append_piece(&mut out, &self.legacy_final);
+        self.final_text = out;
+    }
 
-        let mut partial_text = String::new();
+    /// 按编号重算临时文本。复用已有字符串容量。
+    fn rebuild_partial_text(&mut self) {
+        let mut out = std::mem::take(&mut self.partial_text);
+        out.clear();
         for piece in self.partials.values() {
-            append_piece(&mut partial_text, piece);
+            append_piece(&mut out, piece);
         }
-        append_piece(&mut partial_text, &self.legacy_partial);
-        self.partial_text = partial_text;
+        append_piece(&mut out, &self.legacy_partial);
+        self.partial_text = out;
     }
 
     /// 实时显示的完整文本：按句子编号从前往后，每句有定稿显示定稿，否则显示该句临时结果；
     /// 最后再接没有编号的旧式文本。这样前后句交叉到达时顺序也不会乱。
+    /// 合并两张有序映射时双指针归并，不再为编号集合分配 BTreeSet。
     pub fn display_text(&self) -> String {
-        let mut merged = String::new();
-        let ids: BTreeSet<i64> = self
-            .finals
-            .keys()
-            .chain(self.partials.keys())
-            .copied()
-            .collect();
-        for id in ids {
-            if let Some(text) = self.finals.get(&id) {
-                append_piece(&mut merged, text);
-            } else if let Some(text) = self.partials.get(&id) {
-                append_piece(&mut merged, text);
+        let mut merged =
+            String::with_capacity(self.final_text.len() + self.partial_text.len() + 8);
+        let mut fi = self.finals.iter().peekable();
+        let mut pi = self.partials.iter().peekable();
+        loop {
+            let next_piece = match (fi.peek(), pi.peek()) {
+                (Some((fid, _)), Some((pid, _))) => match fid.cmp(pid) {
+                    std::cmp::Ordering::Less => fi.next().map(|(_, t)| t),
+                    std::cmp::Ordering::Greater => pi.next().map(|(_, t)| t),
+                    std::cmp::Ordering::Equal => {
+                        pi.next();
+                        fi.next().map(|(_, t)| t)
+                    }
+                },
+                (Some(_), None) => fi.next().map(|(_, t)| t),
+                (None, Some(_)) => pi.next().map(|(_, t)| t),
+                (None, None) => None,
+            };
+            match next_piece {
+                Some(piece) => append_piece(&mut merged, piece),
+                None => break,
             }
         }
         append_piece(&mut merged, &self.legacy_final);

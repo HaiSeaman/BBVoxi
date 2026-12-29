@@ -19,7 +19,7 @@ use serde_json::json;
 use std::time::Instant;
 
 #[cfg(windows)]
-mod proc_stats {
+pub(crate) mod proc_stats {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::ProcessStatus::{
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,

@@ -13,8 +13,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 /// 一次 SendInput 提交的 **UTF-16 编码单元**数（每个单元 2 个事件：按下 + 抬起）。
-/// 注意是编码单元不是"字符"：一个 emoji 占两个单元，一个换行占一个。
-const BATCH_CHARS: usize = 16;
+/// 注意是编码单元不是"字符"：一个 emoji 占两个单元，一个换行占一个，`\r` 不产生事件不占单元。
+/// 64 是当前实验值：批越大 SendInput 调用次数越少，但还需用 `bench_real_sendinput`
+/// 在真实桌面环境复核输入队列与目标程序处理表现后再确定最终取值。
+pub(crate) const BATCH_UNITS: usize = 64;
 const ERROR_ACCESS_DENIED: u32 = 5;
 
 /// 我们注入的事件都带这个标记（dwExtraInfo）。
@@ -92,7 +94,7 @@ fn type_text_with(
     if text.is_empty() {
         return done(0, None);
     }
-    let mut buf: Vec<INPUT> = Vec::with_capacity(BATCH_CHARS * 2 + crate::hotkey::MODIFIERS.len());
+    let mut buf: Vec<INPUT> = Vec::with_capacity(BATCH_UNITS * 2 + crate::hotkey::MODIFIERS.len());
     push_modifier_reset(&mut buf);
     // 修饰键重置只出现在第一个批次里，换算"提交了几个字符"时要先把它扣掉
     let mut header = crate::hotkey::MODIFIERS.len();
@@ -112,7 +114,7 @@ fn type_text_with(
             }
         }
         batch_units += 1;
-        if buf.len() >= BATCH_CHARS * 2 {
+        if buf.len() >= BATCH_UNITS * 2 {
             match send(&mut buf, batch_units, header) {
                 Ok(n) if n >= batch_units => committed += n,
                 Ok(n) => {
@@ -132,11 +134,14 @@ fn type_text_with(
             batch_units = 0;
         }
     }
-    match send(&mut buf, batch_units, header) {
-        // 最后一批只进去一部分：缺的正好在尾巴上，按"部分成功"报，交给调用方补粘
-        Ok(n) => done(committed + n, None),
-        Err(e) => done(committed, Some(e)),
+    if !buf.is_empty() {
+        match send(&mut buf, batch_units, header) {
+            // 最后一批只进去一部分：缺的正好在尾巴上，按"部分成功"报，交给调用方补粘
+            Ok(n) => committed += n,
+            Err(e) => return done(committed, Some(e)),
+        }
     }
+    done(committed, None)
 }
 
 /// `type_text` 的提交计数口径：UTF-16 编码单元里除去 `\r` 的数量。
@@ -311,16 +316,22 @@ pub fn backspace(count: usize) -> Result<()> {
     if count == 0 {
         return Ok(());
     }
-    let mut buf: Vec<INPUT> = Vec::with_capacity(BATCH_CHARS * 2 + crate::hotkey::MODIFIERS.len());
+    let mut buf: Vec<INPUT> = Vec::with_capacity(BATCH_UNITS * 2 + crate::hotkey::MODIFIERS.len());
     push_modifier_reset(&mut buf);
     let result = (|| -> Result<()> {
         for _ in 0..count {
             push_key_stroke(&mut buf, VK_BACK);
-            if buf.len() >= BATCH_CHARS * 2 + crate::hotkey::MODIFIERS.len() {
+            // 与 type_text_with 同一阈值：第一批含修饰键重置事件（占事件位，只能装 59 单元），
+            // 后续批次头已随第一次 flush 清空，满 64 单元（128 事件）即提交，
+            // 不能把第一批的 header 偏移继续算进后续批次的上限。
+            if buf.len() >= BATCH_UNITS * 2 {
                 flush_all(&mut buf)?;
             }
         }
-        flush_all(&mut buf)
+        if !buf.is_empty() {
+            flush_all(&mut buf)?;
+        }
+        Ok(())
     })();
     if result.is_err() {
         // 半途失败可能已经把某次 VK_BACK 的按下送进去、抬起却丢了：补一次 KEYUP。
@@ -373,6 +384,19 @@ fn flush(buf: &mut Vec<INPUT>) -> Result<usize> {
         return Ok(0);
     }
     let expected = buf.len() as u32;
+    // 测试专用：单元测试/压力测试/基准可以装一个假接收端，记录事件而不是真的
+    // SendInput 到当前前台窗口（跑测试时那是主人的终端）。未安装时行为不变。
+    #[cfg(test)]
+    if test_sink::is_installed() {
+        if test_sink::take_failure() {
+            buf.clear();
+            return Err(anyhow!("模拟键盘输入失败（测试接收端注入）"));
+        }
+        if test_sink::record(buf) {
+            buf.clear();
+            return Ok(expected as usize);
+        }
+    }
     // 先清掉上一次留下的错误码再提交。`SendInput` **成功时不会写 GetLastError**，
     // 不清的话读到的可能是几百毫秒前别的调用留下的「拒绝访问(5)」——
     // 旧实现就是这么把"部分成功"误判成"被 UIPI 拦下"的：粘贴兜底被白白跳过
@@ -380,11 +404,122 @@ fn flush(buf: &mut Vec<INPUT>) -> Result<usize> {
     unsafe { SetLastError(ERROR_SUCCESS) };
     let sent = unsafe { SendInput(buf, size_of::<INPUT>() as i32) };
     buf.clear();
+    if sent >= expected {
+        return Ok(sent as usize);
+    }
     let err = unsafe { GetLastError() }.0;
     classify(expected, sent, err).map_err(|failure| match failure {
         SendFailure::Denied => anyhow::Error::new(AccessDenied),
         SendFailure::Other(code) => anyhow!("模拟键盘输入失败（错误码 {code}）"),
     })
+}
+
+/// 测试专用事件接收端（按线程隔离）：让 `LiveTyper` 可以在单测/基准里完整跑通
+/// 差异计算 → 退格 → 逐字注入 → 事件核对，而不碰真实桌面。
+/// 注意：`flush` 在测试里若不先 `install`，仍会真的调用 `SendInput`，
+/// 所以现有单测都刻意避开真实注入；需要走注入路径的新测试必须先安装它。
+#[cfg(test)]
+pub(crate) mod test_sink {
+    use super::INPUT;
+    use std::cell::{Cell, RefCell};
+
+    struct Sink {
+        events: Vec<INPUT>,
+        /// 每次 flush 提交的事件数，用来核对真实批次边界。
+        batches: Vec<usize>,
+    }
+
+    thread_local! {
+        static SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
+        /// 测试故障注入：再成功放行多少次 flush 后，让下一次 flush 模拟失败。
+        static FAIL_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = SINK.try_with(|s| {
+                *s.borrow_mut() = None;
+            });
+            let _ = FAIL_AFTER.try_with(|f| f.set(None));
+        }
+    }
+
+    /// 安装并返回自动卸载的守卫；缓冲区预留足够大，避免测试自身扩容干扰分配统计。
+    pub fn install() -> Guard {
+        SINK.with(|s| {
+            *s.borrow_mut() = Some(Sink {
+                events: Vec::with_capacity(1 << 16),
+                batches: Vec::new(),
+            });
+        });
+        let _ = FAIL_AFTER.try_with(|f| f.set(None));
+        Guard
+    }
+
+    pub(crate) fn is_installed() -> bool {
+        SINK.try_with(|s| s.borrow().is_some()).unwrap_or(false)
+    }
+
+    /// 让接下来第 `successes_before_failure + 1` 次 flush 失败（0 表示下一次就失败）。
+    /// 仅用于验证注入失败路径；测试必须先安装接收端。
+    pub(crate) fn fail_after(successes_before_failure: usize) {
+        let _ = FAIL_AFTER.try_with(|f| f.set(Some(successes_before_failure)));
+    }
+
+    pub(crate) fn take_failure() -> bool {
+        FAIL_AFTER
+            .try_with(|f| match f.get() {
+                Some(0) => {
+                    f.set(None);
+                    true
+                }
+                Some(n) => {
+                    f.set(Some(n - 1));
+                    false
+                }
+                None => false,
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn record(buf: &[INPUT]) -> bool {
+        SINK.try_with(|s| {
+            if let Some(sink) = s.borrow_mut().as_mut() {
+                sink.events.extend_from_slice(buf);
+                sink.batches.push(buf.len());
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
+    }
+
+    /// 取走目前为止记录的事件（接收端仍保持安装状态，继续记录后续事件）。
+    pub fn take() -> Option<Vec<INPUT>> {
+        SINK.try_with(|s| s.borrow_mut().as_mut().map(|sink| std::mem::take(&mut sink.events)))
+            .ok()
+            .flatten()
+    }
+
+    /// 取走目前为止记录的每次 flush 事件数（用于核对批次上限）。
+    pub(crate) fn take_batches() -> Option<Vec<usize>> {
+        SINK.try_with(|s| s.borrow_mut().as_mut().map(|sink| std::mem::take(&mut sink.batches)))
+            .ok()
+            .flatten()
+    }
+
+    pub fn clear() {
+        let _ = SINK.try_with(|s| {
+            if let Some(sink) = s.borrow_mut().as_mut() {
+                sink.events.clear();
+                sink.batches.clear();
+            }
+        });
+        let _ = FAIL_AFTER.try_with(|f| f.set(None));
+    }
 }
 
 /// 提交失败的两档：被 UIPI 拦下（连粘贴也没用）/ 其它原因
@@ -711,10 +846,29 @@ mod tests {
     }
 
     /// 第一批装几个单元（修饰键重置占了开头 11 个事件的位置，
-    /// 所以第一批比后面的批次少装几个）
+    /// 与 `type_text_with` / `backspace` 的 `buf.len() >= BATCH_UNITS * 2` 阈值一致）
     fn first_batch_units() -> usize {
         let header = crate::hotkey::MODIFIERS.len();
-        (BATCH_CHARS * 2 - header).div_ceil(2)
+        (BATCH_UNITS * 2 - header).div_ceil(2)
+    }
+
+    fn three_batch_text() -> String {
+        "字".repeat(first_batch_units() + BATCH_UNITS + 13)
+    }
+
+    fn unicode_keydown_units(events: &[INPUT]) -> Vec<u16> {
+        events
+            .iter()
+            .filter_map(|event| {
+                let ki = unsafe { event.Anonymous.ki };
+                if ki.dwFlags.0 & KEYEVENTF_KEYUP.0 != 0
+                    || ki.dwFlags.0 & KEYEVENTF_UNICODE.0 == 0
+                {
+                    return None;
+                }
+                Some(ki.wScan)
+            })
+            .collect()
     }
 
     fn run(text: &str, plan: Vec<Result<usize, &'static str>>) -> (Injection, usize) {
@@ -732,16 +886,34 @@ mod tests {
         assert_eq!(calls, 1, "4 个字一批就发完了");
     }
 
+    /// 第一批 59 单元、后续 64 单元，以及 59 / 60 / 59+64 / 59+64+1 边界。
+    #[test]
+    fn batch_boundaries_follow_utf16_units() {
+        let first = first_batch_units();
+        assert_eq!(first, 59, "BATCH_UNITS = 64 时第一批应装 59 个单元");
+        for (units, expected_calls) in [
+            (first, 1usize),
+            (first + 1, 2),
+            (first + BATCH_UNITS, 2),
+            (first + BATCH_UNITS + 1, 3),
+        ] {
+            let text = "字".repeat(units);
+            let (out, calls) = run(&text, vec![]);
+            assert_eq!(out.committed, units, "units={units} 的 committed 不对");
+            assert!(out.error.is_none(), "units={units} 不应报错");
+            assert_eq!(calls, expected_calls, "units={units} 的批次数不对");
+        }
+    }
+
     /// 回归（**重复打字**，报告第 4 条）：某一批整批被拒时，**已经进去的那一截
     /// 必须报出来** —— 调用方只有知道它，才能只补没进去的尾巴；不知道就会把
     /// 整段重粘一遍，目标程序里就出现两份同样的字。
     ///
-    /// 用三批的文本：被拒的那批必须是**循环里**的那一批。只有两批时第二批会走
-    /// "收尾提交"那条路，测不到这里（这一点是变异测试发现的）。
+    /// 用真正三批的文本：被拒的那批必须是**循环里**的那一批，不能落到收尾提交。
     #[test]
     fn a_rejected_batch_keeps_the_units_already_committed() {
         let first = first_batch_units();
-        let text: String = "字".repeat(first + 16 + 13); // 三批
+        let text = three_batch_text();
         let (out, calls) = run(&text, vec![Ok(first), Err("被 UIPI 拦下")]);
         assert_eq!(
             out.committed, first,
@@ -751,13 +923,27 @@ mod tests {
         assert_eq!(calls, 2, "被拒之后不许再发第三批");
     }
 
+    /// 三批文本中最后一整批被拒：前两批（59 + 64）仍然如实计入 committed。
+    #[test]
+    fn a_rejected_final_batch_keeps_the_units_already_committed() {
+        let first = first_batch_units();
+        let text = three_batch_text();
+        let (out, calls) = run(
+            &text,
+            vec![Ok(first), Ok(BATCH_UNITS), Err("被 UIPI 拦下")],
+        );
+        assert_eq!(out.committed, first + BATCH_UNITS);
+        assert!(out.error.is_some());
+        assert_eq!(calls, 3, "三批都应发出，第三批被拒");
+    }
+
     /// 批内部分成功：后面的批次**绝不能再发** —— 否则没进去的那段会变成
     /// "中间的空洞"，而调用方只会把尾巴重粘（尾巴逻辑的前提是"缺的一定在末尾"），
     /// 结果就是前后错位、重复打字。
     #[test]
     fn a_partial_batch_stops_further_batches() {
         let first = first_batch_units();
-        let text: String = "字".repeat(first + 16 + 13); // 三批
+        let text = three_batch_text();
         let (out, calls) = run(&text, vec![Ok(first), Ok(4)]);
         assert_eq!(
             out.committed,
@@ -783,15 +969,179 @@ mod tests {
         assert_eq!(calls, 2);
     }
 
-    /// `\r` 不产生按键事件：分批计数不能把它算进去（算进去会把批次切错，
-    /// 报给调用方的提交数也就跟着错）
+    /// `\r` 不产生按键事件：不占 UTF-16 单元，也不应把正好达到第一批上限的文本多切一批。
     #[test]
     fn carriage_return_does_not_occupy_a_unit() {
-        // 会按键的单元 = 8 + 1（回车）+ 9 = 18（`\r` 不算）→ 两批
-        let text = format!("{}\r\n{}", "字".repeat(8), "字".repeat(9));
+        let first = first_batch_units();
+        // 会按键的单元 = (first - 2) 个汉字 + 1 个换行 + 1 个汉字 = first（`\r` 不算）
+        let text = format!("{}\r\n字", "字".repeat(first - 2));
+        assert_eq!(typeable_units(&text), first);
         let (out, calls) = run(&text, vec![]);
-        assert_eq!(out.committed, 18);
+        assert_eq!(out.committed, first);
         assert!(out.error.is_none());
-        assert_eq!(calls, 2, "18 个单元要分两批发");
+        assert_eq!(calls, 1, "`\\r` 不计单元时正好 first 单元，不应多切一批");
+    }
+
+    /// 测试接收端：安装后真实注入路径必须全部走假接收端，事件数量与顺序正确。
+    #[test]
+    fn test_sink_intercepts_without_touching_real_send_input() {
+        let _guard = test_sink::install();
+        assert!(test_sink::is_installed());
+        assert!(test_sink::record(&[]), "先确认假接收端确实已生效");
+        test_sink::clear();
+
+        let out = type_text("你a");
+        assert!(out.is_complete(2));
+        let events = test_sink::take().expect("应记录事件");
+        let header = crate::hotkey::MODIFIERS.len();
+        assert_eq!(events.len(), header + 4, "11 个重置 + 2 单元 × 2 事件");
+        for event in &events[..header] {
+            let (_, flags) = key_of(event);
+            assert_ne!(
+                flags & KEYEVENTF_KEYUP.0,
+                0,
+                "开头必须是修饰键重置 KEYUP"
+            );
+        }
+        let tail: Vec<(u16, u32)> = events[header..]
+            .iter()
+            .map(|event| {
+                let ki = unsafe { event.Anonymous.ki };
+                (ki.wScan, ki.dwFlags.0)
+            })
+            .collect();
+        assert_eq!(
+            tail,
+            vec![
+                (0x4F60, KEYEVENTF_UNICODE.0),
+                (0x4F60, KEYEVENTF_UNICODE.0 | KEYEVENTF_KEYUP.0),
+                (0x61, KEYEVENTF_UNICODE.0),
+                (0x61, KEYEVENTF_UNICODE.0 | KEYEVENTF_KEYUP.0),
+            ],
+            "事件顺序应是 你↓ 你↑ a↓ a↑"
+        );
+        assert_eq!(
+            test_sink::take().expect("第二次 take 应返回空列表").len(),
+            0,
+            "take 后接收端应清空但保持安装"
+        );
+        assert_eq!(test_sink::take_batches(), Some(vec![header + 4]));
+
+        // clear 同时清空事件与批次记录，之后可继续记录
+        let _ = type_text("b");
+        assert_eq!(test_sink::take_batches(), Some(vec![header + 2]));
+        test_sink::clear();
+        assert!(test_sink::take().unwrap().is_empty());
+        assert!(test_sink::take_batches().unwrap().is_empty());
+    }
+
+    /// Guard 释放后接收端自动卸载，恢复原有未安装行为。
+    #[test]
+    fn test_sink_guard_drop_restores_uninstalled_behavior() {
+        {
+            let _guard = test_sink::install();
+            assert!(test_sink::is_installed());
+            assert!(test_sink::record(&[]));
+            assert_eq!(test_sink::take_batches(), Some(vec![0]));
+        }
+        assert!(!test_sink::is_installed());
+        assert!(!test_sink::record(&[]), "Guard 释放后不应再拦截");
+        assert!(test_sink::take().is_none());
+        assert!(test_sink::take_batches().is_none());
+    }
+
+    /// 测试接收端按线程隔离：子线程的安装/记录不影响主线程。
+    #[test]
+    fn test_sink_is_thread_local() {
+        let _guard = test_sink::install();
+        let child = std::thread::spawn(|| {
+            assert!(!test_sink::is_installed(), "子线程不应共享主线程接收端");
+            assert!(!test_sink::record(&[]), "未安装的子线程 record 必须返回 false");
+            let _child_guard = test_sink::install();
+            let out = type_text("b");
+            assert!(out.is_complete(1));
+            (
+                test_sink::take().map(|events| events.len()),
+                test_sink::take_batches(),
+            )
+        });
+        let (child_events, child_batches) = child.join().unwrap();
+        let expected = crate::hotkey::MODIFIERS.len() + 2;
+        assert_eq!(child_events, Some(expected));
+        assert_eq!(child_batches, Some(vec![expected]));
+        assert!(
+            test_sink::take().unwrap().is_empty(),
+            "子线程记录不能污染主线程接收端"
+        );
+        assert!(test_sink::take_batches().unwrap().is_empty());
+    }
+
+    /// Emoji / 生僻字代理对跨批次边界：UTF-16 单元序列必须原样连续，不被批次切断丢弃。
+    #[test]
+    fn surrogate_pairs_crossing_batch_boundary_keep_utf16_order() {
+        let _guard = test_sink::install();
+        let header = crate::hotkey::MODIFIERS.len();
+        let first = first_batch_units();
+
+        // 30 个 emoji = 60 单元：第一批 59 单元恰好落在第 30 个代理对中间
+        let emoji = "🙂".repeat(30);
+        assert_eq!(typeable_units(&emoji), 60);
+        assert!(type_text(&emoji).is_complete(60));
+        let events = test_sink::take().unwrap();
+        assert_eq!(
+            unicode_keydown_units(&events),
+            emoji.encode_utf16().collect::<Vec<_>>(),
+            "跨批次的代理对 UTF-16 单元顺序必须保持连续"
+        );
+        assert_eq!(
+            test_sink::take_batches(),
+            Some(vec![header + first * 2, 2]),
+            "第一批 59 单元，第二批把剩余 1 个低代理单元送完"
+        );
+
+        // 32 个生僻字 = 64 单元：第一批 59，第二批剩余 5 单元
+        test_sink::clear();
+        let rare = "𠮷".repeat(32);
+        assert_eq!(typeable_units(&rare), 64);
+        assert!(type_text(&rare).is_complete(64));
+        let events = test_sink::take().unwrap();
+        assert_eq!(
+            unicode_keydown_units(&events),
+            rare.encode_utf16().collect::<Vec<_>>()
+        );
+        assert_eq!(test_sink::take_batches(), Some(vec![header + first * 2, 10]));
+    }
+
+    /// 退格批次：第一批（含修饰键重置）为 59 单元，后续批次严格 64 单元（128 事件），
+    /// 不能把第一批的 header 偏移算进后续批次导致 70 单元。
+    #[test]
+    fn backspace_batches_use_first_59_then_64_units() {
+        let _guard = test_sink::install();
+        let header = crate::hotkey::MODIFIERS.len();
+        let first = first_batch_units();
+        assert_eq!(first, 59);
+
+        backspace(first).unwrap();
+        assert_eq!(
+            test_sink::take_batches(),
+            Some(vec![header + first * 2]),
+            "第一批应装 59 个退格 + 11 个修饰键重置"
+        );
+
+        test_sink::clear();
+        let count = first + BATCH_UNITS + 1;
+        backspace(count).unwrap();
+        let batches = test_sink::take_batches().unwrap();
+        assert_eq!(batches, vec![header + first * 2, 128, 2], "59 / 64 / 1 单元");
+        let events = test_sink::take().unwrap();
+        assert_eq!(events.len(), batches.iter().sum::<usize>());
+        let backs = events
+            .iter()
+            .filter(|event| {
+                let ki = unsafe { event.Anonymous.ki };
+                ki.dwFlags.0 & KEYEVENTF_KEYUP.0 == 0 && ki.wVk == VK_BACK
+            })
+            .count();
+        assert_eq!(backs, count, "VK_BACK 按下次数必须等于请求退格数");
     }
 }

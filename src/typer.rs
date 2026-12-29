@@ -29,28 +29,67 @@ impl Diff {
 }
 
 pub fn diff(sent: &str, desired: &str) -> Diff {
-    // `\r` 在注入时完全不产生按键事件（`injector::type_text_with` 直接跳过），
-    // 所以比对前两边都把它去掉：否则 `\r\n` 与 `\n` 会被当成两个不同的字符，
-    // 多退一位、把前一个字删掉。这也顺带修掉“换行写法变了但显示内容没变”的误退格。
-    let sent_chars: Vec<char> = sent.chars().filter(|c| *c != '\r').collect();
-    let desired_chars: Vec<char> = desired.chars().filter(|c| *c != '\r').collect();
-
-    let mut common = 0;
-    while common < sent_chars.len()
-        && common < desired_chars.len()
-        && sent_chars[common] == desired_chars[common]
-    {
-        common += 1;
+    if sent == desired {
+        return Diff {
+            backspaces: 0,
+            append: String::new(),
+        };
     }
+    // 绝大多数识别文本不含 `\r`：直接按 UTF-8 字节找公共前缀（等于 memcmp），
+    // 只复制真正要补打的尾巴，不分配整段 Vec<char>。
+    if !sent.contains('\r') && !desired.contains('\r') {
+        return diff_without_cr(sent, desired);
+    }
+    diff_ignoring_cr(sent, desired)
+}
 
+/// 无 `\r` 的快速路径：公共前缀按字节比较，再回退到字符边界。
+fn diff_without_cr(sent: &str, desired: &str) -> Diff {
+    let a = sent.as_bytes();
+    let b = desired.as_bytes();
+    let n = a.len().min(b.len());
+    let mut i = 0usize;
+    while i < n && a[i] == b[i] {
+        i += 1;
+    }
+    // 不同多字节字符可能共享部分 UTF-8 前导字节（如“你/他”），必须退回到字符边界再切片
+    while i > 0 && !sent.is_char_boundary(i) {
+        i -= 1;
+    }
     Diff {
         // 退格数按 **UTF-16 编码单元** 数（关键：与注入口径一致）。
         // 注入是把文本按编码单元送进去的（一个代理对拆成两次 unicode 事件），
         // 删除就必须按同一口径数：按「字符」数会让生僻字/emoji 少退一位，
-        // 在目标程序里留下半个代理对（乱码）。`\r` 不产生按键事件，算 0 ——
-        // 算进去就会多退一位，删掉前一个字符。
-        backspaces: sent_chars[common..].iter().map(|c| key_units(*c)).sum(),
-        append: desired_chars[common..].iter().collect(),
+        // 在目标程序里留下半个代理对（乱码）。
+        backspaces: sent[i..].chars().map(key_units).sum(),
+        append: desired[i..].to_string(),
+    }
+}
+
+/// 含 `\r` 的慢路径：逐字符比较并忽略不产生按键事件的 `\r`（`\r\n` 与 `\n` 等价）。
+/// 不分配 `Vec<char>`；只有真正含 `\r` 的文本才走这里。
+fn diff_ignoring_cr(sent: &str, desired: &str) -> Diff {
+    let mut s_iter = sent.char_indices().filter(|(_, c)| *c != '\r').peekable();
+    let mut d_iter = desired
+        .char_indices()
+        .filter(|(_, c)| *c != '\r')
+        .peekable();
+    let (s_cut, d_cut) = loop {
+        match (s_iter.peek().copied(), d_iter.peek().copied()) {
+            (Some((_, sc)), Some((_, dc))) if sc == dc => {
+                s_iter.next();
+                d_iter.next();
+            }
+            (Some((si, _)), Some((di, _))) => break (si, di),
+            (Some((si, _)), None) => break (si, desired.len()),
+            (None, Some((di, _))) => break (sent.len(), di),
+            (None, None) => break (sent.len(), desired.len()),
+        }
+    };
+    Diff {
+        // `\r` 的 key_units 本来就是 0，一起算不影响
+        backspaces: sent[s_cut..].chars().map(key_units).sum(),
+        append: desired[d_cut..].chars().filter(|c| *c != '\r').collect(),
     }
 }
 
@@ -63,15 +102,33 @@ fn key_units(ch: char) -> usize {
     }
 }
 
-/// 两段文本真正会打出来的公共前缀（忽略不产生按键的 `\r`）。
-fn common_prefix(sent: &str, desired: &str) -> String {
-    let a: Vec<char> = sent.chars().filter(|c| *c != '\r').collect();
-    let b: Vec<char> = desired.chars().filter(|c| *c != '\r').collect();
-    a.iter()
-        .zip(b.iter())
-        .take_while(|(x, y)| x == y)
-        .map(|(x, _)| *x)
-        .collect()
+/// 退格成功后把 `sent` 截短到目标程序里真正剩下的前缀：
+/// 按 UTF-16 编码单元从尾部扣掉 `units` 个（`\r` 不占单元）。
+/// 只从尾部往回走 `units` 个单元，不再重新扫描整段文本。
+fn truncate_sent_by_units(sent: &mut String, units: usize) {
+    if units == 0 {
+        return;
+    }
+    let mut removed = 0usize;
+    let mut cut = sent.len();
+    for (i, c) in sent.char_indices().rev() {
+        let u = key_units(c);
+        if u == 0 {
+            if removed < units {
+                cut = i;
+            }
+            continue;
+        }
+        if removed + u > units {
+            break;
+        }
+        removed += u;
+        cut = i;
+        if removed == units {
+            break;
+        }
+    }
+    sent.truncate(cut);
 }
 
 /// 取消时应该退格多少次：测试模式/切走窗口一律不退，否则按已打进去的单元数退。
@@ -285,7 +342,11 @@ impl LiveTyper {
         // 退格成功后，目标窗口里只剩 `desired` 的公共前缀部分；先按实际删掉后的
         // 文本记账，哪怕后面的补打失败，取消时也不会去退格已经不存在的内容。
         if planned.backspaces > 0 {
-            self.sent = common_prefix(&self.sent, desired);
+            truncate_sent_by_units(&mut self.sent, planned.backspaces);
+            // 与旧的 common_prefix 口径一致：\r 不产生按键，残留记账里不再保留 \r
+            if self.sent.contains('\r') {
+                self.sent.retain(|c| c != '\r');
+            }
         }
         if !planned.append.is_empty() {
             let expected = injector::typeable_units(&planned.append);
@@ -318,7 +379,9 @@ impl LiveTyper {
                 return Err(e);
             }
         }
-        self.sent = desired.to_string();
+        // 复用已有容量：实时输入每次中间结果都会走到这里，避免反复分配整段文本
+        self.sent.clear();
+        self.sent.push_str(desired);
 
         // 只记录异常缓慢的那几次，正常情况（几百微秒）不写日志。
         // 排查"打字卡顿"时这里就是客观数据。
@@ -337,6 +400,10 @@ impl LiveTyper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::injector::test_sink;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_BACK, VK_RETURN,
+    };
 
     // 约定：这里的用例**不允许**真的走到 `injector` 去。注入会打到当前前台窗口
     // （跑 `cargo test` 时就是你的终端），所以每个用例都必须先让 `blocked()`
@@ -686,5 +753,208 @@ mod tests {
             "测试模式收尾必须返回 true，严禁让调用方走剪贴板"
         );
         assert!(t.sent.is_empty(), "测试模式不该注入任何字符");
+    }
+
+    // ——— diff / truncate 优化等价性与边界测试 ———
+
+    /// 旧实现的参考口径：过滤 `\r` 后按字符找公共前缀。
+    fn reference_diff(sent: &str, desired: &str) -> Diff {
+        let sent_chars: Vec<char> = sent.chars().filter(|c| *c != '\r').collect();
+        let desired_chars: Vec<char> = desired.chars().filter(|c| *c != '\r').collect();
+        let mut common = 0;
+        while common < sent_chars.len()
+            && common < desired_chars.len()
+            && sent_chars[common] == desired_chars[common]
+        {
+            common += 1;
+        }
+        Diff {
+            backspaces: sent_chars[common..].iter().map(|c| key_units(*c)).sum(),
+            append: desired_chars[common..].iter().collect(),
+        }
+    }
+
+    /// 新快速路径/慢速路径必须与旧实现完全等价：ASCII、中文、Emoji、生僻字、
+    /// 组合字符、共享 UTF-8 首字节的不同多字节字符，以及首尾/中间 `\r` 场景。
+    #[test]
+    fn diff_matches_reference_across_text_and_cr_boundaries() {
+        let cases = [
+            ("", ""),
+            ("", "你好"),
+            ("你好", ""),
+            ("abc", "abd"),
+            ("你", "他"),
+            ("a你b", "a他c"),
+            ("𠮷", "🙂"),
+            ("a𠮷b", "a🙂c"),
+            ("e\u{0301}", "é"),
+            ("Café", "Cafè"),
+            ("Hello 世界", "Hello 世界。"),
+            ("a\r\nb", "a\nb"),
+            ("a\r\nb", "a\nbc"),
+            ("a\r\nb", "a\nx"),
+            ("\r", ""),
+            ("", "\r"),
+            ("\r\n", "\n"),
+            ("a\rb", "ax"),
+            ("a\r\nb", "a\nX"),
+            ("a\r", "a"),
+            ("a", "a\r"),
+            ("a\r\nb\r", "a\nx"),
+            ("\r\rA\r", "A"),
+        ];
+        for (sent, desired) in cases {
+            assert_eq!(
+                diff(sent, desired),
+                reference_diff(sent, desired),
+                "sent={sent:?} desired={desired:?}"
+            );
+        }
+    }
+
+    /// `truncate_sent_by_units`：普通字符、代理对、混合 `\r`、0/1/超长 units，
+    /// 且任何输入都不得截出半个字符（结果始终是合法 UTF-8）。
+    #[test]
+    fn truncate_sent_by_units_handles_normal_surrogate_and_cr() {
+        let check = |sent: &str, units: usize, expected: &str| {
+            let mut s = sent.to_string();
+            truncate_sent_by_units(&mut s, units);
+            assert_eq!(s, expected, "sent={sent:?} units={units}");
+            assert!(
+                std::str::from_utf8(s.as_bytes()).is_ok(),
+                "必须保持合法 UTF-8"
+            );
+        };
+        check("你好", 0, "你好");
+        check("你好", 1, "你");
+        check("你好", 5, "");
+        check("a𠮷", 1, "a𠮷");
+        check("a𠮷", 2, "a");
+        check("a𠮷", 3, "");
+        check("a\r\nb", 1, "a\r\n");
+        check("a\r\nb", 2, "a\r");
+        check("a\r\nb", 3, "");
+        check("abc", 99, "");
+        check("", 5, "");
+    }
+
+    // ——— LiveTyper 注入链路（test_sink，绝不触发真实 SendInput） ———
+
+    fn replay_text(events: &[INPUT]) -> String {
+        let mut units: Vec<u16> = Vec::new();
+        for event in events {
+            let ki = unsafe { event.Anonymous.ki };
+            if ki.dwFlags.0 & KEYEVENTF_KEYUP.0 != 0 {
+                continue;
+            }
+            if ki.dwFlags.0 & KEYEVENTF_UNICODE.0 != 0 {
+                units.push(ki.wScan);
+            } else if ki.wVk == VK_BACK {
+                units.pop();
+            } else if ki.wVk == VK_RETURN {
+                units.push(b'\n' as u16);
+            }
+        }
+        String::from_utf16_lossy(&units)
+    }
+
+    fn count_keydowns(events: &[INPUT], vk: u16) -> usize {
+        events
+            .iter()
+            .filter(|event| {
+                let ki = unsafe { event.Anonymous.ki };
+                ki.dwFlags.0 & KEYEVENTF_KEYUP.0 == 0 && ki.wVk.0 == vk
+            })
+            .count()
+    }
+
+    /// sync（增量与修正）、finish（补标点与幂等）、cancel（退格清空）成功路径。
+    #[test]
+    fn live_typer_sync_finish_and_cancel_success_paths_with_test_sink() {
+        let _guard = test_sink::install();
+        let mut typer = LiveTyper::new(true, Some(100));
+
+        typer.sync("你好", Some(100)).unwrap();
+        assert_eq!(typer.sent, "你好");
+        assert_eq!(replay_text(&test_sink::take().unwrap()), "你好");
+
+        // 修正：公共前缀「你」保留，退格「好」并补打「坏啊」
+        typer.sync("你坏啊", Some(100)).unwrap();
+        assert_eq!(typer.sent, "你坏啊");
+        let events = test_sink::take().unwrap();
+        assert_eq!(count_keydowns(&events, VK_BACK.0), 1);
+        assert_eq!(replay_text(&events), "坏啊");
+
+        typer.finish("你坏啊。", Some(100)).unwrap();
+        assert_eq!(typer.sent, "你坏啊。");
+        assert_eq!(replay_text(&test_sink::take().unwrap()), "。");
+        assert!(typer.finish("你坏啊。", Some(100)).unwrap());
+        assert!(
+            test_sink::take().unwrap().is_empty(),
+            "文本已一致时 finish 不应产生事件"
+        );
+
+        typer.cancel(Some(100));
+        assert!(typer.sent.is_empty());
+        assert_eq!(
+            count_keydowns(&test_sink::take().unwrap(), VK_BACK.0),
+            4,
+            "取消应退格当前 sent 的 4 个单元"
+        );
+    }
+
+    /// 退格成功但补打失败的残留记账必须与旧 `common_prefix` 口径一致（包括去掉 `\r`），
+    /// 失败后 finish 报错交给剪贴板兜底、cancel 只退残留部分。
+    #[test]
+    fn backspace_success_append_failure_keeps_residual_like_old_behavior() {
+        {
+            let _guard = test_sink::install();
+            let mut typer = LiveTyper::new(true, Some(100));
+            typer.sync("你好", Some(100)).unwrap();
+            test_sink::clear();
+            test_sink::fail_after(1); // 退格成功，随后补打失败
+            let err = typer.sync("你坏啊", Some(100)).unwrap_err();
+            assert!(err.to_string().contains("模拟"), "应保留失败原因：{err}");
+            assert!(typer.failure.is_some());
+            assert_eq!(typer.sent, "你", "残留记账应只保留公共前缀");
+            let events = test_sink::take().unwrap();
+            assert_eq!(count_keydowns(&events, VK_BACK.0), 1);
+            assert!(
+                events.iter().all(|event| {
+                    let ki = unsafe { event.Anonymous.ki };
+                    ki.dwFlags.0 & KEYEVENTF_UNICODE.0 == 0
+                        || ki.dwFlags.0 & KEYEVENTF_KEYUP.0 != 0
+                }),
+                "失败的补打批次不能留下事件"
+            );
+            let finish_err = typer.finish("你坏啊", Some(100)).unwrap_err();
+            assert!(
+                finish_err.to_string().contains("残留半句话"),
+                "失败后 finish 必须提示残留：{finish_err}"
+            );
+            test_sink::clear();
+            typer.cancel(Some(100));
+            assert!(typer.sent.is_empty());
+            assert_eq!(
+                count_keydowns(&test_sink::take().unwrap(), VK_BACK.0),
+                1,
+                "取消只退残留的 1 个单元"
+            );
+        }
+        {
+            let _guard = test_sink::install();
+            let mut typer = LiveTyper::new(true, Some(100));
+            typer.sync("a\r\nb", Some(100)).unwrap();
+            assert_eq!(typer.sent, "a\r\nb");
+            test_sink::clear();
+            test_sink::fail_after(1);
+            let err = typer.sync("a\nX", Some(100)).unwrap_err();
+            assert!(err.to_string().contains("模拟"));
+            assert_eq!(
+                typer.sent, "a\n",
+                "残留记账不得保留不产生按键的 \\r（与旧 common_prefix 一致）"
+            );
+            assert_eq!(count_keydowns(&test_sink::take().unwrap(), VK_BACK.0), 1);
+        }
     }
 }
