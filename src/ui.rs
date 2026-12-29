@@ -854,11 +854,10 @@ impl SettingsApp {
             .name("bbvoxi-update-download".into())
             .spawn(move || {
                 let progress = tx.clone();
-                let result = update::download_and_verify(&release, |done, total| {
+                let result = update::download_and_install(&release, |done, total| {
                     // 通道发不出去（界面没了）就当没事：下载本身继续，别因此中断
                     let _ = progress.send(UpdateMsg::Progress(done, total));
-                })
-                .and_then(|path| update::install(&path));
+                });
                 let msg = match result {
                     Ok(()) => UpdateMsg::Installed(version),
                     Err(e) => UpdateMsg::Failed(format!("{e:#}")),

@@ -247,11 +247,12 @@ pub fn parse_sha256(digest: &str) -> Option<String> {
     if !algo.eq_ignore_ascii_case("sha256") {
         return None;
     }
-    let hex = hex.trim().to_ascii_lowercase();
-    if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+    let hex = hex.trim();
+    // SHA-256 固定是 64 位十六进制；长度不对/有非十六进制字符都不算有效指纹。
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    Some(hex)
+    Some(hex.to_ascii_lowercase())
 }
 
 /// 发布说明太长时给界面用的摘要（按**字符**截，别按字节切中文）
@@ -392,11 +393,6 @@ fn exe_dir() -> Result<PathBuf> {
         .context("当前程序没有所在目录？")
 }
 
-/// 下载新版本 → 边下边算 SHA-256 → 和 GitHub 公布的指纹核对。
-/// 成功返回下载好的文件路径（就放在程序所在目录，保证和 exe 同一个盘）。
-///
-/// 指纹对不上就**删掉并报错**：装一个内容不对的程序，比不更新糟糕得多。
-/// 老资产没有指纹时如实记一条日志，但不拦着更新（总不能因为对方没给指纹就不让升级）。
 /// 下载到本地的临时文件名。
 ///
 /// 版本号来自 GitHub 的 tag（`tag_name`），虽然只有仓库主人自己能建 tag，
@@ -422,6 +418,10 @@ fn download_file_name(version: &str) -> String {
     format!("BBVoxi-{safe}.new.exe")
 }
 
+/// 下载新版本 → 算 SHA-256 → 和 GitHub 公布的指纹核对。
+/// 成功返回下载好的文件路径（就放在程序所在目录，保证和 exe 同一个盘）。
+///
+/// 没有指纹、算法不支持、格式不对或指纹对不上都**删掉并报错**：绝不自动安装来路不明的文件。
 pub fn download_and_verify(
     release: &Release,
     mut on_progress: impl FnMut(u64, u64),
@@ -441,38 +441,53 @@ pub fn download_and_verify(
         }
     };
 
-    // 校验指纹。读文件失败也要把这份下载删掉：留着它只会让主人下次在目录里
-    // 看到一个来路不明的 `BBVoxi-x.y.z.new.exe`。
-    let actual = match sha256_file(&path) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = std::fs::remove_file(&path);
-            return Err(e);
-        }
-    };
-    match release.digest.as_deref().and_then(parse_sha256) {
-        Some(want) if want == actual => Ok(path),
-        Some(want) => {
-            let _ = std::fs::remove_file(&path);
-            bail!("下载下来的文件和 GitHub 公布的指纹对不上，已删除（期望 {want}，实际 {actual}）")
-        }
-        None => {
-            // 分清两种情况再记日志：以前一律说"没有公布指纹"，可实际上对方可能
-            // 公布了一个我们不认识的算法 —— 排障的人会去找一个其实存在的东西。
-            match release.digest.as_deref() {
-                Some(d) => crate::log::log(format!(
-                    "{} 公布的指纹不是 sha256（{d}），本次跳过校验",
-                    release.asset_name
-                )),
-                None => crate::log::log(format!(
-                    "{} 没有公布指纹，本次跳过校验（文件已存到 {}）",
-                    release.asset_name,
-                    path.display()
-                )),
-            }
-            Ok(path)
-        }
+    // 校验指纹。失败时把这份下载删掉，绝不留下可被误安装的文件。
+    if let Err(e) = verify_downloaded_file(&path, release) {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
     }
+    Ok(path)
+}
+
+/// 校验下载文件的 SHA-256。没有可信指纹一律失败；错误文案告诉主人可走「手动下载」。
+fn verify_downloaded_file(path: &Path, release: &Release) -> Result<()> {
+    let actual = sha256_file(path)
+        .with_context(|| format!("计算下载文件的 SHA-256 失败：{}", path.display()))?;
+    let Some(digest) = release.digest.as_deref() else {
+        bail!(
+            "{} 没有公布 SHA-256 指纹，为安全起见已拒绝自动安装。请点「手动下载」到 GitHub 发布页获取更新。",
+            release.asset_name
+        );
+    };
+    let Some(want) = parse_sha256(digest) else {
+        bail!(
+            "{} 公布的指纹不是有效的 SHA-256（{digest}），为安全起见已拒绝自动安装。请点「手动下载」到 GitHub 发布页获取更新。",
+            release.asset_name
+        );
+    };
+    if want != actual {
+        bail!(
+            "下载文件的 SHA-256 指纹和 GitHub 公布的不一致（期望 {want}，实际 {actual}），已拒绝自动安装。请点「手动下载」重试。"
+        );
+    }
+    Ok(())
+}
+
+/// 只有通过指纹校验的下载文件才允许进入安装流程；做成可替换安装动作的小函数，便于无网络测试。
+fn install_downloaded(
+    verified: Result<PathBuf>,
+    install: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let path = verified?;
+    install(&path)
+}
+
+/// 下载、校验指纹，校验通过后才安装；校验失败绝不替换当前 exe。
+pub fn download_and_install(
+    release: &Release,
+    on_progress: impl FnMut(u64, u64),
+) -> Result<()> {
+    install_downloaded(download_and_verify(release, on_progress), install)
 }
 
 /// 用给定的客户端把资产下载到 `target`（边下边报进度）。失败时保证不留半截文件。
@@ -886,19 +901,112 @@ mod tests {
     /// GitHub 的指纹字段是 `sha256:<十六进制>`；别的算法**不能**当校验依据
     #[test]
     fn digest_parsing_only_trusts_sha256() {
+        let hex = "0123456789abcdef".repeat(4);
         assert_eq!(
-            parse_sha256("sha256:ABCD"),
-            Some("abcd".into()),
+            parse_sha256(&format!("sha256:{}", hex.to_uppercase())),
+            Some(hex.clone()),
             "统一转小写，方便和本机算出来的比"
         );
         assert_eq!(
-            parse_sha256("sha512:abcd"),
+            parse_sha256(&format!("sha512:{hex}")),
             None,
             "不认识的算法不能当作通过"
         );
+        assert_eq!(
+            parse_sha256(&format!("sha256:{}", &hex[..63])),
+            None,
+            "少了字符的指纹是格式错误"
+        );
+        assert_eq!(
+            parse_sha256(&format!("sha256:{hex}0")),
+            None,
+            "多了字符的指纹是格式错误"
+        );
+        assert_eq!(parse_sha256("sha256:abcd"), None, "短指纹不算有效 SHA-256");
         assert_eq!(parse_sha256("sha256:"), None, "空指纹不算数");
         assert_eq!(parse_sha256("sha256:xyz"), None, "不是十六进制就不算数");
         assert_eq!(parse_sha256("没冒号"), None);
+    }
+
+    fn test_release_with_digest(digest: Option<&str>) -> Release {
+        Release {
+            version: "9.9.9".into(),
+            notes: String::new(),
+            asset_name: "BBVoxi.exe".into(),
+            download_url: "https://example.invalid/BBVoxi.exe".into(),
+            digest: digest.map(str::to_string),
+        }
+    }
+
+    /// 下载文件的校验：没有指纹、非 SHA-256、格式错、哈希不匹配都拒绝；正确指纹才通过。
+    #[test]
+    fn downloaded_file_requires_valid_matching_sha256() {
+        let dir = std::env::temp_dir().join(format!("bbvoxi_digest_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("downloaded.exe");
+        std::fs::write(&file, b"abc").unwrap();
+        let good = sha256_file(&file).unwrap();
+        let wrong = "0".repeat(64);
+
+        let cases: [(Option<String>, &str); 5] = [
+            (None, "没有公布 SHA-256 指纹"),
+            (Some(format!("sha512:{good}")), "不是有效的 SHA-256"),
+            (Some("sha256:xyz".into()), "不是有效的 SHA-256"),
+            (Some("sha256:abcd".into()), "不是有效的 SHA-256"),
+            (Some(format!("sha256:{wrong}")), "不一致"),
+        ];
+        for (digest, expected_msg) in cases {
+            let rel = test_release_with_digest(digest.as_deref());
+            let err = verify_downloaded_file(&file, &rel).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains(expected_msg),
+                "digest={digest:?} 的错误应包含「{expected_msg}」，实际：{msg}"
+            );
+            assert!(msg.contains("手动下载"), "错误提示必须告诉主人手动下载入口：{msg}");
+        }
+
+        // 正确指纹（大小写不敏感）必须通过
+        let ok = format!("sha256:{}", good.to_uppercase());
+        verify_downloaded_file(&file, &test_release_with_digest(Some(&ok))).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 校验失败时绝不调用安装动作；只有校验通过才安装同一个文件。
+    #[test]
+    fn failed_verification_never_calls_install() {
+        let dir = std::env::temp_dir().join(format!("bbvoxi_install_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("downloaded.exe");
+        std::fs::write(&file, b"abc").unwrap();
+        let good = sha256_file(&file).unwrap();
+
+        for digest in [None, Some("sha512:abc".to_string()), Some("0".repeat(64))] {
+            let rel = test_release_with_digest(digest.as_deref());
+            let mut called = false;
+            let result = install_downloaded(
+                verify_downloaded_file(&file, &rel).map(|_| file.clone()),
+                |_| {
+                    called = true;
+                    Ok(())
+                },
+            );
+            assert!(result.is_err(), "digest={digest:?} 应校验失败");
+            assert!(!called, "校验失败绝不能调用安装：digest={digest:?}");
+        }
+
+        let rel = test_release_with_digest(Some(&format!("sha256:{good}")));
+        let mut installed: Option<PathBuf> = None;
+        install_downloaded(
+            verify_downloaded_file(&file, &rel).map(|_| file.clone()),
+            |path| {
+                installed = Some(path.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(installed.as_deref(), Some(file.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 本机算的 SHA-256 必须和业界标准向量一致（"abc" 的结果是公开测试向量）
