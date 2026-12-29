@@ -1965,6 +1965,7 @@ async fn ensure_target_focus(shared: &Shared) {
 mod tests {
     use super::*;
     use crate::asr::{Parsed, Transcript};
+    use std::sync::Barrier;
 
     /// 连续中间结果只改待上屏文本、不触发同步；终稿才要求立刻交付。
     #[test]
@@ -2993,5 +2994,329 @@ mod tests {
             example_plugin_exe().is_some(),
             "tests need the template exe to validate plugin hooks"
         );
+    }
+
+    // ——— 第二阶段后台持久化补测 ———
+
+    fn persist_test_dir(name: &str) -> std::path::PathBuf {
+        let base = test_plugin_dir(name);
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    /// 轮询磁盘文件直到历史 JSON 里包含全部期望文本（用于等待后台线程写入）。
+    fn wait_for_history_on_disk(path: &std::path::Path, expected: &[&str]) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                    let texts: Vec<&str> = value["entries"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|e| e["text"].as_str())
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    if expected.iter().all(|want| texts.contains(want)) {
+                        return;
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "后台写盘线程未在限时内把历史写入磁盘，期望包含：{expected:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// 轮询磁盘文件直到历史条目与给定内存快照完全一致。
+    fn wait_for_history_matches(path: &std::path::Path, expected: &Arc<Vec<history::Entry>>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let want: Vec<serde_json::Value> = expected
+            .iter()
+            .map(|entry| serde_json::to_value(entry).unwrap())
+            .collect();
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let Some(entries) = value["entries"].as_array() {
+                        if entries.as_slice() == want.as_slice() {
+                            return;
+                        }
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "后台线程未在限时内把历史磁盘状态追平内存"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// 轮询磁盘文件直到性能统计的成功次数达到期望值。
+    fn wait_for_perf_successes(path: &std::path::Path, expected: u64) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if value["successes"].as_u64() == Some(expected) {
+                        return;
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "后台写盘线程未在限时内把性能统计写入磁盘（期望 successes={expected}）"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// 后台线程自动写历史：不调用 flush_persistence、不依赖 Shared 析构，
+    /// 直接读磁盘文件即可看到最新记录（两次通知都能被后台线程处理）。
+    #[test]
+    fn background_worker_flushes_history_without_explicit_flush() {
+        let base = persist_test_dir("bg-history-auto");
+        let hist_path = base.join("history.json");
+        let perf_path = base.join("perf.json");
+        let shared = Shared::with_storage(
+            egui::Context::default(),
+            History::load_from(hist_path.clone()),
+            crate::perf::Perf::load_from(perf_path),
+        );
+        shared.record_history(
+            "2026-12-29 15:00:00".into(),
+            Duration::from_secs(1),
+            "后台线程自动写入第一条".into(),
+        );
+        wait_for_history_on_disk(&hist_path, &["后台线程自动写入第一条"]);
+        shared.record_history(
+            "2026-12-29 15:00:01".into(),
+            Duration::from_secs(2),
+            "后台线程自动写入第二条".into(),
+        );
+        wait_for_history_on_disk(
+            &hist_path,
+            &["后台线程自动写入第一条", "后台线程自动写入第二条"],
+        );
+        // 断言时 Shared 仍存活：落盘完全由后台线程完成，不是析构或主动 flush 触发
+        let reloaded = History::load_from(hist_path.clone());
+        let entries = reloaded.entries();
+        let texts: Vec<&str> = entries.iter().map(|entry| entry.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["后台线程自动写入第二条", "后台线程自动写入第一条"]
+        );
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 后台线程自动写性能统计：不调用 flush_persistence、不依赖 Shared 析构，
+    /// 等待后台线程处理通知后直接读磁盘文件即可看到最新统计。
+    #[test]
+    fn background_worker_flushes_perf_without_explicit_flush() {
+        let base = persist_test_dir("bg-perf-auto");
+        let hist_path = base.join("history.json");
+        let perf_path = base.join("perf.json");
+        let shared = Shared::with_storage(
+            egui::Context::default(),
+            History::load_from(hist_path),
+            crate::perf::Perf::load_from(perf_path.clone()),
+        );
+        let cfg = Config::default();
+        record_perf_session(
+            &shared,
+            &cfg,
+            1000,
+            Outcome::Success,
+            Some(Duration::from_millis(100)),
+            Some(Duration::from_millis(200)),
+            3,
+        );
+        wait_for_perf_successes(&perf_path, 1);
+        record_perf_session(
+            &shared,
+            &cfg,
+            2000,
+            Outcome::Success,
+            Some(Duration::from_millis(300)),
+            Some(Duration::from_millis(400)),
+            5,
+        );
+        wait_for_perf_successes(&perf_path, 2);
+        // 断言时 Shared 仍存活：落盘完全由后台线程完成
+        let snap = crate::perf::Perf::load_from(perf_path.clone()).snapshot();
+        assert_eq!(snap.successes, 2);
+        assert_eq!(snap.models[0].audio_ms, 3000);
+        assert_eq!(snap.models[0].messages, 2);
+        assert_eq!(snap.models[0].chars, 8);
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 多线程连续记录历史与性能统计，真实后台写盘线程并发处理通知：
+    /// 不显式 flush，最终磁盘必须追平内存且没有记录丢失。
+    #[test]
+    fn background_worker_handles_multi_threaded_history_and_perf_records() {
+        let base = persist_test_dir("bg-multi-records");
+        let hist_path = base.join("history.json");
+        let perf_path = base.join("perf.json");
+        let shared = Arc::new(Shared::with_storage(
+            egui::Context::default(),
+            History::load_from(hist_path.clone()),
+            crate::perf::Perf::load_from(perf_path.clone()),
+        ));
+        const HISTORY_THREADS: usize = 2;
+        const PER_THREAD: usize = 15;
+        let barrier = Arc::new(Barrier::new(HISTORY_THREADS + 2));
+        let mut handles = Vec::new();
+        for t in 0..HISTORY_THREADS {
+            let s = Arc::clone(&shared);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for i in 0..PER_THREAD {
+                    s.record_history(
+                        format!("2026-12-29 15:10:{t:02}{i:02}"),
+                        Duration::from_millis(100 + i as u64),
+                        format!("后台并发历史{t}-{i}"),
+                    );
+                }
+            }));
+        }
+        {
+            let s = Arc::clone(&shared);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let cfg = Config::default();
+                for i in 0..PER_THREAD {
+                    record_perf_session(
+                        &s,
+                        &cfg,
+                        100 + i as u64,
+                        Outcome::Success,
+                        Some(Duration::from_millis(10)),
+                        Some(Duration::from_millis(20)),
+                        1,
+                    );
+                }
+            }));
+        }
+        barrier.wait();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let expected_texts: Vec<String> = (0..HISTORY_THREADS)
+            .flat_map(|t| (0..PER_THREAD).map(move |i| format!("后台并发历史{t}-{i}")))
+            .collect();
+        let expected_refs: Vec<&str> = expected_texts.iter().map(String::as_str).collect();
+        wait_for_history_on_disk(&hist_path, &expected_refs);
+        wait_for_perf_successes(&perf_path, PER_THREAD as u64);
+
+        let memory_entries = shared.history().entries();
+        wait_for_history_matches(&hist_path, &memory_entries);
+        assert_eq!(
+            memory_entries.len(),
+            HISTORY_THREADS * PER_THREAD,
+            "并发历史记录不能互相覆盖丢失"
+        );
+        let mut texts: Vec<&str> = memory_entries
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect();
+        texts.sort_unstable();
+        texts.dedup();
+        assert_eq!(
+            texts.len(),
+            HISTORY_THREADS * PER_THREAD,
+            "并发历史记录文本必须去重后仍保持全额"
+        );
+
+        let snap = crate::perf::Perf::load_from(perf_path.clone()).snapshot();
+        assert_eq!(snap, shared.perf().snapshot(), "性能统计内存与磁盘必须一致");
+        assert_eq!(snap.successes, PER_THREAD as u64);
+        let model = snap.models.first().expect("应有唯一统计模型");
+        assert_eq!(
+            model.audio_ms,
+            (0..PER_THREAD).map(|i| 100 + i as u64).sum::<u64>()
+        );
+        assert_eq!(model.messages, PER_THREAD as u64);
+        assert_eq!(model.chars, PER_THREAD as u64);
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 真实后台写盘线程与清空/恢复替换/新记录并发交错：每轮结束后
+    /// 磁盘历史都必须追平内存最终状态，旧写盘内容不能覆盖新状态。
+    #[test]
+    fn background_worker_concurrent_with_clear_and_restore_keeps_disk_in_sync() {
+        let base = persist_test_dir("bg-clear-restore");
+        let hist_path = base.join("history.json");
+        let perf_path = base.join("perf.json");
+        let shared = Arc::new(Shared::with_storage(
+            egui::Context::default(),
+            History::load_from(hist_path.clone()),
+            crate::perf::Perf::load_from(perf_path),
+        ));
+        shared.record_history(
+            "2026-12-29 15:20:00".into(),
+            Duration::from_secs(1),
+            "初始记录".into(),
+        );
+        wait_for_history_on_disk(&hist_path, &["初始记录"]);
+        for round in 0..6 {
+            shared.record_history(
+                format!("2026-12-29 15:21:{round:02}"),
+                Duration::from_secs(1),
+                format!("后台待写{round}"),
+            );
+            let barrier = Arc::new(Barrier::new(3));
+            let recorder = {
+                let s = Arc::clone(&shared);
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    s.record_history(
+                        format!("2026-12-29 15:22:{round:02}"),
+                        Duration::from_secs(1),
+                        format!("并发新记录{round}"),
+                    );
+                })
+            };
+            let mutator = {
+                let s = Arc::clone(&shared);
+                let b = Arc::clone(&barrier);
+                let restored = vec![history::Entry {
+                    at: "2026-12-19 10:00:00".into(),
+                    ms: 500,
+                    text: format!("恢复快照{round}"),
+                }];
+                std::thread::spawn(move || {
+                    b.wait();
+                    if round % 2 == 0 {
+                        s.history().clear().expect("并发清空应成功");
+                    } else {
+                        s.history()
+                            .replace_all(restored)
+                            .expect("并发恢复替换应成功");
+                    }
+                })
+            };
+            barrier.wait();
+            recorder.join().unwrap();
+            mutator.join().unwrap();
+            let memory = shared.history().entries();
+            wait_for_history_matches(&hist_path, &memory);
+        }
+        // 所有线程结束后再确认一次最终内存与磁盘一致
+        let final_memory = shared.history().entries();
+        wait_for_history_matches(&hist_path, &final_memory);
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

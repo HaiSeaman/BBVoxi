@@ -306,6 +306,7 @@ pub fn display_duration(ms: u64) -> String {
 mod tests {
     use super::*;
     use std::path::Path;
+    use std::sync::Barrier;
 
     fn test_dir(name: &str) -> PathBuf {
         let dir =
@@ -683,6 +684,254 @@ mod tests {
         let reloaded = History::load_from(path.clone());
         assert_eq!(reloaded.entries().len(), 1);
         assert_eq!(reloaded.entries()[0].text, "恢复后的记录");
+        cleanup(&dir);
+    }
+
+    fn disk_entries(path: &Path) -> Vec<Entry> {
+        let text = std::fs::read_to_string(path).expect("历史文件应已落盘");
+        let disk: Disk = serde_json::from_str(&text).expect("历史文件应为合法 JSON");
+        disk.entries
+    }
+
+    /// 写盘失败后 dirty 必须保留：恢复正常写入条件并再次 flush，之前失败的数据要成功落盘。
+    #[test]
+    fn failed_flush_keeps_dirty_and_retries_until_persisted() {
+        let dir = test_dir("flush_fail_retry");
+        let path = dir.join("history.json");
+        let history = History::load_from(path.clone());
+        assert!(history.record_queued(
+            "2026-12-29 12:00:00".into(),
+            Duration::from_millis(750),
+            "失败后重试的记录".into(),
+        ));
+        // 目标路径被同名目录占据：原子写改名必然失败
+        std::fs::create_dir_all(&path).unwrap();
+        let err = history.flush_dirty().expect_err("写盘失败必须返回错误");
+        assert!(!err.is_empty());
+        assert!(
+            history.dirty.load(Ordering::Acquire),
+            "写盘失败后 dirty 必须保持为 true"
+        );
+        assert!(
+            !crate::storage::temp_path(&path).exists(),
+            "失败后不能残留临时文件"
+        );
+        // 恢复正常写入条件，再次触发写盘
+        std::fs::remove_dir(&path).unwrap();
+        history.flush_dirty().expect("恢复条件后再次写盘应成功");
+        assert!(
+            !history.dirty.load(Ordering::Acquire),
+            "成功落盘后 dirty 应清除"
+        );
+        let disk = disk_entries(&path);
+        assert_eq!(disk.len(), 1);
+        assert_eq!(disk[0].text, "失败后重试的记录");
+        assert_eq!(disk[0].ms, 750);
+        cleanup(&dir);
+    }
+
+    /// 后台写盘进行中并发加入新记录：最终内存与磁盘一致，新记录不能丢，
+    /// 也不能被旧的写盘快照覆盖。
+    #[test]
+    fn concurrent_record_during_flush_keeps_new_record_and_matches_disk() {
+        let dir = test_dir("record_during_flush");
+        let path = dir.join("history.json");
+        let history = Arc::new(History::load_from(path.clone()));
+        for round in 0..8 {
+            assert!(history.record_queued(
+                format!("2026-12-29 13:00:{round:02}"),
+                Duration::from_millis(400),
+                format!("底稿{round}"),
+            ));
+            let barrier = Arc::new(Barrier::new(3));
+            let flusher = {
+                let h = Arc::clone(&history);
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    h.flush_dirty().expect("后台写盘不应失败");
+                })
+            };
+            let recorder = {
+                let h = Arc::clone(&history);
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    assert!(h.record_queued(
+                        format!("2026-12-29 13:01:{round:02}"),
+                        Duration::from_millis(500),
+                        format!("新记录{round}"),
+                    ));
+                })
+            };
+            barrier.wait();
+            flusher.join().unwrap();
+            recorder.join().unwrap();
+            history.flush_dirty().expect("收尾写盘应成功");
+            let memory = history.entries();
+            let disk = disk_entries(&path);
+            assert_eq!(
+                disk.as_slice(),
+                memory.as_slice(),
+                "第 {round} 轮内存与磁盘必须一致"
+            );
+            assert!(
+                disk.iter().any(|e| e.text == format!("底稿{round}")),
+                "第 {round} 轮底稿记录不能丢"
+            );
+            assert!(
+                disk.iter().any(|e| e.text == format!("新记录{round}")),
+                "第 {round} 轮并发加入的新记录不能丢"
+            );
+            history.clear().expect("清理本轮数据应成功");
+        }
+        cleanup(&dir);
+    }
+
+    /// 后台写盘进行中并发清空历史：最终必须保持清空，旧记录不能被后台写盘复活。
+    #[test]
+    fn concurrent_clear_during_flush_does_not_resurrect_entries() {
+        let dir = test_dir("clear_during_flush");
+        let path = dir.join("history.json");
+        let history = Arc::new(History::load_from(path.clone()));
+        for round in 0..8 {
+            assert!(history.record_queued(
+                format!("2026-12-29 13:10:{round:02}"),
+                Duration::from_millis(500),
+                format!("将被清空的记录{round}"),
+            ));
+            let barrier = Arc::new(Barrier::new(3));
+            let flusher = {
+                let h = Arc::clone(&history);
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    h.flush_dirty().expect("后台写盘不应失败");
+                })
+            };
+            let clearer = {
+                let h = Arc::clone(&history);
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    h.clear().expect("并发清空写盘应成功");
+                })
+            };
+            barrier.wait();
+            flusher.join().unwrap();
+            clearer.join().unwrap();
+            history.flush_dirty().expect("收尾写盘应成功");
+            assert!(history.entries().is_empty(), "第 {round} 轮内存应已清空");
+            assert!(
+                disk_entries(&path).is_empty(),
+                "第 {round} 轮旧记录不能复活到磁盘"
+            );
+        }
+        cleanup(&dir);
+    }
+
+    /// 后台写盘进行中执行恢复替换：最终内存与磁盘都必须是恢复后的快照，
+    /// 旧的写盘内容不能覆盖恢复结果。
+    #[test]
+    fn concurrent_replace_all_during_flush_keeps_restored_entries() {
+        let dir = test_dir("replace_during_flush");
+        let path = dir.join("history.json");
+        let history = Arc::new(History::load_from(path.clone()));
+        for round in 0..8 {
+            assert!(history.record_queued(
+                format!("2026-12-29 13:20:{round:02}"),
+                Duration::from_millis(500),
+                format!("替换前旧记录{round}"),
+            ));
+            let restored = vec![Entry {
+                at: "2026-12-19 10:00:00".into(),
+                ms: 900,
+                text: format!("恢复后的记录{round}"),
+            }];
+            let barrier = Arc::new(Barrier::new(3));
+            let flusher = {
+                let h = Arc::clone(&history);
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    h.flush_dirty().expect("后台写盘不应失败");
+                })
+            };
+            let replacer = {
+                let h = Arc::clone(&history);
+                let b = Arc::clone(&barrier);
+                let restored = restored.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    h.replace_all(restored).expect("并发恢复替换写盘应成功");
+                })
+            };
+            barrier.wait();
+            flusher.join().unwrap();
+            replacer.join().unwrap();
+            history.flush_dirty().expect("收尾写盘应成功");
+            assert_eq!(
+                history.entries().as_slice(),
+                restored.as_slice(),
+                "第 {round} 轮内存应为恢复内容"
+            );
+            assert_eq!(
+                disk_entries(&path).as_slice(),
+                restored.as_slice(),
+                "第 {round} 轮磁盘应为恢复内容，旧写盘快照不能覆盖"
+            );
+        }
+        cleanup(&dir);
+    }
+
+    /// 多线程连续并发记录：所有记录都必须保留，内存与磁盘最终一致。
+    #[test]
+    fn concurrent_queued_records_from_multiple_threads_all_persist() {
+        let dir = test_dir("concurrent_records");
+        let path = dir.join("history.json");
+        let history = Arc::new(History::load_from(path.clone()));
+        const THREADS: usize = 4;
+        const PER_THREAD: usize = 30;
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut handles = Vec::new();
+        for t in 0..THREADS {
+            let h = Arc::clone(&history);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for i in 0..PER_THREAD {
+                    assert!(h.record_queued(
+                        format!("2026-12-29 14:{:02}:{:02}", t, i),
+                        Duration::from_millis(100 + i as u64),
+                        format!("并发记录{t}-{i}"),
+                    ));
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        history.flush_dirty().expect("多线程记录后写盘应成功");
+        let memory = history.entries();
+        let disk = disk_entries(&path);
+        assert_eq!(
+            disk.as_slice(),
+            memory.as_slice(),
+            "磁盘必须与内存最终状态一致"
+        );
+        assert_eq!(
+            memory.len(),
+            THREADS * PER_THREAD,
+            "所有并发记录都应保留且不触发截断"
+        );
+        let mut texts: Vec<&str> = memory.iter().map(|e| e.text.as_str()).collect();
+        texts.sort_unstable();
+        texts.dedup();
+        assert_eq!(
+            texts.len(),
+            THREADS * PER_THREAD,
+            "并发记录不能互相覆盖丢失"
+        );
         cleanup(&dir);
     }
 }

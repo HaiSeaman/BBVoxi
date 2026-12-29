@@ -1429,6 +1429,7 @@ pub fn describe_failure(raw: &str, secrets: &[String]) -> (String, String) {
 mod tests {
     use super::*;
     use std::path::Path;
+    use std::sync::{Arc, Barrier};
 
     fn test_dir(name: &str) -> PathBuf {
         let dir =
@@ -2760,6 +2761,333 @@ mod tests {
         let after = Perf::load_from(path.clone()).snapshot();
         assert!(after.models.is_empty(), "清空后 flush 不能把旧模型写回来");
         assert_eq!(after.successes, 3, "识别性能次数不受清空使用统计影响");
+        cleanup(&dir);
+    }
+
+    /// 写盘失败后 dirty 必须保留：恢复正常路径并再次 flush，待写统计数据要成功落盘。
+    #[test]
+    fn failed_flush_keeps_dirty_and_retries_until_persisted() {
+        let dir = test_dir("flush_fail_retry");
+        let path = dir.join("perf.json");
+        let perf = Perf::load_from(path.clone());
+        perf.record_session_queued(
+            Provider::Qwen,
+            "m",
+            1234,
+            Outcome::Success,
+            Some(100),
+            Some(200),
+            7,
+        );
+        // 目标路径被同名目录占据：原子写改名必然失败
+        std::fs::create_dir_all(&path).unwrap();
+        let err = perf.flush_dirty().expect_err("写盘失败必须返回错误");
+        assert!(!err.is_empty());
+        assert!(
+            perf.dirty.load(Ordering::Acquire),
+            "写盘失败后 dirty 必须保持为 true"
+        );
+        assert!(
+            !crate::storage::temp_path(&path).exists(),
+            "失败后不能残留临时文件"
+        );
+        // 恢复正常写入条件，再次触发写盘
+        std::fs::remove_dir(&path).unwrap();
+        perf.flush_dirty().expect("恢复条件后再次写盘应成功");
+        assert!(
+            !perf.dirty.load(Ordering::Acquire),
+            "成功落盘后 dirty 应清除"
+        );
+        let snap = Perf::load_from(path.clone()).snapshot();
+        assert_eq!(snap.successes, 1);
+        let model = snap.models.iter().find(|m| m.model == "m").unwrap();
+        assert_eq!(model.audio_ms, 1234);
+        assert_eq!(model.messages, 1);
+        assert_eq!(model.chars, 7);
+        cleanup(&dir);
+    }
+
+    /// 后台写盘进行中并发记录新会话：总计不能丢，内存与磁盘最终一致。
+    #[test]
+    fn concurrent_record_during_flush_preserves_totals_and_matches_disk() {
+        let dir = test_dir("record_during_flush");
+        let path = dir.join("perf.json");
+        let perf = Arc::new(Perf::load_from(path.clone()));
+        for round in 0..6 {
+            perf.record_session_queued(
+                Provider::Qwen,
+                "m",
+                1000,
+                Outcome::Success,
+                Some(10),
+                Some(20),
+                3,
+            );
+            let barrier = Arc::new(Barrier::new(3));
+            let flusher = {
+                let p = Arc::clone(&perf);
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    p.flush_dirty().expect("后台写盘不应失败");
+                })
+            };
+            let recorder = {
+                let p = Arc::clone(&perf);
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    p.record_session_queued(
+                        Provider::Qwen,
+                        "m",
+                        2000,
+                        Outcome::Success,
+                        Some(30),
+                        Some(40),
+                        5,
+                    );
+                })
+            };
+            barrier.wait();
+            flusher.join().unwrap();
+            recorder.join().unwrap();
+            perf.flush_dirty().expect("收尾写盘应成功");
+            let memory = perf.snapshot();
+            let disk = Perf::load_from(path.clone()).snapshot();
+            assert_eq!(disk, memory, "第 {round} 轮内存与磁盘必须一致");
+            let total = (round + 1) as u64;
+            assert_eq!(memory.successes, total * 2);
+            let model = memory.models.iter().find(|m| m.model == "m").unwrap();
+            assert_eq!(model.audio_ms, total * 3000);
+            assert_eq!(model.messages, total * 2);
+            assert_eq!(model.chars, total * 8);
+        }
+        cleanup(&dir);
+    }
+
+    /// 后台写盘进行中并发清空「服务商使用时长与费用估算」：旧使用数据不能被写回复活，
+    /// 识别性能统计保持不变，内存与磁盘一致。
+    #[test]
+    fn concurrent_clear_usage_during_flush_does_not_resurrect_usage() {
+        let dir = test_dir("clear_usage_during_flush");
+        let path = dir.join("perf.json");
+        let perf = Arc::new(Perf::load_from(path.clone()));
+        for round in 0..6 {
+            perf.record_session_queued(
+                Provider::Qwen,
+                "m",
+                1000,
+                Outcome::Success,
+                Some(10),
+                Some(20),
+                3,
+            );
+            let barrier = Arc::new(Barrier::new(3));
+            let flusher = {
+                let p = Arc::clone(&perf);
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    p.flush_dirty().expect("后台写盘不应失败");
+                })
+            };
+            let clearer = {
+                let p = Arc::clone(&perf);
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    p.clear_usage().expect("并发清空使用统计应成功");
+                })
+            };
+            barrier.wait();
+            flusher.join().unwrap();
+            clearer.join().unwrap();
+            perf.flush_dirty().expect("收尾写盘应成功");
+            let memory = perf.snapshot();
+            let disk = Perf::load_from(path.clone()).snapshot();
+            assert_eq!(disk, memory, "第 {round} 轮内存与磁盘必须一致");
+            assert!(
+                memory.models.is_empty(),
+                "第 {round} 轮清空后的使用统计不能被旧写盘复活"
+            );
+            assert!(
+                perf.window(TimeRange::Day).models.is_empty(),
+                "第 {round} 轮时间范围明细也必须保持清空"
+            );
+            assert_eq!(
+                memory.successes,
+                (round + 1) as u64,
+                "识别性能统计不受清空使用统计影响"
+            );
+        }
+        cleanup(&dir);
+    }
+
+    /// 后台写盘进行中并发清空「语音识别性能」：旧性能数据不能复活，使用统计保留。
+    #[test]
+    fn concurrent_clear_performance_during_flush_does_not_resurrect_performance() {
+        let dir = test_dir("clear_perf_during_flush");
+        let path = dir.join("perf.json");
+        let perf = Arc::new(Perf::load_from(path.clone()));
+        for round in 0..6 {
+            perf.record_session_queued(
+                Provider::Qwen,
+                "m",
+                1000,
+                Outcome::Success,
+                Some(10),
+                Some(20),
+                3,
+            );
+            let barrier = Arc::new(Barrier::new(3));
+            let flusher = {
+                let p = Arc::clone(&perf);
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    p.flush_dirty().expect("后台写盘不应失败");
+                })
+            };
+            let clearer = {
+                let p = Arc::clone(&perf);
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    p.clear_performance().expect("并发清空识别性能应成功");
+                })
+            };
+            barrier.wait();
+            flusher.join().unwrap();
+            clearer.join().unwrap();
+            perf.flush_dirty().expect("收尾写盘应成功");
+            let memory = perf.snapshot();
+            let disk = Perf::load_from(path.clone()).snapshot();
+            assert_eq!(disk, memory, "第 {round} 轮内存与磁盘必须一致");
+            assert_eq!(memory.successes, 0, "清空后的成功次数不能被旧写盘复活");
+            assert_eq!(memory.failures, 0);
+            assert!(memory.last_failure.is_none());
+            let model = memory.models.iter().find(|m| m.model == "m").unwrap();
+            assert_eq!(model.audio_ms, (round + 1) as u64 * 1000);
+            assert_eq!(model.messages, (round + 1) as u64);
+            assert_eq!(model.chars, (round + 1) as u64 * 3);
+        }
+        cleanup(&dir);
+    }
+
+    /// 后台写盘进行中执行恢复替换：最终内存与磁盘都必须是备份快照，
+    /// 旧写盘内容不能覆盖恢复结果。
+    #[test]
+    fn concurrent_replace_during_flush_keeps_backup_snapshot() {
+        let dir = test_dir("replace_during_flush");
+        let path = dir.join("perf.json");
+        let perf = Arc::new(Perf::load_from(path.clone()));
+        let backup = Perf::memory();
+        backup.record_session_with_chars(
+            Provider::Doubao,
+            "restored-model",
+            4321,
+            Outcome::Success,
+            Some(11),
+            Some(22),
+            9,
+        );
+        let backup_json = backup.export_backup_json().unwrap();
+        let expected = backup.snapshot();
+        for round in 0..6 {
+            perf.record_session_queued(
+                Provider::Qwen,
+                "old",
+                500,
+                Outcome::Success,
+                Some(3),
+                Some(4),
+                2,
+            );
+            let barrier = Arc::new(Barrier::new(3));
+            let flusher = {
+                let p = Arc::clone(&perf);
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    p.flush_dirty().expect("后台写盘不应失败");
+                })
+            };
+            let replacer = {
+                let p = Arc::clone(&perf);
+                let b = Arc::clone(&barrier);
+                let json = backup_json.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    p.replace_from_backup_json(json)
+                        .expect("并发恢复替换写盘应成功");
+                })
+            };
+            barrier.wait();
+            flusher.join().unwrap();
+            replacer.join().unwrap();
+            perf.flush_dirty().expect("收尾写盘应成功");
+            let memory = perf.snapshot();
+            let disk = Perf::load_from(path.clone()).snapshot();
+            assert_eq!(
+                memory, expected,
+                "第 {round} 轮恢复后的内存必须等于备份快照"
+            );
+            assert_eq!(disk, expected, "第 {round} 轮磁盘不能被旧写盘快照覆盖");
+        }
+        cleanup(&dir);
+    }
+
+    /// 多线程连续并发记录性能统计：所有会话都要计入，内存与磁盘最终一致。
+    #[test]
+    fn concurrent_queued_records_from_multiple_threads_all_persist() {
+        let dir = test_dir("concurrent_records");
+        let path = dir.join("perf.json");
+        let perf = Arc::new(Perf::load_from(path.clone()));
+        const THREADS: usize = 4;
+        const PER_THREAD: usize = 25;
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut handles = Vec::new();
+        for _ in 0..THREADS {
+            let p = Arc::clone(&perf);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for i in 0..PER_THREAD {
+                    p.record_session_queued(
+                        Provider::Qwen,
+                        "shared-model",
+                        100 + i as u64,
+                        Outcome::Success,
+                        Some(10),
+                        Some(20),
+                        2,
+                    );
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        perf.flush_dirty().expect("多线程记录后写盘应成功");
+        let memory = perf.snapshot();
+        let disk = Perf::load_from(path.clone()).snapshot();
+        assert_eq!(disk, memory, "磁盘必须与内存最终状态一致");
+        let total_count = (THREADS * PER_THREAD) as u64;
+        assert_eq!(memory.successes, total_count);
+        let model = memory
+            .models
+            .iter()
+            .find(|m| m.model == "shared-model")
+            .unwrap();
+        let per_thread_audio: u64 = (0..PER_THREAD).map(|i| 100 + i as u64).sum();
+        assert_eq!(model.audio_ms, per_thread_audio * THREADS as u64);
+        assert_eq!(model.messages, total_count);
+        assert_eq!(model.chars, total_count * 2);
+        assert_eq!(
+            perf.export_backup_json().unwrap(),
+            Perf::load_from(path.clone()).export_backup_json().unwrap(),
+            "包括分桶在内的完整落盘数据都必须与内存一致"
+        );
         cleanup(&dir);
     }
 }
