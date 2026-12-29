@@ -2341,6 +2341,65 @@ mod tests {
         mgr.shutdown();
     }
 
+    /// 插件返回空串/纯空白/非法结构都按失败处理，原文必须保留；正常中文不受影响。
+    #[test]
+    fn plugin_voice_rejects_empty_blank_and_invalid_output_without_overwriting() {
+        for (name, mode) in [
+            ("text-empty", "empty"),
+            ("text-blank", "blank"),
+            ("text-bad-shape", "bad_shape"),
+        ] {
+            let (mgr, _program, _data) = manager(name);
+            install_into(&mgr, "demo-plugin");
+            mgr.set_enabled("demo-plugin", true, None).unwrap();
+            mgr.set_active_text_plugin(Some("demo-plugin")).unwrap();
+            mgr.write_config("demo-plugin", &json!({"test_text_mode": mode}))
+                .unwrap();
+            assert_eq!(
+                mgr.transform_text_with_active_plugin("原始识别文本", None),
+                TransformOutcome::KeepOriginal,
+                "mode={mode} 时应保留原文"
+            );
+            mgr.shutdown();
+        }
+
+        let (mgr, _program, _data) = manager("text-chinese");
+        install_into(&mgr, "demo-plugin");
+        mgr.set_enabled("demo-plugin", true, None).unwrap();
+        mgr.set_active_text_plugin(Some("demo-plugin")).unwrap();
+        assert_eq!(
+            mgr.transform_text_with_active_plugin("你好，世界", None),
+            TransformOutcome::Transformed {
+                text: "你好，世界".into(),
+                plugins: vec!["demo-plugin".into()]
+            },
+            "正常中文插件输出不能被误判为空"
+        );
+        mgr.shutdown();
+    }
+
+    /// 插件超时按失败处理，原文必须保留（不能被空结果或错误覆盖）。
+    #[test]
+    fn plugin_voice_timeout_keeps_original() {
+        let (mgr, _program, _data) = manager("text-timeout-original");
+        install_into(&mgr, "demo-plugin");
+        mgr.set_enabled("demo-plugin", true, None).unwrap();
+        mgr.set_active_text_plugin(Some("demo-plugin")).unwrap();
+        // 默认 1.5 秒超时；插件要 3 秒才返回
+        mgr.write_config("demo-plugin", &json!({"test_text_delay_ms": 3000}))
+            .unwrap();
+        let started = Instant::now();
+        assert_eq!(
+            mgr.transform_text_with_active_plugin("超时前的原文", None),
+            TransformOutcome::KeepOriginal
+        );
+        assert!(
+            started.elapsed() >= TEXT_TASK_TIMEOUT,
+            "必须等满声明的超时后再回退，不能提前误报成功"
+        );
+        mgr.shutdown();
+    }
+
     /// 状态持久化：启用/授权/选定的活动文本处理插件写入 state.json，重建管理器后自动恢复。
     #[test]
     fn state_persists_across_restart_and_user_config_is_separate() {

@@ -79,6 +79,8 @@ fn main() {
     let mut hello_capabilities: Vec<String> = vec![];
     // 握手时宿主给的配置快照：测试可用 `test_text_delay_ms` 模拟耗时型文本处理
     let mut text_delay_ms: u64 = 0;
+    // 宿主文本处理调用固定传空 mode，这里允许测试用配置指定模板行为（empty/blank/bad_shape…）
+    let mut text_mode_override = String::new();
 
     loop {
         match line_rx.recv_timeout(Duration::from_millis(20)) {
@@ -158,6 +160,11 @@ fn main() {
                             .and_then(|c| c.get("test_text_delay_ms"))
                             .and_then(Value::as_u64)
                             .unwrap_or(0);
+                        text_mode_override = test_cfg
+                            .and_then(|c| c.get("test_text_mode"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
                         if test_cfg
                             .and_then(|c| c.get("test_hang_hello"))
                             .and_then(Value::as_bool)
@@ -271,15 +278,22 @@ fn main() {
                                 &mode,
                                 &payload,
                             ),
-                            "text_transform" => handle_text(
-                                &mut out,
-                                &send,
-                                &mut active,
-                                &id,
-                                &mode,
-                                &payload,
-                                text_delay_ms,
-                            ),
+                            "text_transform" => {
+                                let effective_mode = if mode.is_empty() {
+                                    text_mode_override.as_str()
+                                } else {
+                                    mode.as_str()
+                                };
+                                handle_text(
+                                    &mut out,
+                                    &send,
+                                    &mut active,
+                                    &id,
+                                    effective_mode,
+                                    &payload,
+                                    text_delay_ms,
+                                )
+                            }
                             _ => {
                                 send(
                                     &mut out,
@@ -526,6 +540,18 @@ fn handle_text(
                     "error_code": "text_failed",
                     "error_message": "文本处理失败（测试）"
                 }),
+            );
+        }
+        "empty" => {
+            send(
+                out,
+                &json!({"id": id, "status": "ok", "data": {"text": ""}}),
+            );
+        }
+        "blank" => {
+            send(
+                out,
+                &json!({"id": id, "status": "ok", "data": {"text": " \t\n "}}),
             );
         }
         "bad_shape" => {

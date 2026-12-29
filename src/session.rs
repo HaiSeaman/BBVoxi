@@ -2467,6 +2467,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// 插件返回空文本时必须保留原文：最终交付走的仍是“已输入”分支，历史也写入原文。
+    /// 测试用静音 typer 验证交付分支，不向真实桌面注入、不碰系统剪贴板。
+    #[tokio::test]
+    async fn plugin_empty_output_keeps_original_for_delivery_and_history() {
+        let (mgr, base) = plugin_mgr("empty-original");
+        install_example_plugin(mgr.program_root(), "demo-plugin");
+        mgr.refresh();
+        mgr.set_enabled("demo-plugin", true, None).unwrap();
+        mgr.set_active_text_plugin(Some("demo-plugin")).unwrap();
+        mgr.write_config("demo-plugin", &json!({"test_text_mode": "empty"}))
+            .unwrap();
+
+        let shared = Shared::new(egui::Context::default());
+        let (_tx, mut rx) = unbounded_channel();
+        let original = "原始语音识别文本";
+        let processed = match run_plugin_text_with_cancel(&mgr, original, &mut rx, &shared).await {
+            PluginTextResult::Text(t) => t,
+            PluginTextResult::Cancelled => panic!("不应被取消"),
+        };
+        assert_eq!(processed, original, "插件空输出不能覆盖识别原文");
+
+        // 与正式成功路径一致：先交付，再写历史；关掉“留一份到剪贴板”避免测试碰系统剪贴板
+        let mut cfg = Config::default();
+        cfg.options.keep_on_clipboard = false;
+        let mut typer = typer::LiveTyper::muted();
+        assert!(matches!(
+            deliver_result(&shared, &cfg, &mut typer, &processed).await,
+            Delivery::Typed { clipboard: None }
+        ));
+        shared
+            .history()
+            .record_checked(
+                history::now_local_timestamp(),
+                Duration::from_secs(1),
+                processed,
+            )
+            .unwrap();
+        let entries = shared.history().entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text, original);
+
+        mgr.shutdown();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// 处理期间进入通用「插件处理中」状态，结束后复位；不出现「翻译中」字样。
     #[tokio::test]
     async fn plugin_processing_state_is_generic_and_reset() {

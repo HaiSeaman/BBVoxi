@@ -596,6 +596,12 @@ impl RunningPlugin {
                 "插件返回的文本超过上限：{e}"
             )));
         }
+        // 空串或纯空白不是合法处理结果：按失败返回，让调用方保留识别原文。
+        if out.text.trim().is_empty() {
+            return Err(TaskError::ProtocolError(
+                "插件返回的文本为空（空串或纯空白），已按失败处理".into(),
+            ));
+        }
         Ok(out.text)
     }
 
@@ -1258,6 +1264,15 @@ mod tests {
     fn text_transform_rejects_bad_output_and_oversized_input() {
         let (dir, manifest, store) = setup("text-bad");
         let rp = launch(&dir, &manifest, &store, Value::Null);
+        // 空串与纯空白都算处理失败：调用方据此保留识别原文
+        for mode in ["empty", "blank"] {
+            let err = rp.transform_text("hi", mode).unwrap_err();
+            assert_eq!(
+                err.status(),
+                ResponseStatus::ProtocolError,
+                "mode={mode}"
+            );
+        }
         // 插件返回缺少 text 字段：协议错误，调用方应保留原文
         let err = rp.transform_text("hi", "bad_shape").unwrap_err();
         assert_eq!(err.status(), ResponseStatus::ProtocolError);
@@ -1272,6 +1287,8 @@ mod tests {
             rp.transform_text("still good", "upper").unwrap(),
             "STILL GOOD"
         );
+        // 正常中文输出不能被误判为空
+        assert_eq!(rp.transform_text("你好，世界", "upper").unwrap(), "你好，世界");
         rp.stop();
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
