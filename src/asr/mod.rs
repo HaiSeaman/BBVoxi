@@ -213,6 +213,12 @@ struct WsConn {
     msgs: Receiver<Message>,
     reader: tokio::task::JoinHandle<()>,
     backend: Backend,
+    /// 已从 `msgs` 取出、但关闭回执尚未刷完的 Close 帧。
+    ///
+    /// 会话用 `tokio::select!` 等 `recv()`，其他分支随时可能取消正在发送回执的
+    /// future；Close 帧先暂存在这里，下次 `recv()` 补发回执后再交给会话，避免
+    /// 「帧已取出却随 future 一起丢掉」。
+    pending_close: Option<Message>,
 }
 
 impl WsConn {
@@ -246,6 +252,7 @@ impl WsConn {
             msgs,
             reader,
             backend: build_backend(cfg, recent_newest_first),
+            pending_close: None,
         };
 
         for msg in conn.backend.start_messages()? {
@@ -314,20 +321,34 @@ impl WsConn {
         Ok(())
     }
 
-    /// 取一条消息（None 表示连接已结束）
+    /// 取一条消息（None 表示连接已结束）。
+    ///
+    /// 必须取消安全：session 用 `tokio::select!` 等它，其他分支（pending_live
+    /// 同步、控制指令等）随时可能抢占并丢弃正在等回执的 future。`msgs.recv()`
+    /// 本身取消安全；Close 帧一旦取出就先暂存到 `pending_close` 再等回执，即使
+    /// 回执发送期间被取消，下次 `recv()` 也会补发回执再把同一帧交出去。
     async fn recv(&mut self) -> Option<Message> {
-        let msg = self.msgs.recv().await;
-        // 收到对端的关闭帧时，必须先把「关闭应答」flush 出去再把它交出去 ——
-        // 否则我们这条连接对服务端而言仍是异常断开，关闭诊断信息一样拿不到。
-        // 这里能用 `&mut self`（`recv` 是 async 的），而 `Drop` 里不能 await。
-        if matches!(msg, Some(Message::Close(_))) {
-            let _ = tokio::time::timeout(SEND_TIMEOUT, async {
-                let _ = self.sink.send(Message::Close(None)).await;
-                let _ = self.sink.flush().await;
-            })
-            .await;
+        if self.pending_close.is_some() {
+            self.flush_close_reply().await;
+            return self.pending_close.take();
         }
-        msg
+        let msg = self.msgs.recv().await?;
+        if matches!(msg, Message::Close(_)) {
+            self.pending_close = Some(msg);
+            self.flush_close_reply().await;
+            return self.pending_close.take();
+        }
+        Some(msg)
+    }
+
+    /// 把关闭应答帧刷出去。
+    ///
+    /// 读到对端 Close 时 tungstenite 已自动把应答 Close 排进发送队列，这里只
+    /// 需要 flush（对端先关后再 send(Close) 会被 tungstenite 以 SendAfterClosing
+    /// 拒绝）。flush 可重入：中途被取消/超时后未写完的数据仍留在缓冲里，
+    /// 下次 flush 会接着写，不会重复入队。
+    async fn flush_close_reply(&mut self) {
+        let _ = tokio::time::timeout(SEND_TIMEOUT, self.sink.flush()).await;
     }
 
     fn handle(&mut self, msg: Message) -> Parsed {
@@ -1038,5 +1059,353 @@ mod tests {
             Parsed::Ignored
         ));
         assert!(backend.ready(), "收到 session.created 后必须就绪");
+    }
+
+    // —— Close 帧回执竞态的真实 WebSocket 测试 ——
+    // 用本地 TcpListener + tokio-tungstenite 服务端跑真实握手与帧收发；
+    // 客户端用与正式链路相同的 split/有界通道/forward_frames 组装 WsConn。
+
+    /// 用真实本地 WebSocket 连接组装一台与正式链路同构的 AsrClient。
+    async fn connect_test_client(addr: std::net::SocketAddr) -> AsrClient {
+        let url = format!("ws://{addr}/");
+        let (ws, _) = connect_async(url.as_str())
+            .await
+            .expect("连接本地测试 WebSocket 失败");
+        let (sink, stream) = ws.split();
+        let (tx, msgs) = channel(MSG_CHANNEL_CAPACITY);
+        let reader = tokio::spawn(forward_frames(stream, tx));
+        let cfg = Config {
+            provider: Provider::Qwen,
+            ..Config::default()
+        };
+        AsrClient {
+            conn: WsConn {
+                sink,
+                msgs,
+                reader,
+                backend: build_backend(&cfg, &[]),
+                pending_close: None,
+            },
+            state: Transcript::default(),
+        }
+    }
+
+    /// 起一个真实本地 WebSocket 服务端：握手后等 `send_gate` 再发 `pre_close`
+    /// 与 `close_frame`，通知 `close_sent` 后等 `drain_gate` 才开始读取（用于
+    /// 先灌满客户端写缓冲让回执挂起），返回是否在限时内读到客户端回发的 Close。
+    async fn spawn_close_server(
+        pre_close: Vec<Message>,
+        close_frame: Message,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<bool>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定本地测试端口失败");
+        let addr = listener.local_addr().expect("读取本地测试端口失败");
+        let (send_gate_tx, send_gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let (close_sent_tx, close_sent_rx) = tokio::sync::oneshot::channel::<()>();
+        let (drain_gate_tx, drain_gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("测试服务端未接到连接");
+            let mut server = tokio_tungstenite::accept_async(tcp)
+                .await
+                .expect("测试服务端 WS 握手失败");
+            let _ = send_gate_rx.await;
+            for frame in pre_close {
+                server.send(frame).await.expect("服务端发送识别帧失败");
+            }
+            server
+                .send(close_frame)
+                .await
+                .expect("服务端发送 Close 帧失败");
+            let _ = close_sent_tx.send(());
+            let _ = drain_gate_rx.await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match server.next().await {
+                        Some(Ok(Message::Close(_))) => return true,
+                        Some(Ok(_)) => continue,
+                        Some(Err(_)) | None => return false,
+                    }
+                }
+            })
+            .await
+            .unwrap_or(false)
+        });
+        (addr, send_gate_tx, close_sent_rx, drain_gate_tx, handle)
+    }
+
+    fn qwen_result_frame(text: &str, id: i64, sentence_end: bool) -> Message {
+        Message::text(
+            serde_json::json!({
+                "header": {"event": "result-generated"},
+                "payload": {"output": {"sentence": {
+                    "text": text,
+                    "sentence_end": sentence_end,
+                    "sentence_id": id
+                }}}
+            })
+            .to_string(),
+        )
+    }
+
+    fn close_frame(code: CloseCode, reason: &str) -> Message {
+        Message::Close(Some(CloseFrame {
+            code,
+            reason: reason.into(),
+        }))
+    }
+
+    /// 灌满客户端 TCP 写缓冲（此时服务端不读），让后续 Close 回执 flush
+    /// 真正挂起在 Pending，从而能稳定复现「回执发送期间 recv future 被取消」。
+    async fn fill_client_send_buffer(client: &mut AsrClient) {
+        let chunk = Message::binary(vec![0u8; 32 * 1024]);
+        for _ in 0..512 {
+            let sent = tokio::time::timeout(
+                Duration::from_millis(30),
+                client.conn.sink.send(chunk.clone()),
+            )
+            .await;
+            if sent.is_err() {
+                return;
+            }
+        }
+        panic!("客户端写缓冲未能在预期次数内灌满，无法复现回执挂起");
+    }
+
+    /// 真实 WebSocket 生命周期：正常 Partial/Final 接收不受影响；收到正常
+    /// Close 帧后回执发回服务端，Transcript 置 done 且无错误，结果完整。
+    #[tokio::test]
+    async fn close_frame_is_acknowledged_and_marks_transcript_done() {
+        let (addr, send_gate, _close_sent, drain_gate, server) = spawn_close_server(
+            vec![
+                qwen_result_frame("今天天气", 1, false),
+                qwen_result_frame("今天天气不错。", 1, true),
+            ],
+            close_frame(CloseCode::Normal, "done"),
+        )
+        .await;
+        let _ = send_gate.send(());
+        let _ = drain_gate.send(());
+        let mut client = connect_test_client(addr).await;
+
+        let partial = tokio::time::timeout(Duration::from_secs(5), client.recv())
+            .await
+            .expect("等待中间结果超时")
+            .expect("连接意外结束");
+        assert_eq!(
+            client.handle(partial),
+            Some((Kind::Partial, "今天天气".to_string()))
+        );
+        assert!(!client.state.done);
+
+        let final_msg = tokio::time::timeout(Duration::from_secs(5), client.recv())
+            .await
+            .expect("等待定稿超时")
+            .expect("连接意外结束");
+        assert_eq!(
+            client.handle(final_msg),
+            Some((Kind::Final, "今天天气不错。".to_string()))
+        );
+        assert!(!client.state.done);
+
+        let close = tokio::time::timeout(Duration::from_secs(5), client.recv())
+            .await
+            .expect("等待 Close 帧超时")
+            .expect("连接意外结束");
+        assert!(
+            matches!(close, Message::Close(_)),
+            "应当收到服务端 Close 帧"
+        );
+        assert!(client.handle(close).is_none());
+        assert!(client.state.done, "收到 Close 后会话必须结束");
+        assert!(client.state.last_error.is_none());
+        assert_eq!(client.take_result(), "今天天气不错。");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("等待服务端确认回执超时")
+                .expect("服务端任务异常结束"),
+            "服务端必须收到客户端回发的 Close 应答"
+        );
+    }
+
+    /// 异常关闭码仍按原有协议报错并结束会话，回执同样要发回服务端。
+    #[tokio::test]
+    async fn abnormal_close_frame_keeps_error_semantics_and_is_acknowledged() {
+        let (addr, send_gate, _close_sent, drain_gate, server) =
+            spawn_close_server(vec![], close_frame(CloseCode::Policy, "quota exceeded")).await;
+        let _ = send_gate.send(());
+        let _ = drain_gate.send(());
+        let mut client = connect_test_client(addr).await;
+
+        let close = tokio::time::timeout(Duration::from_secs(5), client.recv())
+            .await
+            .expect("等待 Close 帧超时")
+            .expect("连接意外结束");
+        assert!(matches!(close, Message::Close(_)));
+        assert!(client.handle(close).is_none());
+        assert!(client.state.done);
+        let err = client
+            .state
+            .last_error
+            .as_deref()
+            .expect("异常关闭码必须留下错误原因");
+        assert!(err.contains("策略拒绝"), "应给出关闭码含义：{err}");
+        assert!(err.contains("quota exceeded"), "应带上服务端原因：{err}");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("等待服务端确认回执超时")
+                .expect("服务端任务异常结束"),
+            "异常关闭的 Close 回应答也必须完成"
+        );
+    }
+
+    /// 复现复核报告里的竞态：Close 帧已从队列取出、回执 flush 被写缓冲堵住时，
+    /// session 主循环的 pending_live 分支抢占并取消 recv future。
+    /// 修复后：Close 帧不丢、会话未被提前判结束、下次 recv 补发回执并完成 ack，
+    /// 随后 Close 正常更新 done / 结果文本。
+    #[tokio::test]
+    async fn pending_live_cancellation_during_close_ack_keeps_close_and_completes_ack() {
+        let (addr, send_gate, close_sent, drain_gate, server) = spawn_close_server(
+            vec![qwen_result_frame("已经识别的话", 1, false)],
+            close_frame(CloseCode::Normal, "done"),
+        )
+        .await;
+        let mut client = connect_test_client(addr).await;
+        fill_client_send_buffer(&mut client).await;
+        let _ = send_gate.send(());
+        tokio::time::timeout(Duration::from_secs(5), close_sent)
+            .await
+            .expect("等待服务端发出 Close 超时")
+            .expect("close_sent 通道关闭");
+        // 留出时间让读线程把 Partial 与 Close 依次送进 msgs 通道
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // 先收中间结果并攒进 pending_live（对应 session 收到 Partial 后的状态）
+        let partial = tokio::time::timeout(Duration::from_secs(5), client.recv())
+            .await
+            .expect("等待 Partial 超时")
+            .expect("连接意外结束");
+        let (_, shown) = client.handle(partial).expect("Partial 应有显示文本");
+        let mut pending_live = Some(shown);
+        assert!(!client.state.done);
+
+        // 模拟 session 主循环：recv 分支排在 pending_live 分支前；recv 取到
+        // Close 后卡在回执 flush（Pending），随后 ready 分支被选中并取消 recv。
+        let mut got_close = false;
+        tokio::select! {
+            biased;
+            msg = client.recv() => {
+                if let Some(msg) = msg {
+                    got_close = matches!(msg, Message::Close(_));
+                    let _ = client.handle(msg);
+                }
+            }
+            _ = std::future::ready(()), if pending_live.is_some() => {
+                pending_live = None; // 等价于 session 的 flush_pending_live
+            }
+        }
+        assert!(!got_close, "回执被写缓冲堵住时 recv 不应提前返回 Close");
+        assert_eq!(pending_live, None, "pending_live 分支应正常完成显隐");
+        assert!(
+            client.conn.pending_close.is_some(),
+            "取消发生时 recv 必须已取出 Close 并停在回执阶段"
+        );
+        assert!(!client.state.done, "Close 尚未交付给会话，不能提前置 done");
+
+        // 服务端开始读取、写缓冲腾空：下次 recv 先补发取消时未完成的回执，
+        // 再把暂存的 Close 交给会话，done 与结果文本照常更新。
+        let _ = drain_gate.send(());
+        let close = tokio::time::timeout(Duration::from_secs(5), client.recv())
+            .await
+            .expect("补发回执并取回 Close 超时")
+            .expect("连接意外结束");
+        assert!(
+            matches!(close, Message::Close(_)),
+            "被取消后 Close 帧仍必须交给会话"
+        );
+        assert!(client.handle(close).is_none());
+        assert!(client.state.done, "Close 帧必须正确更新会话结束状态");
+        assert!(client.state.last_error.is_none());
+        assert_eq!(client.take_result(), "已经识别的话");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("等待服务端确认回执超时")
+                .expect("服务端任务异常结束"),
+            "被取消过的回执最终仍要发到服务端"
+        );
+    }
+
+    /// 回执被写缓冲堵住期间，session 的 biased select 里命令分支（Stop / Cancel）
+    /// 必须优先且及时返回，不能被 Close 回执处理无限拖住；被取消的 recv 仍保留
+    /// Close 帧与待补发回执，放行后还能正常完成。
+    #[tokio::test]
+    async fn stop_and_cancel_are_not_delayed_by_pending_close_ack() {
+        for command in ["Stop", "Cancel"] {
+            let (addr, send_gate, close_sent, drain_gate, server) =
+                spawn_close_server(vec![], close_frame(CloseCode::Normal, "done")).await;
+            let mut client = connect_test_client(addr).await;
+            fill_client_send_buffer(&mut client).await;
+            let _ = send_gate.send(());
+            tokio::time::timeout(Duration::from_secs(5), close_sent)
+                .await
+                .expect("等待服务端发出 Close 超时")
+                .expect("close_sent 通道关闭");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+            let sender = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let _ = cmd_tx.send(command);
+            });
+            let started = std::time::Instant::now();
+            // 与 session 主循环相同的 biased 顺序：控制指令优先于 client.recv()
+            let picked = tokio::time::timeout(Duration::from_secs(1), async {
+                tokio::select! {
+                    biased;
+                    cmd = cmd_rx.recv() => cmd,
+                    msg = client.recv() => {
+                        let _ = msg;
+                        None
+                    }
+                }
+            })
+            .await
+            .expect("Stop/Cancel 被 Close 回执处理拖住，超过 1 秒仍未响应");
+            assert_eq!(picked, Some(command), "命令分支应优先于正在等回执的 recv");
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "{command} 响应耗时过长：{:?}",
+                started.elapsed()
+            );
+            assert!(
+                client.conn.pending_close.is_some(),
+                "recv 应在回执阶段被取消并保留 Close 帧"
+            );
+            let _ = sender.await;
+
+            // 放行服务端：后续 recv 仍能补发回执并交付 Close，不会无限等待
+            let _ = drain_gate.send(());
+            let close = tokio::time::timeout(Duration::from_secs(5), client.recv())
+                .await
+                .expect("补发回执超时")
+                .expect("连接意外结束");
+            assert!(matches!(close, Message::Close(_)));
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), server)
+                    .await
+                    .expect("等待服务端确认回执超时")
+                    .expect("服务端任务异常结束"),
+                "{command} 场景下回执也必须最终发到服务端"
+            );
+        }
     }
 }
