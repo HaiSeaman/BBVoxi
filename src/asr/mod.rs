@@ -594,8 +594,7 @@ impl Transcript {
     /// 最后再接没有编号的旧式文本。这样前后句交叉到达时顺序也不会乱。
     /// 合并两张有序映射时双指针归并，不再为编号集合分配 BTreeSet。
     pub fn display_text(&self) -> String {
-        let mut merged =
-            String::with_capacity(self.final_text.len() + self.partial_text.len() + 8);
+        let mut merged = String::with_capacity(self.final_text.len() + self.partial_text.len() + 8);
         let mut fi = self.finals.iter().peekable();
         let mut pi = self.partials.iter().peekable();
         loop {
@@ -637,7 +636,7 @@ struct QwenIdentity {
 impl QwenIdentity {
     fn from_config(cfg: &Config) -> Self {
         Self {
-            base_url: cfg.qwen.base_url.trim().to_string(),
+            base_url: cfg.qwen.active_url().trim().to_string(),
             api_key: cfg.qwen.api_key.trim().to_string(),
             model: cfg.qwen.model.trim().to_string(),
         }
@@ -908,8 +907,9 @@ pub fn hotword_list(s: &str) -> Vec<String> {
 pub fn request_spec(cfg: &Config) -> Result<(String, Vec<(String, String)>)> {
     match cfg.provider {
         Provider::Qwen => Ok((
-            // 去首尾空白：粘贴地址时很容易带上空格或换行，校验会放行，建连却会失败
-            cfg.qwen.base_url.trim().to_string(),
+            // 去首尾空白：粘贴地址时很容易带上空格或换行，校验会放行，建连却会失败。
+            // 3.1/通用模型走 base_url，4.0 流式版走 base_url_v4。
+            cfg.qwen.active_url().trim().to_string(),
             vec![(
                 "Authorization".to_string(),
                 format!("Bearer {}", cfg.qwen.api_key.trim()),
@@ -1915,5 +1915,56 @@ mod tests {
             QwenReuse::Reusable(_) => panic!("收到 Close 的连接绝不能进入复用槽位"),
         }
         let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+    }
+
+    /// 3.1 两个模型绑定 base_url，4.0 流式版绑定独立的 base_url_v4；
+    /// request_spec 与连接复用身份都必须跟随当前模型切换。
+    #[test]
+    fn qwen_request_spec_and_reuse_identity_follow_active_model_url() {
+        let mut cfg = Config {
+            provider: Provider::Qwen,
+            ..Config::default()
+        };
+        cfg.qwen.api_key = "sk-test".into();
+        let ws4 = "wss://ws-example.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference";
+        cfg.qwen.base_url_v4 = format!("  {ws4}  ");
+
+        // 3.1 streaming 与 message 都使用 base_url
+        for m in [
+            "qwen-audio-3.1-asr-flash-streaming",
+            "qwen-audio-3.1-asr-flash-message",
+        ] {
+            cfg.qwen.model = m.into();
+            let (url, headers) = request_spec(&cfg).unwrap();
+            assert_eq!(url, crate::config::QWEN_URL);
+            assert_eq!(headers[0].1, "Bearer sk-test");
+        }
+        let id_31 = QwenIdentity::from_config(&cfg);
+        let mut cfg_v4_changed = cfg.clone();
+        cfg_v4_changed.qwen.base_url_v4 =
+            "wss://other.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference".into();
+        assert!(
+            id_31 == QwenIdentity::from_config(&cfg_v4_changed),
+            "改动 4.0 地址不影响 3.1 的连接复用身份"
+        );
+
+        // 切到 4.0 流式版：使用 base_url_v4 且去首尾空白；身份与 3.1 不同
+        cfg.qwen.model = "qwen-audio-4-asr-streaming".into();
+        let (url4, _) = request_spec(&cfg).unwrap();
+        assert_eq!(url4, ws4);
+        assert!(id_31 != QwenIdentity::from_config(&cfg));
+        assert!(
+            QwenIdentity::from_config(&cfg)
+                != QwenIdentity::from_config(&Config {
+                    qwen: crate::config::QwenConfig {
+                        model: "qwen-audio-4-asr-streaming".into(),
+                        base_url_v4: "wss://other.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference"
+                            .into(),
+                        ..cfg.qwen.clone()
+                    },
+                    ..cfg.clone()
+                }),
+            "改动 4.0 地址必须让旧 4.0 连接复用失效"
+        );
     }
 }

@@ -283,6 +283,8 @@ mod tests {
                 api_key: "sk-qwen-test".into(),
                 model: "qwen-audio-3.1-asr-flash-message".into(),
                 base_url: "wss://example.com/api".into(),
+                base_url_v4: "wss://ws-example.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference"
+                    .into(),
             },
             doubao: crate::config::DoubaoConfig {
                 api_key: "sk-doubao-test".into(),
@@ -302,6 +304,8 @@ mod tests {
                 qwen_history_context_enabled: true,
                 qwen_history_context_count: 5,
                 qwen_vad_model: crate::config::QWEN_VAD_FAR.into(),
+                qwen_smooth_level: 2,
+                qwen_smooth_prompt: "去掉重复，保留原数字".into(),
                 smooth: true,
                 sound_volume: 135,
                 ..Default::default()
@@ -451,6 +455,10 @@ mod tests {
         );
         assert_eq!(preview.config.qwen.base_url, "wss://x.test");
         assert_eq!(
+            preview.config.qwen.base_url_v4, "",
+            "旧备份没有 base_url_v4 时必须保持为空，不能误填 3.1 地址"
+        );
+        assert_eq!(
             preview.config.tencent.engine_model_type,
             crate::config::TENCENT_ENGINE,
             "旧 TokenHub 模型的备份要用现行实时默认引擎，不能发错模型名"
@@ -476,6 +484,8 @@ mod tests {
             preview.config.options.qwen_vad_model,
             crate::config::QWEN_VAD_NEAR
         );
+        assert_eq!(preview.config.options.qwen_smooth_level, 0);
+        assert_eq!(preview.config.options.qwen_smooth_prompt, "");
         assert!(!preview.config.options.smooth, "旧备份没有平滑字段时默认关");
         assert_eq!(preview.config.options.sound_volume, 200);
         assert_eq!(

@@ -6,9 +6,9 @@
 
 BBVoxi 是一个 Windows 桌面语音输入工具：**按住快捷键说话，松开后识别结果自动输入到当前光标处**，像正常打字一样，不需要额外窗口。
 
-> **当前版本**：v1.10.7（2026-12-30）　|　**运行平台**：Windows 10 1809+ / Windows 11（x86_64）　|　**许可**：GPL-3.0-or-later（内置计时字体为 SIL OFL 1.1）
+> **当前版本**：v1.11.0（2026-12-31）　|　**运行平台**：Windows 10 1809+ / Windows 11（x86_64）　|　**许可**：GPL-3.0-or-later（内置计时字体为 SIL OFL 1.1）
 >
-> **v1.10.7 更新**：**彻底修复「重装/发版后 API Key 与 WebDAV 配置丢失」严重 Bug，并新增配置滚动快照保护**——根因并非安装包问题（`installer/BBVoxi.iss` 从不触碰 `%APPDATA%\BBVoxi`），而是 v1.10.2 引入的 UI 单测 `price_entered_in_input_persists_and_shows_after_restart` 用 `Config::default()` 模拟点击底部「保存」覆盖了真实 `config.json`。本版在 `storage::data_dir()` 与 `backup::default_path()` 增加 `if cfg!(test)` 硬拦截（零额外警告），给 `SettingsApp` 增加 `config_path` 注入并收口全部 10 处写盘点，修复问题测试并补齐 4 项回归测试；`Config::save_to` 在凭据或 WebDAV 被改动/清空前原子保留 `config.prev.json` 滚动快照（规避 DPAPI 随机盐误判，清空前备份失败则中止覆盖），`load_from` 在空配置且存在快照时写日志提示；「导出配置 / 导入配置」补充程序目录 `bbvoxi-backup.json` 悬停提示。所有 ASR/同步/备份格式/插件协议与 1.10.6 界面保持不变。详见 [版本简介](./docs/v1.10.7-版本简介.md)｜[发布说明](./docs/RELEASE_v1.10.7.md)｜[根因审查与修复报告](./docs/配置丢失根因审查与修复报告-v1.10.7.md)。
+> **v1.11.0 更新**：**新增阿里云百炼千问 4.0 流式模型 `qwen-audio-4-asr-streaming` 支持、润色调节（`smooth_level` / `smooth_prompt` 严格互斥）与千问 3.1 / 4.0 双接口地址隔离**——千问模型下拉新增「流式识别 4.0」（默认仍保持 3.1 不变）；显式发送 `intermediate_result_enabled`（跟随「实时输入」，解决 4.0 官方默认 `false` 不返回中间结果），开放「口语顺滑」「拾音模式」「保留方言说法」「上下文提示词」；千问专属区新增「润色档位」（`0` 默认不传 / `1~4` 档）与「润色指令」（非空优先并置灰档位，绝不同时发送）；`QwenConfig` 新增独立 `base_url_v4`（默认留空、纳入脱敏清单，与绑定两个 3.1 模型的 `base_url` 互不覆盖），`request_spec()` 与 `QwenIdentity` 跟随 `active_url()`，界面对 4.0 留空或误填公共域名 `dashscope.aliyuncs.com` 给出明确提醒。详见 [版本简介](./docs/v1.11.0-版本简介.md)｜[发布说明](./docs/RELEASE_v1.11.0.md)｜[实现报告](./docs/千问4.0流式模型接入与双地址隔离实现报告-v1.11.0.md)。
 
 ---
 
@@ -35,7 +35,7 @@ BBVoxi 是一个 Windows 桌面语音输入工具：**按住快捷键说话，�
 - 启动时先隐藏创建小窗、设置好圆角与系统透明后再显示，避免开始录音瞬间闪出白色/半透明涂层。
 
 ### 语音服务
-- **千问（阿里云百炼）**：默认流式模型 `qwen-audio-3.1-asr-flash-streaming`，也可选 `qwen-audio-3.1-asr-flash-message` 或手填模型名；接口只允许 `wss://` 加密地址。「识别选项」页的千问专属区提供「上下文提示词」开关与「取最近 N 条」数字框（默认关、默认 3 条、范围 1~5）：开启后千问 3.1 系列（含默认 streaming 与 message）会把最近 N 条已确认输入文本作为 `input_text` 上下文，识别中新增定稿用 `continue-task` 更新上下文；3.0 或其他旧自定义模型不支持并置灰。每条上下文最多 400 字符，超出从末尾截断。「拾音模式」默认近场 `near_meeting_16k`，可切换远场 `far_field_meeting_16k`，与「保留方言说法」都仅千问 3.1 系列支持（旧模型下置灰）；「停顿断句」「敏感词」也放在千问专属区。`message` 模型的「实时输入」映射到 `intermediate_result_enabled`，「口语顺滑」映射到 `disfluency_removal_enabled`（默认关，仅最终结果生效）。
+- **千问（阿里云百炼）**：默认流式模型 `qwen-audio-3.1-asr-flash-streaming`，可选 `qwen-audio-3.1-asr-flash-message` 或 **`qwen-audio-4-asr-streaming`（v1.11.0 新增）**，也可手填模型名；接口只允许 `wss://` 加密地址。**v1.11.0 起双接口地址独立保存、互不覆盖**：两个 3.1 模型与旧/自定义模型绑定 `base_url`（默认直连公共域名 `wss://dashscope.aliyuncs.com/api-ws/v1/inference`）；4.0 流式版绑定独立的 `base_url_v4`（**默认留空**，需填百炼业务空间专属域名如 `wss://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference`，纳入脱敏清单且误填公共域名会有黄色提醒）。「识别选项」页的千问专属区提供「上下文提示词」开关与「取最近 N 条」数字框（默认关、默认 3 条、范围 1~5）：开启后千问 3.1 系列（含默认 streaming 与 message）及 4.0 流式版会把最近 N 条已确认输入文本作为 `input_text` 上下文，识别中新增定稿用 `continue-task` 更新上下文；3.0 或其他旧自定义模型不支持并置灰。每条上下文最多 400 字符，超出从末尾截断。「拾音模式」默认近场 `near_meeting_16k`，可切换远场 `far_field_meeting_16k`，与「保留方言说法」均支持千问 3.1 系列与 4.0 流式版（旧模型下置灰）；「停顿断句」「敏感词」也放在千问专属区。`message` 与 4.0 流式版的「实时输入」均显式映射到 `intermediate_result_enabled`（修复 4.0 默认 `false` 不返回中间结果），「口语顺滑」均映射到 `disfluency_removal_enabled`（默认关，仅最终结果生效）；**4.0 流式版额外提供「润色档位」（`0` 默认不传 / `1~4` 档）与「润色指令」（`smooth_prompt`），严格互斥——填写非空白指令时只发 `smooth_prompt`、档位下拉置灰显示「已由润色指令覆盖」**。
 - **豆包（火山引擎）**：走官方新版实时语音识别接口（JSON 事件），在「语音服务」页只需填 API Key（旧的资源 ID 不再需要）。「识别选项」页的豆包专属区提供：延迟档位（`low` 侧重低延迟、准确率相对较低；`medium` 兼顾延迟与准确率；`high` 侧重高准确率、延迟相对较高，默认 `high`）、数字转书面格式、停顿断句、输出繁体、首字加速、敏感词。其他共用识别开关仍在上半部分。新版接口自动识别中文、汉语方言与英语，不再提供手选识别语言。
 - **混元 (腾讯云)（实时 Hy-ASR）**：服务商下拉显示「混元 (腾讯云)」（与千问/豆包格式一致），走官方 WebSocket 实时接口，边说边出字；在「语音服务」页填写 **AppID、SecretID、SecretKey**，引擎固定为现行实时引擎 `Hy-ASR`（对应混元 Hy ASR 3.0）。注意 `hy-asr-3.0` 是 TokenHub **同步**接口的模型名，实时接口不支持它（会报 4001 参数不合法）。这是腾讯云语音识别控制台的凭据，不是 TokenHub 的 API Key；单次语音最长 5 分钟，仅支持 16k 单声道 PCM（软件已按此格式采集）。
 - 各服务商不支持的共用开关会在「识别选项」页上半部分置灰并说明原因；混元 Hy-ASR 的专属区只有一句说明文字。
@@ -122,9 +122,9 @@ BBVoxi 是一个 Windows 桌面语音输入工具：**按住快捷键说话，�
 
 ## 快速开始
 
-1. 从 GitHub Releases 选择一种版本（看 Release 标题 `BBVoxi 1.10.7` 确认版本）：
-   - **安装版**：下载 **`BBVoxi-Setup.exe`** 运行，默认安装到 `%LOCALAPPDATA%\Programs\BBVoxi`（当前用户安装，不需要管理员权限；可保留自定义安装目录，后续通过安装包覆盖升级）；首次运行会弹出设置窗，右下角应显示 `v1.10.7`。
-   - **便携版**：下载 **`BBVoxi.exe`**（附件固定叫这个名字，版本号只写在软件界面里），放到可写目录（不要放在只读的 `Program Files` 下，否则更新/配置备份可能失败）后双击运行；托盘出现图标，首次运行会弹出设置窗，右下角应显示 `v1.10.7`。手动替换旧版前请先从托盘右键退出旧版（否则单实例机制只会唤醒旧窗口）。
+1. 从 GitHub Releases 选择一种版本（看 Release 标题 `BBVoxi 1.11.0` 确认版本）：
+   - **安装版**：下载 **`BBVoxi-Setup.exe`** 运行，默认安装到 `%LOCALAPPDATA%\Programs\BBVoxi`（当前用户安装，不需要管理员权限；可保留自定义安装目录，后续通过安装包覆盖升级）；首次运行会弹出设置窗，右下角应显示 `v1.11.0`。
+   - **便携版**：下载 **`BBVoxi.exe`**（附件固定叫这个名字，版本号只写在软件界面里），放到可写目录（不要放在只读的 `Program Files` 下，否则更新/配置备份可能失败）后双击运行；托盘出现图标，首次运行会弹出设置窗，右下角应显示 `v1.11.0`。手动替换旧版前请先从托盘右键退出旧版（否则单实例机制只会唤醒旧窗口）。
    两种版本共用 `%APPDATA%\BBVoxi\` 用户数据目录，可无缝切换/保留原有配置。
 2. 打开「语音服务」页，选择服务商并填写凭据：千问/豆包填对应 API Key；混元 (腾讯云) 实时接口填 AppID、SecretID、SecretKey（旧 TokenHub API Key 不能用于实时接口）。豆包可在「识别选项」页的「延迟档位」选择 low / medium / high（默认 high）。
 3. 点「测试识别（5 秒）」并说话，确认结果只显示在设置窗底部状态行（不会向外打字）。
@@ -220,6 +220,7 @@ BBVoxi 将数据保存在当前用户的 `%APPDATA%\BBVoxi\` 目录，便携版�
 | 历史/性能统计损坏 | 程序会先把坏文件另存为 `.bad` 再启动；可到 `%APPDATA%\BBVoxi\` 找回 |
 | 混元 (腾讯云) 识别失败 | 确认填的是腾讯云语音识别控制台的 AppID、SecretID、SecretKey（不是 TokenHub API Key）、引擎为 `Hy-ASR`、服务已开通且未欠费；单次语音上限 5 分钟 |
 | 千问地址填 `ws://` 不生效 | 为保护 API Key，千问只允许加密的 `wss://` 地址 |
+| 千问 4.0 连不上或切到 4.0 地址变空 | 公共域名 `wss://dashscope.aliyuncs.com/api-ws/v1/inference` 仅支持两个 3.1 模型；4.0 流式版（`qwen-audio-4-asr-streaming`）使用独立的 `base_url_v4`（默认留空），请填写阿里云百炼业务空间专属域名（如 `wss://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference`）；切回 3.1 会自动切回公共地址，互不覆盖 |
 | 更新失败 | 检查网络/代理；失败时设置页会给出「手动下载」入口；更新期间不要从托盘退出 |
 | 悬浮条外观异常 | 确认运行的是当前版本；日志中搜索「悬浮条前景已启用逐像素透明」「毛玻璃」相关记录 |
 | WebDAV 测试连接/上传报 HTTP 403 | 先确认 401 才是账号密码错；403 可能是服务器对「父目录不存在」的 PUT 返回的拒绝码（v1.8.1 已对 403/404/409 自动逐级 MKCOL 重试）；也检查账号对该远程目录是否有写权限；测试连接用 PROPFIND，成功会显示「连接成功」 |
@@ -245,7 +246,7 @@ BBVoxi 将数据保存在当前用户的 `%APPDATA%\BBVoxi\` 目录，便携版�
 
 ```powershell
 cargo build --release --locked   # 产物：target\release\bbvoxi.exe
-cargo test --locked              # 单元测试：797 通过 / 21 条需真机、桌面基准或手动探针用例默认忽略
+cargo test --locked              # 单元测试：800 通过 / 21 条需真机、桌面基准或手动探针用例默认忽略
 cargo clippy --all-targets --locked -- -D warnings
 ```
 
@@ -272,11 +273,11 @@ cargo test --bin bbvoxi glass_backdrop_attaches_in_hidden_window -- --ignored --
 cargo build --release --locked
 Copy-Item target\release\bbvoxi.exe dist\BBVoxi.exe -Force
 # Windows 安装版（Inno Setup 6）：脚本在 installer\BBVoxi.iss，默认输出到 dist\BBVoxi-Setup.exe
-& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=1.10.7 installer\BBVoxi.iss
+& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=1.11.0 installer\BBVoxi.iss
 Get-FileHash dist\BBVoxi.exe, dist\BBVoxi-Setup.exe -Algorithm SHA256
 ```
 
-同时在 GitHub 同步 Release：标题 `BBVoxi 1.10.7`，Tag 使用 `1.10.7`（不带 v：推送后会触发 `.github/workflows/release-windows.yml` 在 Windows runner 上用 Rust 1.92.0 自动构建 `dist/BBVoxi.exe` 并用 Inno Setup 生成 `dist/BBVoxi-Setup.exe`，同一 Release 同时上传两个资产；用 `v1.10.7` 不会触发该工作流）。正式 Release 主程序资产固定为 **`BBVoxi.exe`**（便携版）与 **`BBVoxi-Setup.exe`**（安装版）：自动更新要求 GitHub 资产公布有效的 64 位 SHA-256 指纹；便携版 `parse_release` 依次精确匹配 `BBVoxi.exe`（忽略大小写）→ 旧命名 `BBVoxi-<版本>.exe` → 非安装包单 exe 兜底；安装版只认 `BBVoxi-Setup.exe`；程序按安装目录的 `BBVoxi.install` 标记自动识别发行类型。发布说明与版本简介可直接使用 `docs/RELEASE_v1.10.7.md`、`docs/v1.10.7-版本简介.md`，GitHub 发布正文可用 `docs/GITHUB发布文案-v1.10.7.md` / `docs/GITHUB_RELEASE_v1.10.7_EN.md`。AI 翻译插件产物（仍 1.0.1）另放 `dist\plugins\bbvoxi-ai-translator\`，分发包 `dist\bbvoxi-ai-translator-1.0.1.zip` 可按需附在 Release 上（`.zip` 不影响主程序挑选 `.exe`），主程序自动更新只匹配主 exe/安装包（注意：1.10.3/1.10.4/1.10.5/1.10.6 客户端仍会精确选 `BBVoxi.exe`；≤1.10.2 老客户端面对双 EXE Release 需手动升级到 1.10.5 或更高版本）。提交说明规范：第一行只写版本号（如 `1.10.7`），详细说明放正文，详见 `docs/版本历史.md` §4；`main`、Tag `1.10.7` 与 GitHub Release `1.10.7` 同步指向同一提交。
+同时在 GitHub 同步 Release：标题 `BBVoxi 1.11.0`，Tag 使用 `1.11.0`（不带 v：推送后会触发 `.github/workflows/release-windows.yml` 在 Windows runner 上用 Rust 1.92.0 自动构建 `dist/BBVoxi.exe` 并用 Inno Setup 生成 `dist/BBVoxi-Setup.exe`，同一 Release 同时上传两个资产；用 `v1.11.0` 不会触发该工作流）。正式 Release 主程序资产固定为 **`BBVoxi.exe`**（便携版）与 **`BBVoxi-Setup.exe`**（安装版）：自动更新要求 GitHub 资产公布有效的 64 位 SHA-256 指纹；便携版 `parse_release` 依次精确匹配 `BBVoxi.exe`（忽略大小写）→ 旧命名 `BBVoxi-<版本>.exe` → 非安装包单 exe 兜底；安装版只认 `BBVoxi-Setup.exe`；程序按安装目录的 `BBVoxi.install` 标记自动识别发行类型。发布说明与版本简介可直接使用 `docs/RELEASE_v1.11.0.md`、`docs/v1.11.0-版本简介.md`，GitHub 发布正文可用 `docs/GITHUB发布文案-v1.11.0.md` / `docs/GITHUB_RELEASE_v1.11.0_EN.md`。AI 翻译插件产物（仍 1.0.1）另放 `dist\plugins\bbvoxi-ai-translator\`，分发包 `dist\bbvoxi-ai-translator-1.0.1.zip` 可按需附在 Release 上（`.zip` 不影响主程序挑选 `.exe`），主程序自动更新只匹配主 exe/安装包（注意：1.10.3～1.10.7 客户端仍会精确选 `BBVoxi.exe` / `BBVoxi-Setup.exe`；≤1.10.2 老客户端面对双 EXE Release 需手动升级到 1.10.5 或更高版本）。提交说明规范：第一行只写版本号（如 `1.11.0`），详细说明放正文，详见 `docs/版本历史.md` §4；`main`、Tag `1.11.0` 与 GitHub Release `1.11.0` 同步指向同一提交。
 
 ---
 
@@ -289,7 +290,7 @@ src/            程序源码（含 v1.8.1 新增 webdav/ 子模块、v1.8.2 新�
   session.rs    会话编排、推流、收尾交付、历史/性能统计记账；v1.10.1 新增 Cmd::StartPersistent / SessionKind::Persistent 与持久模式最长 10 分钟自动结束提示；v1.10.4 新增实时中间结果合并（pending_live/flush_pending_live/biased select）、后台写盘通知与异步 Close 收尾、程序退出按取消立即收尾、尾帧等待 400ms、千问连接复用槽位、豆包 50ms 分帧与豆包/千问/腾讯收尾节奏/取消清理回归
   audio.rs      麦克风采集与 16kHz 重采样、实时音量、空闲探测与麦克风状态诊断；v1.10.4 支持按服务商指定帧长（豆包 50ms=800 采样，千问/腾讯 100ms=1600 采样），队列按样本固定约 16 秒容量，尾帧补发与不阻塞回调
   perf.rs       v1.9.0 新增 / v1.9.1 扩展：性能统计（服务商+模型时长/单价/费用估算、累计识别条数/字数 messages+chars、10 分钟时间分桶与日周月全部窗口、识别成功率/响应时间、最近失败脱敏与中文翻译、两张卡片独立清除、独立 perf.json 原子读写，结构版本 4）；v1.10.4 新增后台自动写盘队列（record_session_queued/flush_dirty，失败保留 dirty 重试，写盘/清空/恢复共用锁串行）与并发测试
-  asr/          千问 / 豆包 / 混元 (腾讯云) 识别客户端；v1.10.4 新增 WebSocket Close 回执取消安全状态机（pending_close/peer_closed）、千问同连接串行复用（ReusableQwenConn/45 秒空闲计时从真实 task-finished 起算/配置身份校验）、共享 TLS ClientConfig 与 TCP_NODELAY、豆包 50ms 分帧事件、Transcript 双指针归并优化
+  asr/          千问 / 豆包 / 混元 (腾讯云) 识别客户端；v1.10.4 新增 WebSocket Close 回执取消安全状态机（pending_close/peer_closed）、千问同连接串行复用（ReusableQwenConn/45 秒空闲计时从真实 task-finished 起算/配置身份校验）、共享 TLS ClientConfig 与 TCP_NODELAY、豆包 50ms 分帧事件、Transcript 双指针归并优化；v1.11.0 适配千问 4.0 流式版（`intermediate_result_enabled`/`disfluency_removal_enabled`/`vad_model`/`keep_dialect`/`input.context`/`continue-task` 及互斥 `smooth_level`/`smooth_prompt`），`request_spec` 与 `QwenIdentity` 改读 `active_url()`
   bench.rs      v1.10.4 新增（仅 #[cfg(test)] mod bench）：diff/transcript/live_typer/真实 SendInput/16-32-64 批大小对比/CPU 内存压力/长录音增长基准与统计，真实桌面基准均 #[ignore] 不自动运行
   hotkey.rs     全局快捷键钩子、Win 键补发队列；v1.10.0 新增普通/插件双组合与通用插件语音快捷键；v1.10.1 新增持久输入手势（Gesture：DoubleTap/SingleTap/Combo、validate_persistent、set_persistent、decide_with_persistent：双击开始、单击暂停含 Win、组合键 Toggle、Win 接管/不弹开始菜单、状态校正）与手势录制捕获通道
   typer.rs      实时输入差分、纠错回退、注入失败记录；v1.10.4 优化无 \r 快速 diff 路径、\r 慢路径、truncate_sent_by_units 与缓冲复用，保持输入结果等价
@@ -299,7 +300,7 @@ src/            程序源码（含 v1.8.1 新增 webdav/ 子模块、v1.8.2 新�
   clipboard_sync/ 设备互联：官方 libximep2p 封装、剪贴板监听包装、配对与后台服务；shared_echo.rs 为 P2P/WebDAV 共享回声表
   webdav/       v1.8.1 新增：XIME 官方插件兼容的 WebDAV 云端剪贴板同步（协议/客户端/引擎/图片剪贴板/DPAPI 密码/监听包装/状态/模拟服务器与测试）；v1.9.2 扩展云端完整备份/恢复（协议 bbvoxi/backup.json、客户端 upload_backup/download_backup、服务 backup_to_cloud/download_cloud_backup 与 pending_restore、快照 CloudOp/WebdavCloudResult）
   tag_input.rs  标签输入组件（个人词典 / 敏感词；v1.10.3 标签字体 12px、内边距 (8,4)，局部临时设置并恢复 interact_size.y 消除空框虚高）
-  config.rs     配置模型、迁移、读写（含 WebdavConfig 与 DPAPI 密文、服务商展示名「混元 (腾讯云) / 混元 Hunyuan」；v1.10.0 新增 plugin_voice；v1.10.1 新增 PersistentInputConfig 与 DoubleTapSpeed 三档双击速度；v1.10.3 ThemeMode 新增 light_blue/beige/light_green 三款护眼浅色（版本仍 3、light 仍浅紫），salvage_local_config 逐 JSON 叶子试装抢救替代旧 salvage_keys，单字段损坏不再丢其余设置或误清本机 password_enc；v1.10.7 新增 config.prev.json 滚动快照保护（规避 DPAPI 随机盐误判，清空前备份失败中止覆盖）与空配置快照恢复提示日志）
+  config.rs     配置模型、迁移、读写（含 WebdavConfig 与 DPAPI 密文、服务商展示名「混元 (腾讯云) / 混元 Hunyuan」；v1.10.0 新增 plugin_voice；v1.10.1 新增 PersistentInputConfig 与 DoubleTapSpeed 三档双击速度；v1.10.3 ThemeMode 新增 light_blue/beige/light_green 三款护眼浅色（版本仍 3、light 仍浅紫），salvage_local_config 逐 JSON 叶子试装抢救替代旧 salvage_keys，单字段损坏不再丢其余设置或误清本机 password_enc；v1.10.7 新增 config.prev.json 滚动快照保护（规避 DPAPI 随机盐误判，清空前备份失败中止覆盖）与空配置快照恢复提示日志；v1.11.0 新增千问 4.0 流式预设与能力判断函数、`qwen_smooth_level`/`qwen_smooth_prompt`、`base_url_v4`（默认空、纳入脱敏清单）、`active_url()`/`active_url_mut()`、`url_is_qwen_public_host()`）
   history.rs    识别历史（v1.9.2 新增 replace_all 整份恢复并写盘失败回滚；v1.10.4 新增后台通知写盘 record_queued/flush_dirty，失败保留 dirty 重试，清空/恢复与写盘并发安全）
   backup.rs     配置导入导出；v1.9.2 新增云端完整备份格式 bbvoxi-full-backup（build_full_backup/parse_full_backup/FullBackupPreview：配置+历史+性能统计，不含 WebDAV 密码与 P2P 配对）；v1.10.7 default_path 在 cfg(test) 下硬拦截
   update.rs     自动更新（v1.10.3 parse_release 资产匹配改为优先 BBVoxi.exe → 兼容旧名 BBVoxi-<版本>.exe → 单 exe 兜底；v1.10.4 强制有效 64 位 SHA-256 指纹与 download_and_install；v1.10.5 双版本：ReleaseKind 按 BBVoxi.install 标记识别便携版/安装版，便携版只选 BBVoxi.exe 并保留 self_replace/备份回滚，安装版只选 BBVoxi-Setup.exe 下载到 %TEMP%\BBVoxi 并校验后由 main 退出前启动静默安装程序（/UPDATEMODE=1 /RESTARTAPP=1 /OLDPID），绝不调用 self_replace；新增 install_verified 分流、cleanup_stale_temp_installers 与双版本资产/识别/重启测试）
@@ -324,7 +325,9 @@ THIRD_PARTY_LICENSES/   内嵌第三方字体的许可证原文
 
 ## 文档索引
 
-- [v1.10.7 发布说明](./docs/RELEASE_v1.10.7.md)｜[v1.10.7 版本简介](./docs/v1.10.7-版本简介.md)｜[配置丢失根因审查与修复报告](./docs/配置丢失根因审查与修复报告-v1.10.7.md)
+- [v1.11.0 发布说明](./docs/RELEASE_v1.11.0.md)｜[v1.11.0 版本简介](./docs/v1.11.0-版本简介.md)｜[千问 4.0 流式模型接入与双地址隔离实现报告](./docs/千问4.0流式模型接入与双地址隔离实现报告-v1.11.0.md)
+- [GitHub 发布文案 v1.11.0](./docs/GITHUB发布文案-v1.11.0.md)｜[English release copy](./docs/GITHUB_RELEASE_v1.11.0_EN.md)
+- [上一版 v1.10.7 发布说明](./docs/RELEASE_v1.10.7.md)｜[v1.10.7 版本简介](./docs/v1.10.7-版本简介.md)｜[配置丢失根因审查与修复报告](./docs/配置丢失根因审查与修复报告-v1.10.7.md)
 - [GitHub 发布文案 v1.10.7](./docs/GITHUB发布文案-v1.10.7.md)｜[English release copy](./docs/GITHUB_RELEASE_v1.10.7_EN.md)
 - [上一版 v1.10.6 发布说明](./docs/RELEASE_v1.10.6.md)｜[v1.10.6 版本简介](./docs/v1.10.6-版本简介.md)｜[UI 精修与插件 Bug 修复实现报告](./docs/UI精修与插件Bug修复实现报告-v1.10.6.md)
 - [GitHub 发布文案 v1.10.6](./docs/GITHUB发布文案-v1.10.6.md)｜[English release copy](./docs/GITHUB_RELEASE_v1.10.6_EN.md)

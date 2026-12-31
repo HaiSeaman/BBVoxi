@@ -3,7 +3,7 @@
 > 目标：把三家语音识别服务**官方真实支持**的可调功能，做成软件里看得见、拨得动、拨了真生效的开关；
 > 同时把现在那些「拨了也不接线」的假开关修掉。
 >
-> 核对时间：2026-12-15；最新增补：2026-12-30（v1.10.7 见 §三十五；v1.10.6 见 §三十四；v1.10.5 见 §三十三；v1.10.4 见 §三十二；v1.10.3 见 §三十一；v1.10.2 见 §三十；v1.10.1 见 §二十九；v1.10.0 修订见 §二十八；v1.10.0 见 §二十七；v1.9.2 见 §二十六；v1.9.1 见 §二十五；v1.9.0 见 §二十四；v1.8.2 见 §二十三；v1.8.1 见 §二十二；v1.8.0 见 §二十一）。官方文档随时会变，所有结论都标了来源链接（见文末）。
+> 核对时间：2026-12-15；最新增补：2026-12-31（v1.11.0 见 §三十六；v1.10.7 见 §三十五；v1.10.6 见 §三十四；v1.10.5 见 §三十三；v1.10.4 见 §三十二；v1.10.3 见 §三十一；v1.10.2 见 §三十；v1.10.1 见 §二十九；v1.10.0 修订见 §二十八；v1.10.0 见 §二十七；v1.9.2 见 §二十六；v1.9.1 见 §二十五；v1.9.0 见 §二十四；v1.8.2 见 §二十三；v1.8.1 见 §二十二；v1.8.0 见 §二十一）。官方文档随时会变，所有结论都标了来源链接（见文末）。
 >
 > **状态：已实施，随 v1.5.0（2026-12-15）发布。** 实施结果与偏差记录见 §5.4 与 §7 的说明；
 > 实际测试为 258 条通过 / 0 失败 / 8 条标 `ignore` 的手动用例。
@@ -1357,10 +1357,27 @@ HMAC-SHA1 签名；而 **腾讯云 TokenHub 大模型服务平台**的语音识�
 
 ---
 
-## 三十五、v1.10.7 补充：单测误覆盖真实配置 Bug 修复与滚动快照保护（2026-12-30，当前实现）
+## 三十五、v1.10.7 补充：单测误覆盖真实配置 Bug 修复与滚动快照保护（2026-12-30）
 
-> 本节是 v1.10.7 的现行状态说明。本版**不改动任何语音识别协议、模型、参数、开关字段、端点或请求构造**：`src/asr/`、`src/audio.rs`、`src/session.rs`、`src/hotkey.rs`、`src/overlay.rs`、`src/plugins/`、`plugins/` 等源码零改动；§十九～§三十四 中的模型开关映射、UI 精修与双版本更新结论继续有效。配置版本仍为 3，`perf.json` 仍为 4，`history.json` 格式不变，直接依赖仍 24 个无增删，AI 翻译插件版本仍 1.0.1。完整记录见 [RELEASE_v1.10.7.md](./RELEASE_v1.10.7.md)、[版本简介](./v1.10.7-版本简介.md)、[根因审查与修复报告](./配置丢失根因审查与修复报告-v1.10.7.md) 与 [版本历史](./版本历史.md)。
+> 本节为 v1.10.7 历史状态说明。本版**不改动任何语音识别协议、模型、参数、开关字段、端点或请求构造**：`src/asr/`、`src/audio.rs`、`src/session.rs`、`src/hotkey.rs`、`src/overlay.rs`、`src/plugins/`、`plugins/` 等源码零改动；§十九～§三十四 中的模型开关映射、UI 精修与双版本更新结论继续有效。配置版本仍为 3，`perf.json` 仍为 4，`history.json` 格式不变，直接依赖仍 24 个无增删，AI 翻译插件版本仍 1.0.1。完整记录见 [RELEASE_v1.10.7.md](./RELEASE_v1.10.7.md)、[版本简介](./v1.10.7-版本简介.md)、[根因审查与修复报告](./配置丢失根因审查与修复报告-v1.10.7.md) 与 [版本历史](./版本历史.md)。
 
 - **根因**：`installer/BBVoxi.iss` 从不触碰 `%APPDATA%\BBVoxi`；v1.10.2 引入的单测 `price_entered_in_input_persists_and_shows_after_restart`（`src/ui.rs`）以 `Config::default()` 构造 `SettingsApp` 却只隔离了 `perf.json`，模拟点击底部「保存」时直接覆盖了真实的 `%APPDATA%\BBVoxi\config.json`。
 - **修复与加固**：`storage::data_dir()`（`src/storage.rs`）与 `backup::default_path()`（`src/backup.rs`）加入 `if cfg!(test)` 硬拦截（零额外警告）；`SettingsApp` 新增 `config_path` 注入并将全部 10 处写盘点收口至 `persist_config` / `before_import_backup_path` / `save_config_to_opt`；修复相关测试并新增 4 项回归测试；`Config::save_to`（`src/config.rs`）在凭据/WebDAV 改动或清空前原子保留 `config.prev.json` 滚动快照（规避 DPAPI 随机盐误判，清空前备份失败中止覆盖），`load_from` 空配置且存在快照时写日志提示。
 - **验证**：`rustfmt --check`（改动 4 文件）通过，`cargo clippy --all-targets --locked -- -D warnings` 零警告；`cargo test --locked` **797 passed / 0 failed / 21 ignored**（零警告），测试前后真实 `%APPDATA%\BBVoxi\config.json` SHA-256 与修改时间不变；本地产物 `dist\BBVoxi.exe` 11,740,160 字节 SHA-256 `B492CF0CE80321282290B5DF2575B6CF0B5F2D642B3EFD8024AFF075270CA1ED`，`dist\BBVoxi-Setup.exe` 6,052,647 字节 SHA-256 `E7416A90695CA33BCC7955F9C92177D38F8F1056AEE11119F3AD237BCCA2933E`（PE `1.10.7`）。未执行真实 GUI/安装/卸载/麦克风/SendInput 测试。
+
+---
+
+## 三十六、v1.11.0 补充：新增千问 4.0 流式模型、润色调节与双接口地址隔离（2026-12-31，当前实现）
+
+> 本节是 v1.11.0 的现行千问配置与参数状态说明。配置版本仍为 3（新增字段均为 `#[serde(default)]` 纯增量兼容），`perf.json` 仍为 4，`history.json` 格式不变，直接依赖仍 24 个无增删，AI 翻译插件版本仍 1.0.1。完整记录见 [RELEASE_v1.11.0.md](./RELEASE_v1.11.0.md)、[版本简介](./v1.11.0-版本简介.md)、[实现报告](./千问4.0流式模型接入与双地址隔离实现报告-v1.11.0.md) 与 [版本历史](./版本历史.md)。
+
+- **模型预设与能力矩阵（`src/config.rs`）**：`QWEN_MODELS` 新增第 3 项 `qwen-audio-4-asr-streaming`（流式识别 4.0），默认仍保持 `qwen-audio-3.1-asr-flash-streaming`。新增 `qwen_model_is_4_streaming`（同时含 `qwen-audio-4` 与 `streaming`，排除非流式 HTTP 版 `qwen-audio-4-asr`）以及能力判断函数：
+  - `vad_model` / `keep_dialect`：3.1 系列 + 4.0 流式版；
+  - `input.context` / `continue-task`：3.1 系列 + `message` + 4.0 流式版；
+  - `intermediate_result_enabled`：`message` + 4.0 流式版（4.0 官方默认 `false`，跟随「实时输入」显式发送）；
+  - `disfluency_removal_enabled`：`message` + 4.0 流式版（跟随「口语顺滑」）；
+  - `smooth_level` / `smooth_prompt`：仅 4.0 流式版且「口语顺滑」开启时生效，**严格互斥**（非空白 `smooth_prompt` 优先且绝不同时发 `smooth_level`；`0` 或越界归零不传）；
+  - `special_word_filter`：维持非 `message` 模型发送（待实机进一步确认）；
+  - 暂不接入：`speaker_diarization_enabled`（邀测且与润色互斥）、`vocabulary_id` 以及未在 4.0 流式参数表实锤的标点开关 / ITN / `language_hints`。
+- **双接口地址隔离（`src/config.rs`、`src/asr/mod.rs`、`src/ui.rs`）**：`base_url` 绑定两个 3.1 模型与旧/自定义模型（默认 `wss://dashscope.aliyuncs.com/api-ws/v1/inference`）；新增独立 `base_url_v4`（**默认留空**，专供 4.0 填写百炼业务空间专属域名如 `wss://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference`，无需 `X-DashScope-WorkSpace` 头，纳入 `Provider::secrets()` 脱敏清单）；`request_spec()` 与 `QwenIdentity` 统一改用 `active_url()`；`url_is_qwen_public_host()` 精确匹配主机名并修复大写 `WSS://` 漏判 Bug。
+- **验证**：`rustfmt` 对齐、`cargo clippy --all-targets --locked -- -D warnings` 零警告、`cargo test --locked --quiet` **800 passed / 0 failed / 21 ignored**（真实 `%APPDATA%\BBVoxi\config.json` SHA-256 与修改时间不变）；`dist\BBVoxi.exe` 11,755,008 字节 SHA-256 `F1CB2D10B0E2D0403617BC5AAC4DA9AD4817308F1DB30FE64A09DD2C98BE5D13`，`dist\BBVoxi-Setup.exe` 6,054,895 字节 SHA-256 `6342B22972B09485F721A3B0F001A6F6302CAEAD0B0A8D4395EED449D6FA7A59`（PE `1.11.0`）。未执行真实 GUI/安装/卸载/麦克风/SendInput 测试。

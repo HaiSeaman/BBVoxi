@@ -3,9 +3,10 @@
 
 use super::{hotword_list, Kind, Parsed};
 use crate::config::{
-    canonical_qwen_vad_model, qwen_model_is_31, qwen_model_is_message, qwen_model_supports_context,
-    Options, QwenConfig, QWEN_CONTEXT_RECENT_MAX, QWEN_CONTEXT_RECENT_MIN,
-    QWEN_CONTEXT_TEXT_MAX_CHARS,
+    canonical_qwen_smooth_level, canonical_qwen_vad_model, qwen_model_is_message,
+    qwen_model_supports_context, qwen_model_supports_intermediate, qwen_model_supports_smooth,
+    qwen_model_supports_smooth_tuning, qwen_model_supports_vad_and_dialect, Options, QwenConfig,
+    QWEN_CONTEXT_RECENT_MAX, QWEN_CONTEXT_RECENT_MIN, QWEN_CONTEXT_TEXT_MAX_CHARS,
 };
 use serde_json::json;
 use tokio_tungstenite::tungstenite::Message;
@@ -101,9 +102,9 @@ impl Qwen {
                 "input": {}
             }
         });
-        // 拾音模式：官方喂 3.1 streaming / message 才支持 vad_model，
+        // 拾音模式：官方 3.1 streaming / message 与 4.0 streaming 支持 vad_model，
         // 3.0 或其他自定义模型不硬塞（可能被判参数无效）。
-        if qwen_model_is_31(&self.model) {
+        if qwen_model_supports_vad_and_dialect(&self.model) {
             body["payload"]["parameters"]["vad_model"] =
                 json!(canonical_qwen_vad_model(&self.options.qwen_vad_model));
         }
@@ -114,18 +115,37 @@ impl Qwen {
             body["payload"]["parameters"]["max_sentence_silence"] =
                 json!(self.options.sentence_silence_ms.clamp(200, 6000));
         }
-        // 保留方言说法：官方注明仅 3.1 系列支持，用户改成老模型名时不硬塞
-        if self.options.keep_dialect && qwen_model_is_31(&self.model) {
+        // 保留方言说法：官方 3.1 与 4.0 流式版支持，老模型名不硬塞
+        if self.options.keep_dialect && qwen_model_supports_vad_and_dialect(&self.model) {
             body["payload"]["parameters"]["keep_dialect"] = json!(true);
         }
-        // 官方 message 模型的两个独立参数（streaming 模型文档没有这两个参数，不能硬塞）：
-        // - intermediate_result_enabled：直接跟随现有「实时输入」开关（开=true，关=false）；
-        // - disfluency_removal_enabled：跟随现有「口语顺滑」开关（默认 false，只作用于最终结果）。
-        if is_message {
+        // 中间结果：官方 message 与 4.0 流式版默认都是 false（不传就不会边说边出字），
+        // 直接跟随现有「实时输入」开关；3.1 流式版天生返回中间结果，不传此参数。
+        if qwen_model_supports_intermediate(&self.model) {
             body["payload"]["parameters"]["intermediate_result_enabled"] =
                 json!(self.options.live_typing);
+        }
+        // 口语顺滑/润色：官方 message 与 4.0 流式版支持（默认 false，只作用于最终结果）。
+        if qwen_model_supports_smooth(&self.model) {
             body["payload"]["parameters"]["disfluency_removal_enabled"] =
                 json!(self.options.smooth);
+        }
+        // 千问 4.0 流式版专属润色调节：仅在「口语顺滑」开启时生效；
+        // 官方要求 smooth_level 与非空白 smooth_prompt 互斥（同时传会报参数校验错误），
+        // 因此填了自定义指令时只发 smooth_prompt，否则仅在档位 1~4 时发 smooth_level。
+        if qwen_model_supports_smooth_tuning(&self.model) && self.options.smooth {
+            let prompt = self.options.qwen_smooth_prompt.trim();
+            let level = canonical_qwen_smooth_level(self.options.qwen_smooth_level);
+            if !prompt.is_empty() {
+                if level > 0 {
+                    crate::log::log(
+                        "千问 4.0 同时设置了润色档位与自定义润色指令，已优先使用 smooth_prompt 避免参数冲突",
+                    );
+                }
+                body["payload"]["parameters"]["smooth_prompt"] = json!(prompt);
+            } else if level > 0 {
+                body["payload"]["parameters"]["smooth_level"] = json!(level);
+            }
         }
         // 敏感词：官方最多 32 个，格式是**序列化后的 JSON 字符串**，
         // 替换成等长星号的规则放在 filter_with_signed.word_list 里。
@@ -159,7 +179,7 @@ impl Qwen {
                 hotwords.iter().map(|w| (w.clone(), json!(4))).collect();
             body["payload"]["parameters"]["vocabulary"] = json!(vocab);
         }
-        // 上下文提示词：仅 message 模型 + 开关打开时，携带最近 N 条已确认输入文本，
+        // 上下文提示词：支持 3.1 / message / 4.0 流式版；开启时携带最近 N 条已确认输入文本，
         // 每条是独立的 user / input_text 消息（旧 → 新）。
         if self.context_active() {
             let texts = self.context_texts();
@@ -953,6 +973,139 @@ mod tests {
             context_texts_of(&continue_msg),
             vec!["上一条", "今天天气不错。"]
         );
+    }
+
+    fn qwen4_cfg() -> QwenConfig {
+        QwenConfig {
+            model: "qwen-audio-4-asr-streaming".into(),
+            ..QwenConfig::default()
+        }
+    }
+
+    /// 千问 4.0 流式模型：支持中间结果（默认 false 必须显式发）、口语顺滑、拾音模式、
+    /// 保留方言、敏感词、热词、上下文（含 continue-task）及互斥的 smooth_level / smooth_prompt。
+    #[test]
+    fn qwen_4_streaming_sends_all_supported_params_and_enforces_mutual_exclusion() {
+        let cfg = qwen4_cfg();
+        let history = vec!["上一句".to_string(), "上上句".to_string()];
+
+        // 1) 默认关顺滑 + 开实时输入 + 远场 + 方言 + 敏感词 + 热词 + 上下文 + 填了润色配置
+        let o = options_with(|o| {
+            o.live_typing = true;
+            o.smooth = false;
+            o.qwen_vad_model = "far_field_meeting_16k".into();
+            o.keep_dialect = true;
+            o.sensitive_words = "密码,身份证".into();
+            o.hotwords = "BBVoxi".into();
+            o.qwen_history_context_enabled = true;
+            o.qwen_history_context_count = 2;
+            o.qwen_smooth_level = 3;
+            o.qwen_smooth_prompt = "去掉重复，保留原数字".into();
+        });
+        let body = start_json_with_history(&cfg, &o, &history);
+        let params = &body["payload"]["parameters"];
+        assert_eq!(params["vad_model"], "far_field_meeting_16k");
+        assert_eq!(params["keep_dialect"], true);
+        assert_eq!(params["intermediate_result_enabled"], true);
+        assert_eq!(params["disfluency_removal_enabled"], false);
+        assert!(params["special_word_filter"].is_string());
+        assert_eq!(params["vocabulary"]["BBVoxi"], 4);
+        assert_eq!(context_texts_of(&body), vec!["上上句", "上一句"]);
+        assert!(
+            params["smooth_level"].is_null() && params["smooth_prompt"].is_null(),
+            "口语顺滑关闭时不能发 smooth_level 或 smooth_prompt"
+        );
+
+        // 2) 关闭实时输入时，必须显式传 intermediate_result_enabled = false
+        let live_off = start_json(&cfg, &options_with(|o| o.live_typing = false));
+        assert_eq!(
+            live_off["payload"]["parameters"]["intermediate_result_enabled"],
+            false
+        );
+
+        // 3) 口语顺滑开启 + 同时设置了 level 与 prompt：只发 trimmed smooth_prompt，绝不同时发
+        let both = start_json(
+            &cfg,
+            &options_with(|o| {
+                o.smooth = true;
+                o.qwen_smooth_level = 2;
+                o.qwen_smooth_prompt = "  保留原数字  ".into();
+            }),
+        );
+        assert_eq!(
+            both["payload"]["parameters"]["disfluency_removal_enabled"],
+            true
+        );
+        assert_eq!(both["payload"]["parameters"]["smooth_prompt"], "保留原数字");
+        assert!(
+            both["payload"]["parameters"]["smooth_level"].is_null(),
+            "smooth_prompt 非空时绝不能同时发 smooth_level"
+        );
+
+        // 4) 口语顺滑开启 + prompt 仅空白 + 合法档位 1~4：只发 smooth_level
+        let level_only = start_json(
+            &cfg,
+            &options_with(|o| {
+                o.smooth = true;
+                o.qwen_smooth_level = 4;
+                o.qwen_smooth_prompt = "   ".into();
+            }),
+        );
+        assert_eq!(level_only["payload"]["parameters"]["smooth_level"], 4);
+        assert!(level_only["payload"]["parameters"]["smooth_prompt"].is_null());
+
+        // 5) 口语顺滑开启 + 档位 0 或越界 99 + 空 prompt：两者都不传（走官方默认）
+        for bad_level in [0, 99] {
+            let default_smooth = start_json(
+                &cfg,
+                &options_with(|o| {
+                    o.smooth = true;
+                    o.qwen_smooth_level = bad_level;
+                    o.qwen_smooth_prompt = String::new();
+                }),
+            );
+            assert_eq!(
+                default_smooth["payload"]["parameters"]["disfluency_removal_enabled"],
+                true
+            );
+            assert!(default_smooth["payload"]["parameters"]["smooth_level"].is_null());
+            assert!(default_smooth["payload"]["parameters"]["smooth_prompt"].is_null());
+        }
+
+        // 6) 旧模型（3.1 流式 / 3.1 message / 3.0 流式）及非流式 4.0 HTTP 名均不发送 smooth_level / smooth_prompt
+        for other_model in [
+            "qwen-audio-3.1-asr-flash-streaming",
+            "qwen-audio-3.1-asr-flash-message",
+            "qwen-audio-3.0-asr-flash-streaming",
+            "qwen-audio-4-asr",
+        ] {
+            let other = start_json(
+                &QwenConfig {
+                    model: other_model.into(),
+                    ..QwenConfig::default()
+                },
+                &options_with(|o| {
+                    o.smooth = true;
+                    o.qwen_smooth_level = 2;
+                    o.qwen_smooth_prompt = "只去口头禅".into();
+                }),
+            );
+            assert!(
+                other["payload"]["parameters"]["smooth_level"].is_null()
+                    && other["payload"]["parameters"]["smooth_prompt"].is_null(),
+                "{other_model} 不支持 smooth_level / smooth_prompt，不能硬发"
+            );
+        }
+
+        // 7) 4.0 定稿后同样通过 continue-task 更新上下文
+        let mut q = Qwen::new(&cfg, &o, &history);
+        let _ = q.parse(Message::text(r#"{"header":{"event":"task-started"}}"#));
+        let _ = q.parse(result_frame("你好世界。", 1, true));
+        let out = q.take_outgoing();
+        assert_eq!(out.len(), 1, "4.0 流式版定稿后应发 continue-task");
+        let cont: serde_json::Value = serde_json::from_str(&text_of(&out[0])).unwrap();
+        assert_eq!(cont["header"]["action"], "continue-task");
+        assert_eq!(context_texts_of(&cont), vec!["上一句", "你好世界。"]);
     }
 
     /// 中间结果按 sentence_id 整句替换显示，不逐条追加；定稿替换该句。

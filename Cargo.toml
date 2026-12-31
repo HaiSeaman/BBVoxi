@@ -48,7 +48,12 @@ name = "bbvoxi"
 # SettingsApp 增加 config_path 注入并统一收口全部 10 处写盘点；修复 UI 单测未隔离配置路径；
 # Config::save_to 在凭据/WebDAV 被改动或清空前原子保留 config.prev.json 滚动快照（失败中止清空覆盖），
 # load_from 对空配置且存在快照写入恢复提示日志；导出/导入按钮补充备份路径悬停提示。
-version = "1.10.7"
+# 1.11.0：新增阿里云百炼千问 4.0 流式模型 qwen-audio-4-asr-streaming 支持、润色调节与双接口地址隔离：
+# 下拉预设新增「流式识别 4.0」（默认仍保持 3.1）；补齐 4.0 中间结果（官方默认 false，跟随实时输入）、
+# 口语顺滑、拾音模式、保留方言与上下文提示词；新增 4.0 专属 smooth_level（1~4 档，0 不传）与
+# smooth_prompt 自定义润色指令（严格互斥，指令非空优先）；QwenConfig 新增独立 base_url_v4（默认留空，
+# 纳入脱敏清单，与绑定两个 3.1 模型的 base_url 互不覆盖），UI 提醒 4.0 不支持公共域名 dashscope.aliyuncs.com。
+version = "1.11.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "BBVoxi - Windows 语音输入法：按住快捷键说话，松开即自动输入；支持 XIME 设备互联、局域网 P2P 与 WebDAV 云端剪贴板同步（文字/图片）"

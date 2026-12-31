@@ -10,27 +10,76 @@ pub const QWEN_URL: &str = "wss://dashscope.aliyuncs.com/api-ws/v1/inference";
 /// 千问当前默认模型（3.1：官方最新流式识别模型，新增方言保留、近场 VAD 等能力）。
 pub const QWEN_MODEL: &str = "qwen-audio-3.1-asr-flash-streaming";
 /// 千问模型下拉栏里的预设（模型名, 下拉里显示的中文短名）。
-/// 两个模型都走同一套 WebSocket 接口（run-task → 音频 → finish-task），
-/// 但官方文档里的可选参数略有差别，见 `asr/qwen.rs`。
-pub const QWEN_MODELS: [(&str, &str); 2] = [
+/// 三个模型都走同一套 WebSocket 接口（run-task → 音频 → finish-task），
+/// 但官方文档里的可选参数与默认值略有差别，见 `asr/qwen.rs`。
+pub const QWEN_MODELS: [(&str, &str); 3] = [
     (QWEN_MODEL, "流式识别（推荐）"),
     ("qwen-audio-3.1-asr-flash-message", "语音消息"),
+    ("qwen-audio-4-asr-streaming", "流式识别 4.0"),
 ];
 
 /// 当前千问模型是不是 message（短语音/消息版）。
-/// 官方文档里它比流式版多 `intermediate_result_enabled`，但没有 `special_word_filter`。
+/// 官方文档里它比 3.1 流式版多 `intermediate_result_enabled` 与 `disfluency_removal_enabled`，
+/// 但没有 `special_word_filter`。
 pub fn qwen_model_is_message(model: &str) -> bool {
     model.to_ascii_lowercase().contains("message")
 }
 
-/// 千问哪些模型支持「上下文提示词」（run-task 的 payload.input.context 以及运行中
-/// 用 continue-task 更新）：官方《Qwen-Audio-ASR-Streaming 客户端事件》写明
-/// `qwen-audio-3.1-asr-flash-streaming` 与 message 模型都支持；3.0 及更早模型不支持。
-pub fn qwen_model_supports_context(model: &str) -> bool {
-    qwen_model_is_message(model) || qwen_model_is_31(model)
+/// 判断地址的主机部分是不是千问公共域名 `dashscope.aliyuncs.com`（忽略大小写、端口与尾点）。
+/// 仅匹配精确主机名，避免查询参数或子域名误判。
+pub fn url_is_qwen_public_host(raw: &str) -> bool {
+    let s = raw.trim();
+    let rest = if s.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("wss://")) {
+        &s[6..]
+    } else if s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("ws://")) {
+        &s[5..]
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.split('@').next_back().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("");
+    host.trim_end_matches('.')
+        .eq_ignore_ascii_case("dashscope.aliyuncs.com")
 }
 
-/// 千问 3.1 系列模型：vad_model / keep_dialect 等参数仅官方 3.1 文档提供。
+/// 当前千问模型是不是 4.0 流式识别模型（如 `qwen-audio-4-asr-streaming` 及快照名）。
+/// 排除非流式 HTTP 版 `qwen-audio-4-asr`。
+pub fn qwen_model_is_4_streaming(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.contains("qwen-audio-4") && lower.contains("streaming")
+}
+
+/// 千问哪些模型支持 `vad_model` 与 `keep_dialect`：官方 3.1 系列与 4.0 流式版。
+pub fn qwen_model_supports_vad_and_dialect(model: &str) -> bool {
+    qwen_model_is_31(model) || qwen_model_is_4_streaming(model)
+}
+
+/// 千问哪些模型支持「上下文提示词」（run-task 的 payload.input.context 以及运行中
+/// 用 continue-task 更新）：官方写明 `qwen-audio-3.1-asr-flash-streaming`、message
+/// 与 `qwen-audio-4-asr-streaming` 都支持；3.0 及更早模型不支持。
+pub fn qwen_model_supports_context(model: &str) -> bool {
+    qwen_model_is_message(model) || qwen_model_is_31(model) || qwen_model_is_4_streaming(model)
+}
+
+/// 千问哪些模型需要显式传 `intermediate_result_enabled`：
+/// message 与 4.0 流式版默认都是 false（不传就不返回中间结果）；3.1 流式版无需此参数。
+pub fn qwen_model_supports_intermediate(model: &str) -> bool {
+    qwen_model_is_message(model) || qwen_model_is_4_streaming(model)
+}
+
+/// 千问哪些模型支持「口语顺滑 / 润色」（`disfluency_removal_enabled`）：
+/// 官方文档里为 message 与 `qwen-audio-4-asr-streaming`。
+pub fn qwen_model_supports_smooth(model: &str) -> bool {
+    qwen_model_is_message(model) || qwen_model_is_4_streaming(model)
+}
+
+/// 千问哪些模型支持 `smooth_level` 与 `smooth_prompt`：仅 `qwen-audio-4-asr-streaming`。
+pub fn qwen_model_supports_smooth_tuning(model: &str) -> bool {
+    qwen_model_is_4_streaming(model)
+}
+
+/// 千问 3.1 系列模型。
 pub fn qwen_model_is_31(model: &str) -> bool {
     model.contains("3.1")
 }
@@ -60,6 +109,20 @@ pub const QWEN_CONTEXT_RECENT_DEFAULT: u32 = 3;
 pub const QWEN_CONTEXT_RECENT_MIN: u32 = 1;
 pub const QWEN_CONTEXT_RECENT_MAX: u32 = 5;
 pub const QWEN_CONTEXT_TEXT_MAX_CHARS: usize = 400;
+
+/// 千问 4.0 流式版润色档位（`smooth_level`）：0 = 官方默认（不传），1~4 = 官方档位。
+pub const QWEN_SMOOTH_LEVEL_DEFAULT: u32 = 0;
+pub const QWEN_SMOOTH_LEVEL_MIN: u32 = 1;
+pub const QWEN_SMOOTH_LEVEL_MAX: u32 = 4;
+
+/// 把润色档位归一到合法值：1~4 原样保留，0 或越界值一律回落到 0（官方默认，不传）。
+pub fn canonical_qwen_smooth_level(raw: u32) -> u32 {
+    if (QWEN_SMOOTH_LEVEL_MIN..=QWEN_SMOOTH_LEVEL_MAX).contains(&raw) {
+        raw
+    } else {
+        QWEN_SMOOTH_LEVEL_DEFAULT
+    }
+}
 
 /// 把拾音模式归一到官方两个取值：只有明确是远场才用远场，其余都落回默认近场。
 pub fn canonical_qwen_vad_model(raw: &str) -> &'static str {
@@ -259,6 +322,7 @@ impl Provider {
             Provider::Qwen => {
                 push(&cfg.qwen.api_key);
                 push(&cfg.qwen.base_url);
+                push(&cfg.qwen.base_url_v4);
             }
             Provider::Doubao => push(&cfg.doubao.api_key),
             Provider::Tencent => {
@@ -276,7 +340,12 @@ impl Provider {
 pub struct QwenConfig {
     pub api_key: String,
     pub model: String,
+    /// 千问两个 3.1 模型及其他旧/自定义模型的接口地址（默认直连公共域名 `QWEN_URL`）。
+    /// 保留原字段名 `base_url`，确保老配置/老备份读入零迁移。
     pub base_url: String,
+    /// 千问 4.0 流式模型专属接口地址（默认留空，由用户填百炼业务空间专属地址，
+    /// 如 `wss://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference`）。
+    pub base_url_v4: String,
 }
 
 impl Default for QwenConfig {
@@ -285,6 +354,28 @@ impl Default for QwenConfig {
             api_key: String::new(),
             model: QWEN_MODEL.into(),
             base_url: QWEN_URL.into(),
+            base_url_v4: String::new(),
+        }
+    }
+}
+
+impl QwenConfig {
+    /// 当前千问模型实际使用的接口地址（只读）：
+    /// 4.0 流式版用独立的 `base_url_v4`，其余（含两个 3.1 模型）用 `base_url`。
+    pub fn active_url(&self) -> &str {
+        if qwen_model_is_4_streaming(&self.model) {
+            &self.base_url_v4
+        } else {
+            &self.base_url
+        }
+    }
+
+    /// 当前千问模型对应的接口地址（可写），切换模型时两个槽位互不覆盖。
+    pub fn active_url_mut(&mut self) -> &mut String {
+        if qwen_model_is_4_streaming(&self.model) {
+            &mut self.base_url_v4
+        } else {
+            &mut self.base_url
         }
     }
 }
@@ -392,12 +483,18 @@ pub struct Options {
     /// 默认开 = 与升级前一致（词典为空时本来就不发任何热词参数）。
     pub hotwords_enabled: bool,
     /// 千问「上下文提示词」开关：开启后把最近 N 条已确认输入文本作为
-    /// `payload.input.context`（input_text）；仅 message 模型生效，默认关。
+    /// `payload.input.context`（input_text）；3.1 / message / 4.0 流式生效，默认关。
     pub qwen_history_context_enabled: bool,
     /// 千问「取最近 N 条」：最近 N 条已确认输入文本，范围 1~5，默认 3。
     pub qwen_history_context_count: u32,
     /// 千问「拾音模式」：`near_meeting_16k`（默认近场）/ `far_field_meeting_16k`（远场）。
     pub qwen_vad_model: String,
+    /// 千问 4.0 流式版「润色档位」（`smooth_level`）：0 = 官方默认不传，1~4 = 官方档位。
+    /// 仅在「口语顺滑」开启且 `qwen_smooth_prompt` 为空时发送（官方与 smooth_prompt 互斥）。
+    pub qwen_smooth_level: u32,
+    /// 千问 4.0 流式版「自定义润色指令」（`smooth_prompt`）：一句话描述润色要求。
+    /// 仅在「口语顺滑」开启且非空白时发送；非空白时优先于 `qwen_smooth_level`，避免冲突报错。
+    pub qwen_smooth_prompt: String,
     /// 上一版千问上下文背景文字：已不参与识别，仅原样保留在配置里避免静默丢内容。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub qwen_context: String,
@@ -476,6 +573,8 @@ impl Default for Options {
             qwen_history_context_enabled: false,
             qwen_history_context_count: QWEN_CONTEXT_RECENT_DEFAULT,
             qwen_vad_model: QWEN_VAD_NEAR.into(),
+            qwen_smooth_level: QWEN_SMOOTH_LEVEL_DEFAULT,
+            qwen_smooth_prompt: String::new(),
             qwen_context: String::new(),
             // 麦克风默认空 = 跟随系统默认设备（与升级前一致）
             mic_device: String::new(),
@@ -952,6 +1051,7 @@ fn normalize_tencent_engine(cfg: &mut Config) -> bool {
 /// 千问新增设置的范围兜底（读配置/导入备份都走这里）：
 /// - 「取最近 N 条」夹回 1~5（默认 3）；
 /// - 拾音模式只接受官方两个取值，其他值落回默认近场；
+/// - 润色档位只接受 0（默认不传）或 1~4，其余落回 0；
 ///   已保存的合法值原样保留。
 fn normalize_qwen_options(cfg: &mut Config) -> bool {
     let mut changed = false;
@@ -966,6 +1066,11 @@ fn normalize_qwen_options(cfg: &mut Config) -> bool {
     let next_vad = canonical_qwen_vad_model(&cfg.options.qwen_vad_model);
     if cfg.options.qwen_vad_model != next_vad {
         cfg.options.qwen_vad_model = next_vad.to_string();
+        changed = true;
+    }
+    let next_smooth_level = canonical_qwen_smooth_level(cfg.options.qwen_smooth_level);
+    if cfg.options.qwen_smooth_level != next_smooth_level {
+        cfg.options.qwen_smooth_level = next_smooth_level;
         changed = true;
     }
     changed
@@ -1286,6 +1391,7 @@ impl Config {
         for field in [
             &mut self.qwen.api_key,
             &mut self.qwen.base_url,
+            &mut self.qwen.base_url_v4,
             &mut self.qwen.model,
             &mut self.doubao.api_key,
             &mut self.doubao.resource_id,
@@ -1296,6 +1402,7 @@ impl Config {
             &mut self.tencent.engine_model_type,
             &mut self.tencent.base_url,
             &mut self.tencent.model,
+            &mut self.options.qwen_smooth_prompt,
         ] {
             let trimmed = field.trim();
             if trimmed.len() != field.len() {
@@ -1342,13 +1449,13 @@ impl Config {
             (Provider::Tencent, CommonFeature::Punctuation) => {
                 Some("腾讯 Hy-ASR 实时接口未提供整体标点开关（仅普通话引擎可过滤句末句号）")
             }
-            // 千问：润色参数（disfluency_removal_enabled）官方只在 message（短语音/消息版）
-            // 文档里提供；流式版文档里没有，所以选流式模型时如实灰掉并说明
+            // 千问：润色参数（disfluency_removal_enabled）官方在 message 与 4.0 流式版
+            // 提供；3.1 / 3.0 流式版文档里没有，所以选它们时如实灰掉并说明。
             (Provider::Qwen, CommonFeature::Smooth) => {
-                if qwen_model_is_message(&self.qwen.model) {
+                if qwen_model_supports_smooth(&self.qwen.model) {
                     None
                 } else {
-                    Some("千问流式模型无润色参数（选 message 模型可用）")
+                    Some("当前模型无润色参数（选语音消息或 4.0 流式版可用）")
                 }
             }
             // filter_modal 官方标注限中文普通话引擎；Hy-ASR 没有可用的语气词开关。
@@ -1366,7 +1473,7 @@ impl Config {
                 !self.qwen.api_key.trim().is_empty()
                     && !self.qwen.model.trim().is_empty()
                     // 只认 wss：明文 ws 会把 Authorization: Bearer <API Key> 裸着发出去
-                    && valid_endpoint(&self.qwen.base_url, &["wss://"])
+                    && valid_endpoint(self.qwen.active_url(), &["wss://"])
             }
             Provider::Doubao => {
                 // 新版实时接口（模型 seed-asr-realtime-2.0）只需要 API Key。
@@ -1428,6 +1535,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.qwen.api_key = " sk-qwen-key \n".into();
         cfg.qwen.base_url = " wss://dash.example/ws \n".into();
+        cfg.qwen.base_url_v4 =
+            " wss://ws-example.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference \n".into();
         cfg.qwen.model = "  qwen-audio-3.1-asr-flash-message ".into();
         cfg.doubao.api_key = " sk-doubao-key ".into();
         cfg.tencent.api_key = " sk-tencent-legacy ".into();
@@ -1436,9 +1545,14 @@ mod tests {
         cfg.tencent.secret_key = " secret-test ".into();
         cfg.tencent.engine_model_type = " 16k_zh_en ".into();
         cfg.doubao.resource_id = " vol.seedasr.sauc.duration ".into();
+        cfg.options.qwen_smooth_prompt = " 去掉重复，保留原数字 \n".into();
         let normalized = normalize_imported(cfg);
         assert_eq!(normalized.qwen.api_key, "sk-qwen-key");
         assert_eq!(normalized.qwen.base_url, "wss://dash.example/ws");
+        assert_eq!(
+            normalized.qwen.base_url_v4,
+            "wss://ws-example.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference"
+        );
         assert_eq!(normalized.qwen.model, "qwen-audio-3.1-asr-flash-message");
         assert_eq!(normalized.doubao.api_key, "sk-doubao-key");
         assert_eq!(normalized.tencent.api_key, "sk-tencent-legacy");
@@ -1447,6 +1561,10 @@ mod tests {
         assert_eq!(normalized.tencent.secret_key, "secret-test");
         assert_eq!(normalized.tencent.engine_model_type, "16k_zh_en");
         assert_eq!(normalized.doubao.resource_id, "vol.seedasr.sauc.duration");
+        assert_eq!(
+            normalized.options.qwen_smooth_prompt,
+            "去掉重复，保留原数字"
+        );
     }
 
     /// 主题字段对老配置文件必须是纯增量：文件里没有这一项就落回「跟随系统」，
@@ -1757,6 +1875,14 @@ mod tests {
             old.options.qwen_vad_model, QWEN_VAD_NEAR,
             "老配置缺省时拾音模式默认近场"
         );
+        assert_eq!(
+            old.options.qwen_smooth_level, QWEN_SMOOTH_LEVEL_DEFAULT,
+            "老配置缺省时润色档位默认 0（官方默认不传）"
+        );
+        assert_eq!(
+            old.options.qwen_smooth_prompt, "",
+            "老配置缺省时润色指令默认空"
+        );
         assert!(!old.options.smooth, "老配置缺省时口语顺滑默认关");
         assert_eq!(
             old.options.mic_device, "",
@@ -1802,23 +1928,32 @@ mod tests {
         assert!(!defaults.qwen_history_context_enabled);
         assert_eq!(defaults.qwen_history_context_count, 3);
         assert_eq!(defaults.qwen_vad_model, "near_meeting_16k");
+        assert_eq!(defaults.qwen_smooth_level, 0);
+        assert_eq!(defaults.qwen_smooth_prompt, "");
         assert!(!defaults.smooth);
 
         let mut cfg = Config::default();
         cfg.options.qwen_history_context_count = 0;
         cfg.options.qwen_vad_model = "bogus".into();
+        cfg.options.qwen_smooth_level = 99;
         assert!(normalize_qwen_options(&mut cfg));
         assert_eq!(cfg.options.qwen_history_context_count, 1, "0 夹回下限 1");
         assert_eq!(
             cfg.options.qwen_vad_model, "near_meeting_16k",
             "非法拾音模式回落近场"
         );
+        assert_eq!(
+            cfg.options.qwen_smooth_level, 0,
+            "越界润色档位回落 0（官方默认不传）"
+        );
 
         cfg.options.qwen_history_context_count = 99;
         cfg.options.qwen_vad_model = " FAR_FIELD_MEETING_16K ".into();
+        cfg.options.qwen_smooth_level = 4;
         assert!(normalize_qwen_options(&mut cfg));
         assert_eq!(cfg.options.qwen_history_context_count, 5, "99 夹回上限 5");
         assert_eq!(cfg.options.qwen_vad_model, "far_field_meeting_16k");
+        assert_eq!(cfg.options.qwen_smooth_level, 4, "合法档位 1~4 原样保留");
         assert!(!normalize_qwen_options(&mut cfg), "已合法时不再改动");
 
         // 保存后读回完全一致（新字段确实落盘）
@@ -1829,6 +1964,8 @@ mod tests {
                 qwen_history_context_enabled: true,
                 qwen_history_context_count: 5,
                 qwen_vad_model: "far_field_meeting_16k".into(),
+                qwen_smooth_level: 3,
+                qwen_smooth_prompt: "去掉口头禅".into(),
                 smooth: true,
                 ..Options::default()
             },
@@ -2136,31 +2273,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 千问模型下拉栏必须包含这两个官方模型，而且默认值就是下拉里的第一项。
+    /// 千问模型下拉栏必须包含三个官方模型，而且默认值 3.1 仍在下拉第一项。
     #[test]
     fn qwen_model_presets_contain_both_official_models() {
         let names: Vec<&str> = QWEN_MODELS.iter().map(|(id, _)| *id).collect();
         assert!(names.contains(&"qwen-audio-3.1-asr-flash-streaming"));
         assert!(names.contains(&"qwen-audio-3.1-asr-flash-message"));
+        assert!(names.contains(&"qwen-audio-4-asr-streaming"));
         assert_eq!(QWEN_MODELS[0].0, QWEN_MODEL, "默认模型要在下拉第一项");
         assert!(qwen_model_is_message("qwen-audio-3.1-asr-flash-message"));
         assert!(!qwen_model_is_message("qwen-audio-3.1-asr-flash-streaming"));
         assert!(!qwen_model_is_message("qwen-audio-3.0-asr-flash-streaming"));
+        assert!(!qwen_model_is_message("qwen-audio-4-asr-streaming"));
+        assert!(qwen_model_is_4_streaming("qwen-audio-4-asr-streaming"));
+        assert!(qwen_model_is_4_streaming(
+            "Qwen-Audio-4-ASR-Streaming-2026-12-30"
+        ));
+        assert!(
+            !qwen_model_is_4_streaming("qwen-audio-4-asr"),
+            "非流式 HTTP 模型不能误判成 4.0 流式版"
+        );
+        assert!(!qwen_model_is_4_streaming(
+            "qwen-audio-3.1-asr-flash-streaming"
+        ));
     }
 
-    /// 千问「口语顺滑」：官方只在 message 模型文档里有润色参数，
-    /// 选流式模型时必须如实灰掉并说明，选 message 模型时可用。
+    /// 千问「口语顺滑」：官方在 message 与 4.0 流式版提供润色参数，
+    /// 选 3.1 / 3.0 流式模型时必须如实灰掉并说明，选 message 或 4.0 流式版时可用。
     #[test]
     fn qwen_smooth_availability_follows_model() {
         let mut cfg = Config::default();
         assert!(
             cfg.disabled_reason(CommonFeature::Smooth).is_some(),
-            "流式模型没有润色参数，界面要灰掉并说明"
+            "3.1 流式模型没有润色参数，界面要灰掉并说明"
         );
         cfg.qwen.model = "qwen-audio-3.1-asr-flash-message".into();
         assert!(
             cfg.disabled_reason(CommonFeature::Smooth).is_none(),
             "message 模型官方支持润色，开关必须可用"
+        );
+        cfg.qwen.model = "qwen-audio-4-asr-streaming".into();
+        assert!(
+            cfg.disabled_reason(CommonFeature::Smooth).is_none(),
+            "4.0 流式模型官方支持润色，开关必须可用"
+        );
+        cfg.qwen.model = "qwen-audio-4-asr".into();
+        assert!(
+            cfg.disabled_reason(CommonFeature::Smooth).is_some(),
+            "非流式 4.0 HTTP 模型名不能被误判为支持流式润色"
         );
     }
 
@@ -2518,6 +2678,41 @@ mod tests {
             !cfg.credentials_ready(),
             "千问明文 ws:// 会把 API Key 明文发上网，不能算已配置"
         );
+        // 3.1 与 4.0 接口地址相互独立：默认 4.0 留空，切换模型互不覆盖
+        let mut q4 = Config::default();
+        q4.qwen.api_key = "sk-test".into();
+        assert_eq!(q4.qwen.active_url(), QWEN_URL);
+        q4.qwen.model = "qwen-audio-3.1-asr-flash-message".into();
+        assert_eq!(q4.qwen.active_url(), QWEN_URL, "两个 3.1 模型共用 base_url");
+        q4.qwen.model = "qwen-audio-4-asr-streaming".into();
+        assert_eq!(q4.qwen.active_url(), "", "首次切到 4.0 时地址必须默认留空");
+        assert!(
+            !q4.credentials_ready(),
+            "4.0 地址为空时不能显示已配置或发起连接"
+        );
+        let ws4 = "wss://ws-example.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference";
+        *q4.qwen.active_url_mut() = ws4.into();
+        assert!(q4.credentials_ready());
+        assert_eq!(q4.qwen.base_url, QWEN_URL, "填 4.0 地址不能覆盖 3.1 地址");
+        assert_eq!(q4.qwen.base_url_v4, ws4);
+        assert!(
+            Provider::Qwen.secrets(&q4).contains(&ws4.to_string()),
+            "4.0 专属地址含业务空间 ID，必须纳入脱敏清单"
+        );
+        q4.qwen.model = QWEN_MODEL.into();
+        assert_eq!(q4.qwen.active_url(), QWEN_URL, "切回 3.1 自动使用 3.1 地址");
+        assert_eq!(q4.qwen.base_url_v4, ws4, "切回 3.1 不能丢掉 4.0 地址");
+        assert!(url_is_qwen_public_host(QWEN_URL));
+        assert!(url_is_qwen_public_host(
+            "WSS://DASHSCOPE.ALIYUNCS.COM.:443/api-ws/v1/inference"
+        ));
+        assert!(!url_is_qwen_public_host(ws4));
+        assert!(!url_is_qwen_public_host(
+            "wss://example.com/?ref=dashscope.aliyuncs.com"
+        ));
+        assert!(!url_is_qwen_public_host(
+            "wss://foo.dashscope.aliyuncs.com/api-ws/v1/inference"
+        ));
     }
 
     /// 临时文件名必须带上进程 id：两个实例同时保存时不会互相覆盖临时文件，

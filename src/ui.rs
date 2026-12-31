@@ -11,11 +11,14 @@ use crate::autostart;
 use crate::backup;
 use crate::clipboard_sync::{self, ClipboardSync, PeerConnectivity, SyncPhase, SyncSnapshot};
 use crate::config::{
-    canonical_qwen_vad_model, canonical_tencent_engine, qwen_model_is_31, qwen_model_is_message,
-    qwen_model_supports_context, CommonFeature, Config, DoubaoDelay, DoubleTapSpeed, OverlaySize,
-    Provider, ThemeMode, ZhVariant, QWEN_CONTEXT_RECENT_MAX, QWEN_CONTEXT_RECENT_MIN, QWEN_MODELS,
-    QWEN_VAD_FAR, QWEN_VAD_NEAR, SOUND_VOLUME_MAX, TENCENT_ENGINE, WEBDAV_IMAGE_MAX_MB_MAX,
-    WEBDAV_IMAGE_MAX_MB_MIN, WEBDAV_PULL_INTERVAL_MAX_SECS, WEBDAV_PULL_INTERVAL_MIN_SECS,
+    canonical_qwen_smooth_level, canonical_qwen_vad_model, canonical_tencent_engine,
+    qwen_model_is_4_streaming, qwen_model_is_message, qwen_model_supports_context,
+    qwen_model_supports_smooth_tuning, qwen_model_supports_vad_and_dialect,
+    url_is_qwen_public_host, valid_endpoint, CommonFeature, Config, DoubaoDelay, DoubleTapSpeed,
+    OverlaySize, Provider, ThemeMode, ZhVariant, QWEN_CONTEXT_RECENT_MAX, QWEN_CONTEXT_RECENT_MIN,
+    QWEN_MODELS, QWEN_SMOOTH_LEVEL_DEFAULT, QWEN_URL, QWEN_VAD_FAR, QWEN_VAD_NEAR,
+    SOUND_VOLUME_MAX, TENCENT_ENGINE, WEBDAV_IMAGE_MAX_MB_MAX, WEBDAV_IMAGE_MAX_MB_MIN,
+    WEBDAV_PULL_INTERVAL_MAX_SECS, WEBDAV_PULL_INTERVAL_MIN_SECS,
 };
 use crate::history;
 use crate::hotkey::{self, Hotkey};
@@ -2225,7 +2228,7 @@ impl SettingsApp {
 
     /// 千问拾音模式：近场 / 远场，映射到 parameters.vad_model（默认近场）。
     fn qwen_vad_row(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let supported = qwen_model_is_31(&self.edit.qwen.model);
+        let supported = qwen_model_supports_vad_and_dialect(&self.edit.qwen.model);
         form_row(ui, "拾音模式", p, |ui, w| {
             ui.add_enabled_ui(supported, |ui| {
                 let current = canonical_qwen_vad_model(&self.edit.options.qwen_vad_model);
@@ -2254,20 +2257,21 @@ impl SettingsApp {
         });
         if !supported {
             ui.label(
-                small("拾音模式仅千问 3.1 系列模型支持，当前模型不会发送此参数").color(p.muted),
+                small("拾音模式仅千问 3.1 / 4.0 流式模型支持，当前模型不会发送此参数")
+                    .color(p.muted),
             );
         }
     }
 
     /// 千问「上下文提示词」（仅千问显示）：开关 + 取最近 N 条。
-    /// 官方文档确认 3.1 streaming 与 message 模型都支持把最近 N 条已确认输入文本
-    /// 作为 input.context，并在识别中用 continue-task 更新；3.0/未知旧模型置灰。
+    /// 官方文档确认 3.1 streaming、message 与 4.0 streaming 模型都支持把最近 N 条已确认
+    /// 输入文本作为 input.context，并在识别中用 continue-task 更新；3.0/未知旧模型置灰。
     fn qwen_context_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let supported = qwen_model_supports_context(&self.edit.qwen.model);
         let desc = if supported {
             "用最近几条已输入文本辅助识别"
         } else {
-            "当前模型不支持上下文提示词（需千问 3.1 系列）；此项已置灰"
+            "当前模型不支持上下文提示词（需千问 3.1 / 4.0 流式版）；此项已置灰"
         };
         setting_row_tip(
             ui,
@@ -2303,6 +2307,72 @@ impl SettingsApp {
         if count != self.edit.options.qwen_history_context_count {
             self.edit.options.qwen_history_context_count = count;
         }
+    }
+
+    /// 千问 4.0 流式版润色调节：`smooth_level`（1~4 档，0 为官方默认不传）与
+    /// `smooth_prompt`（一句话自定义润色指令）。官方规定两者互斥，填了指令时只发指令。
+    fn qwen_smooth_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let is_4 = qwen_model_supports_smooth_tuning(&self.edit.qwen.model);
+        let smooth_on = is_4 && self.edit.options.smooth;
+        let prompt_non_blank = !self.edit.options.qwen_smooth_prompt.trim().is_empty();
+        let level_enabled = smooth_on && !prompt_non_blank;
+        let level_label = |v: u32| -> &'static str {
+            match canonical_qwen_smooth_level(v) {
+                1 => "档位 1（smooth_level=1）",
+                2 => "档位 2（smooth_level=2）",
+                3 => "档位 3（smooth_level=3）",
+                4 => "档位 4（smooth_level=4）",
+                _ => "官方默认（不传）",
+            }
+        };
+        let current_level = canonical_qwen_smooth_level(self.edit.options.qwen_smooth_level);
+        if current_level != self.edit.options.qwen_smooth_level {
+            self.edit.options.qwen_smooth_level = current_level;
+        }
+        form_row(ui, "润色档位", p, |ui, w| {
+            ui.add_enabled_ui(level_enabled, |ui| {
+                let selected = if smooth_on && prompt_non_blank {
+                    "已由润色指令覆盖"
+                } else {
+                    level_label(current_level)
+                };
+                egui::ComboBox::from_id_salt("qwen_smooth_level")
+                    .selected_text(body(selected))
+                    .width(w)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for v in [QWEN_SMOOTH_LEVEL_DEFAULT, 1, 2, 3, 4] {
+                            ui.selectable_value(
+                                &mut self.edit.options.qwen_smooth_level,
+                                v,
+                                level_label(v),
+                            );
+                        }
+                    });
+            });
+        });
+        ui.add_space(2.0);
+        form_row(ui, "润色指令", p, |ui, w| {
+            ui.add_enabled_ui(smooth_on, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.edit.options.qwen_smooth_prompt)
+                        .desired_width(w)
+                        .min_size(egui::vec2(w, FORM_CTRL_H))
+                        .margin(Margin::symmetric(10, 7))
+                        .hint_text("可选：一句话描述润色要求（如去掉重复并保留原数字）"),
+                );
+            });
+        });
+        let tip = if !is_4 {
+            "润色档位与润色指令仅千问 4.0 流式模型支持，当前模型不会发送"
+        } else if !self.edit.options.smooth {
+            "开启上方「口语顺滑」后生效；当前不会发送润色档位或润色指令"
+        } else if prompt_non_blank {
+            "已填润色指令：识别时只发 smooth_prompt、不发 smooth_level（官方两者互斥）"
+        } else {
+            "档位与润色指令二选一；1~4 档具体轻重差异请以百炼官方文档或实测为准"
+        };
+        ui.label(small(tip).color(p.muted));
     }
 
     /// 个人词典下面的「历史记录」：固定高度的内部滚动列表（记录再多也不撑高页面），
@@ -4457,17 +4527,17 @@ impl SettingsApp {
                 sep_tight(ui, p);
                 self.qwen_vad_row(ui, p);
                 sep_tight(ui, p);
-                let dialect_supported = qwen_model_is_31(&self.edit.qwen.model);
+                let dialect_supported = qwen_model_supports_vad_and_dialect(&self.edit.qwen.model);
                 setting_row_tip(
                     ui,
                     p,
                     "保留方言说法",
                     if dialect_supported {
-                        "方言按原话输出（仅千问 3.1）"
+                        "方言按原话输出（千问 3.1 / 4.0）"
                     } else {
-                        "仅千问 3.1 系列模型支持；当前旧/自定义模型不会发送此参数"
+                        "仅千问 3.1 / 4.0 流式模型支持；当前旧/自定义模型不会发送此参数"
                     },
-                    "方言按原话输出；关闭则转成普通话（仅千问 3.1 支持）",
+                    "方言按原话输出；关闭则转成普通话（千问 3.1 / 4.0 支持）",
                     &mut self.edit.options.keep_dialect,
                     dialect_supported,
                 );
@@ -4475,6 +4545,8 @@ impl SettingsApp {
                 self.sensitive_words_section(ui, p);
                 sep_tight(ui, p);
                 self.qwen_context_section(ui, p);
+                sep_tight(ui, p);
+                self.qwen_smooth_section(ui, p);
             }
             Provider::Doubao => {
                 // 延迟档位、数字转书面格式、停顿断句、输出繁体、首字加速、敏感词都是豆包专属
@@ -4976,7 +5048,7 @@ impl SettingsApp {
             Provider::Qwen => {
                 self.secret_row(ui, p, "API Key", "qwen_key");
                 self.qwen_model_row(ui, p);
-                self.text_row(ui, p, "接口地址", "qwen_url");
+                self.qwen_url_row(ui, p);
             }
             Provider::Doubao => {
                 self.secret_row(ui, p, "API Key", "doubao_key");
@@ -6545,11 +6617,63 @@ impl SettingsApp {
         });
     }
 
+    /// 千问接口地址行：两个 3.1 模型与旧/自定义模型绑定 `base_url`（默认公共域名），
+    /// 4.0 流式版绑定独立的 `base_url_v4`（默认留空，由用户填百炼业务空间地址）。
+    fn qwen_url_row(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let is_4 = qwen_model_is_4_streaming(&self.edit.qwen.model);
+        let hint = if is_4 {
+            "wss://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference"
+        } else {
+            QWEN_URL
+        };
+        form_row(ui, "接口地址", p, |ui, w| {
+            let value = self.edit.qwen.active_url_mut();
+            ui.add(
+                egui::TextEdit::singleline(value)
+                    .desired_width(w)
+                    .min_size(egui::vec2(w, FORM_CTRL_H))
+                    .margin(Margin::symmetric(10, 7))
+                    .hint_text(hint),
+            );
+        });
+        let current = self.edit.qwen.active_url().trim();
+        let (msg, color) = if is_4 {
+            if current.is_empty() {
+                (
+                    "千问 4.0 不能使用公共域名 dashscope.aliyuncs.com，请填写百炼业务空间专属 wss:// 地址",
+                    p.warn,
+                )
+            } else if url_is_qwen_public_host(current) {
+                (
+                    "千问 4.0 不支持公共域名 dashscope.aliyuncs.com，请改填业务空间专属 wss:// 地址",
+                    p.warn,
+                )
+            } else if !valid_endpoint(current, &["wss://"]) {
+                ("请填写有效的 wss:// 地址（不含空格）", p.warn)
+            } else {
+                (
+                    "当前为千问 4.0 专属地址（切回 3.1 时自动使用 3.1 地址，互不覆盖）",
+                    p.muted,
+                )
+            }
+        } else if !valid_endpoint(current, &["wss://"]) {
+            (
+                "请填写有效的 wss:// 地址（3.1 默认：wss://dashscope.aliyuncs.com/api-ws/v1/inference）",
+                p.warn,
+            )
+        } else {
+            (
+                "当前绑定两个 3.1 / 通用模型（切到 4.0 时自动切换为 4.0 专属地址，互不覆盖）",
+                p.muted,
+            )
+        };
+        ui.label(small(msg).color(color));
+    }
+
     /// 普通文本字段一行（标签左、输入框右，输入框铺满到卡片右边）
     fn text_row(&mut self, ui: &mut egui::Ui, p: &Palette, label: &str, id: &str) {
         form_row(ui, label, p, |ui, w| {
             let value = match id {
-                "qwen_url" => &mut self.edit.qwen.base_url,
                 "tc_app_id" => &mut self.edit.tencent.app_id,
                 _ => return,
             };
@@ -12798,7 +12922,7 @@ mod layout {
             old_snap
                 .texts
                 .iter()
-                .any(|t| t.s.contains("拾音模式仅千问 3.1 系列模型支持")),
+                .any(|t| t.s.contains("拾音模式仅千问 3.1 / 4.0 流式模型支持")),
             "旧模型下拾音模式要置灰并写明原因，不能是假开关"
         );
         assert!(
@@ -12807,6 +12931,64 @@ mod layout {
                 .iter()
                 .any(|t| t.s.contains("当前旧/自定义模型不会发送此参数")),
             "旧模型下保留方言说法也要置灰并写明原因"
+        );
+        // 3.1 流式版不支持润色档位/润色指令
+        assert!(
+            qwen.text_y("润色档位").is_some()
+                && qwen.text_y("润色指令").is_some()
+                && qwen
+                    .texts
+                    .iter()
+                    .any(|t| t.s.contains("仅千问 4.0 流式模型支持")),
+            "3.1 流式模型下润色档位/润色指令应置灰并说明仅 4.0 支持"
+        );
+        // 4.0 流式版：全部原有开关启用；润色关闭时提示先开「口语顺滑」；
+        // 润色开启且填了指令时明确提示只发 smooth_prompt、不发 smooth_level。
+        let qwen4_off = Config {
+            qwen: crate::config::QwenConfig {
+                model: "qwen-audio-4-asr-streaming".into(),
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let qwen4_off_snap = probe_tab(qwen4_off.clone(), 580.0, 1800.0, |_| {}, Tab::Options);
+        assert!(
+            !qwen4_off_snap
+                .texts
+                .iter()
+                .any(|t| t.s.contains("不支持上下文提示词"))
+                && !qwen4_off_snap
+                    .texts
+                    .iter()
+                    .any(|t| t.s.contains("拾音模式仅千问"))
+                && !qwen4_off_snap
+                    .texts
+                    .iter()
+                    .any(|t| t.s.contains("仅千问 4.0 流式模型支持")),
+            "4.0 流式版下上下文/拾音/方言/润色控件均应识别为支持"
+        );
+        assert!(
+            qwen4_off_snap
+                .texts
+                .iter()
+                .any(|t| t.s.contains("开启上方「口语顺滑」后生效")),
+            "4.0 流式版口语顺滑关闭时要提示开启后生效"
+        );
+        let mut qwen4_prompt = qwen4_off;
+        qwen4_prompt.options.smooth = true;
+        qwen4_prompt.options.qwen_smooth_level = 2;
+        qwen4_prompt.options.qwen_smooth_prompt = "去掉重复并保留原数字".into();
+        let qwen4_prompt_snap = probe_tab(qwen4_prompt, 580.0, 1800.0, |_| {}, Tab::Options);
+        assert!(
+            qwen4_prompt_snap
+                .texts
+                .iter()
+                .any(|t| t.s.contains("已由润色指令覆盖"))
+                && qwen4_prompt_snap
+                    .texts
+                    .iter()
+                    .any(|t| t.s.contains("只发 smooth_prompt、不发 smooth_level")),
+            "填写润色指令时档位下拉应显示已覆盖且提示两者互斥"
         );
         for provider in [Provider::Doubao, Provider::Tencent] {
             let cfg = Config {
@@ -12818,8 +13000,10 @@ mod layout {
                 snap.text_y("上下文提示词").is_none()
                     && snap.text_y("取最近 N 条").is_none()
                     && snap.text_y("拾音模式").is_none()
-                    && snap.text_y("保留方言说法").is_none(),
-                "{provider:?} 不应显示千问专属的上下文/拾音/方言开关"
+                    && snap.text_y("保留方言说法").is_none()
+                    && snap.text_y("润色档位").is_none()
+                    && snap.text_y("润色指令").is_none(),
+                "{provider:?} 不应显示千问专属的上下文/拾音/方言/润色开关"
             );
         }
     }
@@ -15251,6 +15435,58 @@ mod layout {
         assert!(
             app.has_unsaved_changes(),
             "只同步给测试识别，不能悄悄把编辑区标成已保存"
+        );
+    }
+
+    /// 语音服务页：千问 3.1 绑定 base_url，切到 4.0 流式版后自动切到默认空白的 base_url_v4
+    /// 并提示不能使用公共域名；填公共域名时明确提醒，填专属域名后恢复正常且互不覆盖。
+    #[test]
+    fn qwen_service_page_separates_31_and_40_endpoint_urls() {
+        let mut cfg_31 = Config::default();
+        cfg_31.qwen.api_key = "sk-test".into();
+        let snap_31 = probe_tab(cfg_31.clone(), 580.0, 1200.0, |_| {}, Tab::Service);
+        assert!(
+            snap_31
+                .texts
+                .iter()
+                .any(|t| t.s.contains("当前绑定两个 3.1 / 通用模型")),
+            "3.1 模型下应说明当前地址绑定两个 3.1 模型"
+        );
+
+        let mut cfg_4_empty = cfg_31.clone();
+        cfg_4_empty.qwen.model = "qwen-audio-4-asr-streaming".into();
+        assert!(!cfg_4_empty.credentials_ready(), "4.0 地址留空时不能就绪");
+        let snap_4_empty = probe_tab(cfg_4_empty.clone(), 580.0, 1200.0, |_| {}, Tab::Service);
+        assert!(
+            snap_4_empty
+                .texts
+                .iter()
+                .any(|t| t.s.contains("千问 4.0 不能使用公共域名")),
+            "4.0 地址为空时要提醒填写专属业务空间地址"
+        );
+
+        let mut cfg_4_public = cfg_4_empty.clone();
+        cfg_4_public.qwen.base_url_v4 = QWEN_URL.into();
+        let snap_4_public = probe_tab(cfg_4_public, 580.0, 1200.0, |_| {}, Tab::Service);
+        assert!(
+            snap_4_public
+                .texts
+                .iter()
+                .any(|t| t.s.contains("不支持公共域名")),
+            "4.0 误填公共域名时要给出明确警告"
+        );
+
+        let mut cfg_4_ok = cfg_4_empty;
+        cfg_4_ok.qwen.base_url_v4 =
+            "wss://ws-example.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference".into();
+        assert!(cfg_4_ok.credentials_ready());
+        let snap_4_ok = probe_tab(cfg_4_ok, 580.0, 1200.0, |_| {}, Tab::Service);
+        assert!(
+            snap_4_ok
+                .texts
+                .iter()
+                .any(|t| t.s.contains("当前为千问 4.0 专属地址")),
+            "4.0 填写专属地址后应正常显示已绑定 4.0"
         );
     }
 
